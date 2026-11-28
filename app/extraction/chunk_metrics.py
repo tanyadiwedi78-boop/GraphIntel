@@ -10,25 +10,30 @@ Honesty rules baked in:
   free model's cost, or zero cached tokens) is a real number and passes.
 
 Columns, in the order requested for the evaluation:
-chunk_id, chunk_category, model, served_provider, prompt_tokens,
+chunk_id, source_hash, chunk_category, model, served_provider, prompt_tokens,
 completion_tokens, cached_tokens, reasoning_tokens, cost_usd, schema_valid,
 entity_count, edge_count, latency_ms.
+
+source_hash is the SHA-256 hex digest of the exact chunk text (UTF-8, no
+normalization of any kind): change one space in the source and the hash
+changes. It ties every row to the text that was sent, nothing more.
 
 chunk_category comes from the golden set (golden_category), not the provider;
 a chunk without one reads "unassigned".
 """
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 UNAVAILABLE = 'unavailable'
 
-METRIC_FIELDS = ['chunk_id', 'chunk_category', 'model', 'served_provider',
-                 'prompt_tokens', 'completion_tokens', 'cached_tokens',
-                 'reasoning_tokens', 'cost_usd', 'schema_valid', 'entity_count',
-                 'edge_count', 'latency_ms']
+METRIC_FIELDS = ['chunk_id', 'source_hash', 'chunk_category', 'model',
+                 'served_provider', 'prompt_tokens', 'completion_tokens',
+                 'cached_tokens', 'reasoning_tokens', 'cost_usd', 'schema_valid',
+                 'entity_count', 'edge_count', 'latency_ms']
 
 # Fields that must be provider-reported numbers/strings for the log to pass
 # verification. schema_valid is reported separately as a check, not a gap.
@@ -82,14 +87,21 @@ def served_provider_of(response: Dict[str, Any]) -> Any:
     return UNAVAILABLE
 
 
+def source_hash(text: str) -> str:
+    """SHA-256 hex of the exact chunk text, UTF-8, with no normalization."""
+    return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+
 def record_row(chunk_id: str, model: str, response: Optional[Dict[str, Any]],
                schema_valid: bool, entity_count: Any, edge_count: Any,
                latency_ms: Any, error: Optional[str] = None,
-               chunk_category: Optional[str] = None) -> Dict[str, Any]:
+               chunk_category: Optional[str] = None,
+               chunk_text: Optional[str] = None) -> Dict[str, Any]:
     """Build one metrics row from a provider response (or a failed attempt)."""
     usage = response.get('usage') if isinstance(response, dict) else None
     row = {
         'chunk_id': chunk_id,
+        'source_hash': source_hash(chunk_text) if isinstance(chunk_text, str) else UNAVAILABLE,
         'chunk_category': str(chunk_category) if chunk_category else 'unassigned',
         'model': model,
         'served_provider': served_provider_of(response) if isinstance(response, dict) else UNAVAILABLE,

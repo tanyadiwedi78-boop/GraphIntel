@@ -4,6 +4,7 @@ These prove the prompt template, the metrics honesty rules and the runner's
 file behavior. Live model quality and free-tier status are verified
 separately before any real run.
 """
+import hashlib
 import json
 from pathlib import Path
 
@@ -123,6 +124,50 @@ def test_metrics_verification_flags_schema_failure(tmp_path):
 
 
 # --- transport shape ---------------------------------------------------------
+
+# --- per-chunk source hash ------------------------------------------------
+
+def test_metrics_row_hashes_exact_chunk_text():
+    text = 'Acme develops the Widget platform.'
+    row = chunk_metrics.record_row('c1', 'm:free', fake_response('{}'), True, 3, 1, 12.5,
+                                   chunk_text=text)
+    expected = hashlib.sha256(text.encode('utf-8')).hexdigest()
+    assert row['source_hash'] == expected
+    assert len(row['source_hash']) == 64
+    spaced = chunk_metrics.record_row('c1', 'm:free', fake_response('{}'), True, 3, 1, 12.5,
+                                      chunk_text=text + ' ')
+    assert spaced['source_hash'] != expected
+
+
+def test_metrics_row_without_text_marks_hash_unavailable():
+    row = chunk_metrics.record_row('c1', 'm:free', fake_response('{}'), True, 3, 1, 12.5)
+    assert row['source_hash'] == chunk_metrics.UNAVAILABLE
+
+
+def test_runner_metrics_and_results_carry_source_hash(tmp_path):
+    chunks = [{'chunk_id': 'c1', 'text': 'Acme develops the Widget platform.'},
+              {'chunk_id': 'c2', 'text': 'Broken chunk that the call fails on.'}]
+    config_path = write_config(tmp_path, chunks)
+
+    def completer(prompt):
+        if 'c1' in prompt:
+            return fake_response(valid_payload_json('c1'))
+        raise GoldenCallError(500, 'server error', retry_after=None)
+
+    assert run(config_path, completer=completer) == 1
+    run_folder = next((tmp_path / 'reports').iterdir())
+    rows = chunk_metrics.read_rows(run_folder / 'metrics.jsonl')
+    assert [row['chunk_id'] for row in rows] == ['c1', 'c2']
+    for chunk, row in zip(chunks, rows):
+        assert row['source_hash'] == hashlib.sha256(chunk['text'].encode('utf-8')).hexdigest()
+    results = json.loads((run_folder / 'results.json').read_text(encoding='utf-8'))
+    by_id = {item['chunk_id']: item for item in results['results']}
+    for chunk in chunks:
+        assert by_id[chunk['chunk_id']]['source_hash'] == \
+            hashlib.sha256(chunk['text'].encode('utf-8')).hexdigest()
+    assert by_id['c2']['ok'] is False
+    assert 'source_hash_rule' in results['summary']
+
 
 def test_request_body_is_strict_schema_with_routing_and_reasoning_off():
     client = OpenRouterClient('vendor/model:free', 'key', 4096, reasoning={'effort': 'none'})

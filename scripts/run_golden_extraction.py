@@ -16,7 +16,8 @@ What a run does, one chunk at a time, in order:
   2. calls the configured free model with a strict JSON schema,
   3. validates the answer against the frozen contract and the source rules,
   4. appends one metrics row (tokens, cached/reasoning tokens, reported cost,
-     served provider, schema pass, counts, latency, chunk category),
+     served provider, schema pass, counts, latency, chunk category, and a
+     SHA-256 hash of the exact chunk text),
   5. saves the raw parsed answer as evidence.
   6. if telemetry is enabled in the config, exports one span per chunk over
      OTLP HTTP (optional; extraction never depends on it).
@@ -145,9 +146,11 @@ class GoldenRun:
         row = chunk_metrics.record_row(chunk_id, self.model_id, None, False,
                                        'unavailable', 'unavailable', 'unavailable',
                                        error=label,
-                                       chunk_category=chunk.get('golden_category'))
+                                       chunk_category=chunk.get('golden_category'),
+                                       chunk_text=chunk.get('text'))
         chunk_metrics.append_row(metrics_path, row)
-        self.results.append({'chunk_id': chunk_id, 'ok': False, 'error': label})
+        self.results.append({'chunk_id': chunk_id, 'source_hash': row['source_hash'],
+                             'ok': False, 'error': label})
         return row, None
 
     def record_answer(self, metrics_path: Path, chunk: dict, response: dict):
@@ -161,9 +164,11 @@ class GoldenRun:
             len(payload.relationships) if payload else 'unavailable',
             response.get('latency_ms'),
             error=None if ok else '; '.join(problems)[:200],
-            chunk_category=chunk.get('golden_category'))
+            chunk_category=chunk.get('golden_category'),
+            chunk_text=chunk.get('text'))
         chunk_metrics.append_row(metrics_path, row)
-        self.results.append({'chunk_id': chunk_id, 'ok': ok, 'problems': problems,
+        self.results.append({'chunk_id': chunk_id, 'source_hash': row['source_hash'],
+                             'ok': ok, 'problems': problems,
                              'payload': json.loads(raw_text) if payload else None,
                              'raw_text': None if payload else raw_text})
         return row, checks
@@ -196,6 +201,9 @@ class GoldenRun:
             'chunks_attempted': len(self.results),
             'chunks_ok': sum(1 for item in self.results if item['ok']),
             'stopped_early': self.stopped_early,
+            'source_hash_rule': 'source_hash is the SHA-256 hex of the exact chunk text '
+                                '(UTF-8, no normalization); it ties each row to the text '
+                                'that was sent and proves nothing about extraction quality.',
             'created_utc': datetime.now(timezone.utc).isoformat(timespec='seconds'),
             'note': 'Schema pass means shape, ontology and provenance checks passed. '
                     'It is not an accuracy claim; accuracy comes from scoring these '
