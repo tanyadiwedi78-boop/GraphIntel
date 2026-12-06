@@ -89,16 +89,27 @@ def transport_detail(cause):
 
 class JSONProvider:
     def __init__(self, provider: str, model: str, max_output_tokens: int,
-                 timeout: float = 120, opener: Optional[Any] = None) -> None:
+                 timeout: float = 120, opener: Optional[Any] = None,
+                 max_prompt_price_per_million: Optional[float] = None,
+                 max_completion_price_per_million: Optional[float] = None) -> None:
         # OpenRouter model ids look like "vendor/name:free", so they keep / and :.
         pattern = r'[A-Za-z0-9._/:~-]+' if provider == 'openrouter' else r'[A-Za-z0-9._-]+'
         if provider not in ('gemini', 'openai', 'openrouter') or not re.fullmatch(pattern, model):
             raise ValueError('explicit provider and model required')
         if type(max_output_tokens) is not int or max_output_tokens <= 0 or isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
             raise ValueError('positive output limit and timeout required')
+        prices = (max_prompt_price_per_million, max_completion_price_per_million)
+        if (prices[0] is None) != (prices[1] is None):
+            raise ValueError('prompt and completion price ceilings come as a pair')
+        for price in prices:
+            if price is not None and (isinstance(price, bool) or not isinstance(price, (int, float))
+                                      or not math.isfinite(price) or price <= 0):
+                raise ValueError('price ceilings must be positive $ per 1M tokens')
         self.provider = provider
         self.model = model
         self.max_output_tokens = max_output_tokens
+        self.max_prompt_price_per_million = prices[0]
+        self.max_completion_price_per_million = prices[1]
         self.timeout = timeout
         self.opener = opener or build_opener(NoRedirect())
         self.recipe = {'provider': provider, 'model': model,
@@ -201,6 +212,13 @@ class JSONProvider:
                         # reference: responseFormat.text.mimeType string enum).
                         'responseFormat': {'text': {'mimeType': 'APPLICATION_JSON', 'schema': schema}}}}
         if self.provider == 'openrouter':
+            routing = {'require_parameters': True}
+            # An OpenRouter-enforced $ per 1M token ceiling: endpoints priced
+            # higher never serve the request, so the token budget stays a real
+            # dollar cap even if routing would pick a pricier endpoint.
+            if self.max_prompt_price_per_million is not None:
+                routing['max_price'] = {'prompt': self.max_prompt_price_per_million,
+                                        'completion': self.max_completion_price_per_million}
             return {'model': self.model,
                     'messages': [{'role': 'user', 'content': prompt}],
                     'max_tokens': self.max_output_tokens,
@@ -208,7 +226,7 @@ class JSONProvider:
                                         'json_schema': {'name': 'extraction', 'strict': True,
                                                         'schema': schema}},
                     # Route only to endpoints that can enforce the schema.
-                    'provider': {'require_parameters': True}}
+                    'provider': routing}
         return {'model': self.model, 'input': prompt, 'store': False,
                 'max_output_tokens': self.max_output_tokens,
                 'text': {'format': {'type': 'json_schema', 'name': 'extraction',

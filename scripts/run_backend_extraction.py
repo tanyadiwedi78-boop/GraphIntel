@@ -1,0 +1,162 @@
+"""Run the Phase 1 extraction backend over the first N saved chunks.
+
+Setup, in order:
+1. Start Redis on this laptop (see the Redis notes in configs/backend.yaml).
+2. Fill the provider model in configs/backend.yaml (OpenRouter; a priced
+   model also needs allow_paid: true after a spend limit is approved).
+3. Put your key in .env (OPENROUTER_API_KEY).
+4. Set live_authorized: true in configs/backend.yaml, then:
+   python scripts/run_backend_extraction.py
+
+A re-run is safe for finished chunks: a chunk with a saved result is never
+sent again. Retries and ambiguous timeouts can still send one chunk's text
+to the provider more than once; on a free model that costs request quota,
+on a priced one fractions of a cent.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import redis.asyncio as aioredis
+
+from app.extraction.backend_config import BackendConfigError, load_backend_config
+from app.extraction.backend_runner import BackendRunner
+from app.graph.ontology import OntologyError, load_ontology
+
+CONFIG_PATH = Path("configs/backend.yaml")
+ONTOLOGY_PATH = Path("configs/ontology.json")
+CHUNKS_PATH = Path("data/chunks/chunks.jsonl")
+REPORTS_ROOT = Path("reports")
+
+
+def read_chunks(path: Path, count: int) -> list:
+    chunks = []
+    with path.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            line = line.strip()
+            if line:
+                chunks.append(json.loads(line))
+            if len(chunks) >= count:
+                break
+    return chunks
+
+
+def print_summary(summary: dict) -> None:
+    print("")
+    print("Run " + summary["run_id"] + " finished.")
+    print("Chunks selected: " + str(summary["chunks_selected"]))
+    outcomes = summary["outcomes"]
+    print("  extracted now:        " + str(outcomes["accepted"]))
+    print("  reused from cache:    " + str(outcomes["cached"]))
+    print("  locked by another:    " + str(outcomes["locked"]))
+    print("  dead-lettered:        " + str(outcomes["dead_lettered"]))
+    print("  not started:          " + str(outcomes["remaining"]))
+    stopped = summary.get("stopped_early")
+    if stopped is not None:
+        print("")
+        print("Stopped early: " + stopped["what_happened"] + ".")
+        print("All finished chunks are saved; nothing crashed.")
+        print("Run the same command again to continue from where it stopped.")
+    print("")
+    print("Benchmarks (measured this run):")
+    print("  chunks per request: " + str(summary["chunks_per_request"])
+          + " (one chunk per API call, by design; retries add calls, not chunks)")
+    print("Wall time: " + str(summary["wall_seconds"]) + " seconds"
+          + " (" + str(summary["chunks_per_minute"]) + " chunks/minute, measured)")
+    for provider in summary["providers"]:
+        print("")
+        print("Provider " + provider["provider"] + " (" + provider["model"] + "):")
+        print("  calls: " + str(provider["calls"]) + ", accepted: " + str(provider["accepted"]))
+        print("  failures: " + (json.dumps(provider["failures"], sort_keys=True)
+                               if provider["failures"] else "none"))
+        print("  input tokens: " + str(provider["input_tokens"])
+              + ", output tokens: " + str(provider["output_tokens"]))
+        if provider["token_budget"] is not None:
+            print("  token budget: " + str(provider["token_budget_used"]) + " of "
+                  + str(provider["token_budget"])
+                  + " counted (conservative: counted never falls below billed)")
+        print("  spend: " + str(provider["spend_usd"]))
+        print("  circuit breaker: " + provider["breaker"])
+    print("")
+    waiting = summary["dead_lettered_waiting_review"]
+    if waiting:
+        print(str(waiting) + " chunk(s) wait in the dead-letter queue for your review.")
+        print("They are listed in " + summary["reports_folder"] + "/dead-letter.jsonl")
+    print_quality(summary["quality"])
+    nodes = summary["graph_nodes"]
+    print("Graph nodes: " + str(nodes["entity_mentions"]) + " mentions -> "
+          + str(nodes["unique_nodes"]) + " unique nodes (" + str(nodes["duplicates_merged"])
+          + " duplicates merged; " + nodes["rule"] + ")")
+    print("Event log (every failure, limit and stop): " + summary["events_file"])
+    print("Per-chunk outcomes and tokens: " + summary["reports_folder"] + "/results.jsonl")
+    print("Summary saved to " + summary["reports_folder"] + "/summary.json")
+    print(summary["measured"] + ". " + summary["not_measured"] + ".")
+
+
+def print_quality(quality: dict) -> None:
+    status = quality.get("status")
+    if status != "scored against reviewed labels":
+        print("Quality: " + str(status) + " - " + str(quality.get("reason")))
+        return
+    print("Quality against your reviewed labels (measured):")
+    for name in ("entity_f1", "entity_precision", "entity_recall",
+                 "relationship_f1", "relationship_precision", "relationship_recall",
+                 "quote_containment_rate"):
+        metric = quality.get(name, {})
+        value = metric.get("value")
+        shown = str(round(value, 3)) if isinstance(value, float) else "unavailable"
+        print("  " + name + ": " + shown + " (" + str(metric.get("status")) + ")")
+    coverage = quality.get("coverage", {})
+    print("  reviewed labels: " + str(coverage.get("reviewed_labels"))
+          + ", unreviewed: " + str(coverage.get("unreviewed_labels")))
+
+
+async def amain() -> int:
+    try:
+        plan = load_backend_config(CONFIG_PATH)
+        ontology = load_ontology(ONTOLOGY_PATH)
+    except (BackendConfigError, OntologyError) as error:
+        print("Config problem: " + str(error))
+        return 1
+    if not CHUNKS_PATH.exists():
+        print("No chunks at " + str(CHUNKS_PATH) + ". Run scripts/build_chunks.py first.")
+        return 1
+    store = aioredis.from_url(plan.redis_url, decode_responses=True)
+    try:
+        await store.ping()
+    except Exception:
+        print("Cannot reach Redis at " + plan.redis_url + ".")
+        print("Start Redis first, then run again. On Windows the simplest option")
+        print("is Memurai (memurai.com, free developer edition) or Redis inside WSL:")
+        print("  wsl --install, then in Ubuntu: sudo apt install redis-server")
+        print("  and: redis-server")
+        return 1
+    chunks = read_chunks(CHUNKS_PATH, plan.chunk_count)
+    if len(chunks) < plan.chunk_count:
+        print("Only " + str(len(chunks)) + " chunks exist; running on those.")
+    print("Selected " + str(len(chunks)) + " chunks, concurrency "
+          + str(plan.concurrency) + ", providers: "
+          + " then ".join(item.provider for item in plan.providers) + ".")
+    runner = BackendRunner(plan, ontology, store, REPORTS_ROOT)
+    try:
+        summary = await runner.run(chunks)
+    except ValueError as error:
+        print("Run blocked: " + str(error))
+        return 1
+    finally:
+        await store.aclose()
+    print_summary(summary)
+    return 0
+
+
+def main() -> int:
+    return asyncio.run(amain())
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

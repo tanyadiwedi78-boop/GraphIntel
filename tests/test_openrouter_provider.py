@@ -40,6 +40,20 @@ def test_openrouter_body_is_chat_completions_with_strict_schema_and_routing():
     assert body['provider'] == {'require_parameters': True}
 
 
+def test_openrouter_body_caps_endpoint_prices_when_set():
+    provider = JSONProvider('openrouter', MODEL, 100,
+                            max_prompt_price_per_million=0.18,
+                            max_completion_price_per_million=0.5)
+    body = provider.body('same prompt', {'type': 'object'})
+    assert body['provider'] == {'require_parameters': True,
+                                'max_price': {'prompt': 0.18, 'completion': 0.5}}
+
+
+def test_openrouter_price_ceilings_come_as_a_pair():
+    with pytest.raises(ValueError, match='pair'):
+        JSONProvider('openrouter', MODEL, 100, max_prompt_price_per_million=0.18)
+
+
 def test_openrouter_endpoint_and_key_variable(monkeypatch):
     monkeypatch.setenv('OPENROUTER_API_KEY', 'offline-not-a-key')
     provider = JSONProvider('openrouter', MODEL, 100)

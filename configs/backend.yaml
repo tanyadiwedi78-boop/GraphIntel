@@ -1,0 +1,78 @@
+# Phase 1 extraction backend: one OpenRouter provider, Redis state, circuit breaker.
+# This file grants no live authority. Fill the model on run day, keep the key
+# in .env, and set live_authorized: true only then.
+backend:
+  # Redis must run on this laptop. Windows options: Memurai (memurai.com,
+  # free developer edition) or Redis inside WSL (wsl --install, then
+  # sudo apt install redis-server in Ubuntu, then redis-server).
+  redis_url: redis://localhost:6379/0
+  # Async workers. Sized to the provider RPM; the pacer still enforces the
+  # window, so more workers never means more calls.
+  concurrency: 4
+  # First real run: a 5-chunk measured pilot, so the real token usage shape
+  # (including reasoning tokens) is seen on a few cents before the 500.
+  # After the pilot prints its numbers, set chunk_count: 500 and run the
+  # same command again. A chunk with a saved result is never sent again, so
+  # a stopped run resumes without re-sending finished chunks. Retries and
+  # ambiguous timeouts can still send one chunk's text to the provider more
+  # than once.
+  chunk_count: 5
+  result_ttl_seconds: 604800
+  lock_ttl_seconds: 300
+  live_authorized: false
+  # Spend approved by her Dec 3: up to $1 on OpenRouter for this run.
+  # allow_paid: true is that approval in config form. The $1 is enforced
+  # where it counts: on OpenRouter itself. The run guide has her create a
+  # DEDICATED API key with a $1 credit limit (the key's own hard cap, per
+  # the Dec 4 OpenRouter docs) and fund the account with about $1. Only
+  # requests in flight when the limit trips can land after it, fractions of
+  # a cent at this model's prices.
+  # The in-code layers below are defense in depth, NOT proof:
+  #   1. max_price routing ($0.18/1M prompt, $0.50/1M completion) keeps
+  #      pricier endpoints from serving a request.
+  #   2. The token budget stops the run at 2,000,000 counted tokens, and
+  #      counted tokens never fall below REPORTED tokens: a response
+  #      without usage, a retry and an ambiguous timeout all keep their
+  #      full reservation, and a crash leaves it in Redis.
+  # What the code cannot guarantee: a wiped Redis loses the ledger, and
+  # reported usage is whatever the endpoint returns (reasoning tokens are
+  # billed as output; OpenRouter's normalized completion_tokens should
+  # include them, but that is only verified by the live pilot, not here).
+  # Typical routing is far cheaper ($0.07-0.18/1M), so the real spend should
+  # stay near the $0.12-0.16 estimate for 500 chunks. The run STOPS CLEANLY
+  # with budget_exhausted if the token cap is reached, with HTTP 402 when
+  # the key limit or balance is spent, and with an HTTP 404 request_error
+  # if every capable endpoint gets pricier than the ceilings.
+  allow_paid: true
+  # Optional: a labels file for the quality block in the run summary
+  # (same shape review_extraction.py --write-labels produces). Null means the
+  # quality block prints unavailable, never zero.
+  labels_path: null
+  providers:
+    # One provider only, so there is no failover: when the breaker opens,
+    # the chunk waits for the next launch instead of switching provider.
+    # Her pick (Dec 3, verified in the live catalog): 12 endpoints serve it;
+    # several enforce the strict JSON schema. Recheck on run day if days pass.
+    - provider: openrouter
+      model: deepseek/deepseek-v4-flash
+      max_output_tokens: 4096
+      rpm: 20
+      tpm: null
+      # The $1 approval as a token cap (see allow_paid above).
+      token_budget: 2000000
+      # OpenRouter max_price routing (Dec 3 docs): only endpoints at or below
+      # these $ per 1M token prices may serve a request. Mancer 2 was the
+      # priciest schema-capable endpoint on Dec 3; Azure ($0.21/$0.56) is
+      # excluded. Recheck endpoint prices on run day if days pass.
+      max_prompt_price_per_million: 0.18
+      max_completion_price_per_million: 0.50
+  breaker:
+    # Consecutive 429/5xx/transport failures that trip the provider open.
+    failure_streak_to_open: 3
+    # Seconds an open provider waits before one probe call is allowed.
+    cooldown_seconds: 60
+  retry:
+    # Bounded attempts per chunk before the dead-letter queue.
+    per_provider_attempts: 2
+    base_seconds: 2
+    max_wait_seconds: 60
