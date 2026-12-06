@@ -149,3 +149,17 @@ def test_common_schema_keeps_strict_mode_shape(ontology):
     for node in objects:
         assert node.get('additionalProperties') is False
         assert set(node.get('properties') or {}) == set(node.get('required') or [])
+
+
+def test_openrouter_body_uses_models_list_with_required_parameters():
+    provider = JSONProvider('openrouter', 'a/x:free', 4096,
+                            fallback_models=['b/y:free', 'c/z:free'])
+    body = provider.body('p', {'type': 'object'})
+    assert 'model' not in body
+    assert body['models'] == ['a/x:free', 'b/y:free', 'c/z:free']
+    assert body['provider']['require_parameters'] is True
+
+
+def test_fallback_models_are_openrouter_only():
+    with pytest.raises(ValueError):
+        JSONProvider('gemini', 'g', 4096, fallback_models=['x'])

@@ -129,3 +129,19 @@ def test_duplicate_provider_rejected(tmp_path):
     with pytest.raises(BackendConfigError, match="once"):
         load_backend_config(write(tmp_path, VALID.replace(
             "  breaker:", second + "  breaker:")))
+
+
+FALLBACK = "      fallback_models:\n        - other/name:free\n      daily_request_cap: 50\n"
+
+
+def test_fallback_models_and_daily_cap_load(tmp_path):
+    text = VALID.replace("      rpm: 20\n", FALLBACK + "      rpm: 20\n")
+    item = load_backend_config(write(tmp_path, text)).providers[0]
+    assert item.fallback_models == ("other/name:free",)
+    assert item.daily_request_cap == 50
+
+
+def test_paid_fallback_rejected_without_allow_paid(tmp_path):
+    text = VALID.replace("      rpm: 20\n", FALLBACK.replace("other/name:free", "other/name") + "      rpm: 20\n")
+    with pytest.raises(BackendConfigError, match="fallback model"):
+        load_backend_config(write(tmp_path, text))

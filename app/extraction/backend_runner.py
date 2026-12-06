@@ -44,7 +44,7 @@ POLICY_VERSION = "backend-single-provider-v1"
 # Failures that stop the whole run at once, on the first occurrence: her
 # golden gate (stop on the first 401/402/403/429) plus a spent token budget.
 STOP_NOW = frozenset({"rate_limit", "authentication_error", "request_error",
-                      "budget_exhausted"})
+                      "budget_exhausted", "daily_cap"})
 
 HUMAN_REASONS = {
     "rate_limit": "the provider rate limit was hit",
@@ -59,6 +59,7 @@ HUMAN_REASONS = {
     "request_error": "the provider rejected the request",
     "no_provider_available": "every provider circuit breaker was open",
     "budget_exhausted": "the provider token budget was spent",
+    "daily_cap": "the daily request cap was reached",
     "unexpected": "an unexpected error while processing this chunk",
 }
 
@@ -84,7 +85,8 @@ class BackendRunner:
             self.providers = [JSONProvider(item.provider, item.model,
                                            item.max_output_tokens,
                                            max_prompt_price_per_million=item.max_prompt_price_per_million,
-                                           max_completion_price_per_million=item.max_completion_price_per_million)
+                                           max_completion_price_per_million=item.max_completion_price_per_million,
+                                           fallback_models=list(item.fallback_models))
                               for item in plan.providers]
         rpm_by_name = {item.provider: item for item in plan.providers}
         self.pacers = {name: Pacer(item.rpm, item.tpm)
@@ -92,6 +94,7 @@ class BackendRunner:
         self.breakers = {provider.provider: circuit_breaker.CircuitBreaker(
             store, provider.provider, plan.breaker) for provider in self.providers}
         self.budgets = {item.provider: item.token_budget for item in plan.providers}
+        self.daily_caps = {item.provider: item.daily_request_cap for item in plan.providers}
         self._stop_failure: Optional[Failure] = None
 
     async def preflight(self) -> None:
@@ -102,8 +105,9 @@ class BackendRunner:
                 "and the Gemini pick is confirmed in AI Studio")
         await self.store.ping()
         for provider in self.providers:
+            models = [provider.model] + list(getattr(provider, "fallback_models", []))
             if (provider.provider == "openrouter"
-                    and not provider.model.endswith(":free")
+                    and not all(model.endswith(":free") for model in models)
                     and not self.plan.allow_paid):
                 raise ValueError("OpenRouter backend execution is free-only unless "
                                  "allow_paid: true is set after a spend limit is "
@@ -170,6 +174,14 @@ class BackendRunner:
         for attempt in range(self.plan.retry.per_provider_attempts):
             if attempt > 0 and not await self._backoff(attempt, result):
                 return False, failure
+            if not await self._take_daily_request(provider):
+                failure = Failure("daily_cap", "Daily request cap reached.")
+                self._log_event("daily_cap", chunk["chunk_id"],
+                                cap=self.daily_caps[provider.provider],
+                                what_happened=human_reason("daily_cap"))
+                if self._stop_failure is None:
+                    self._stop_failure = failure
+                return False, failure
             reserved = self._reserved_tokens(provider, prompt)
             if not await budget.reserve(self.store, provider.provider, reserved,
                                         self.budgets[provider.provider]):
@@ -204,6 +216,7 @@ class BackendRunner:
                 await breaker.record_success()
                 tokens = token_counts(result.get("usage"))
                 record.update(provider=provider.provider, model=provider.model,
+                              served_model=self._served_model(result, provider.model),
                               policy=POLICY_VERSION, run_id=self.run_id,
                               latency_seconds=result.get("request_seconds"))
                 key = idempotency.result_key(self.ontology.fingerprint(), chunk)
@@ -245,6 +258,26 @@ class BackendRunner:
         with (self.folder / "dead-letter.jsonl").open("a", encoding="utf-8") as out:
             out.write(body + "\n")
 
+    async def _take_daily_request(self, provider) -> bool:
+        """Count one request against today's UTC cap; False once the cap is used up."""
+        cap = self.daily_caps.get(provider.provider)
+        if cap is None:
+            return True
+        day = datetime.now(timezone.utc).strftime("%Y%m%d")
+        used = await self.store.incr("graphintel:daily:" + provider.provider + ":" + day)
+        return used <= cap
+
+    @staticmethod
+    def _served_model(result: dict, requested: str) -> str:
+        """Model that answered, read from the provider response envelope."""
+        try:
+            served = json.loads(result.get("raw_envelope") or "{}").get("model")
+        except (ValueError, AttributeError):
+            served = None
+        if isinstance(served, str) and served:
+            return served
+        return "unavailable (provider did not report; requested " + requested + ")"
+
     def _log_event(self, kind: str, chunk_id: Optional[str] = None, **details) -> None:
         """Append one line to events.jsonl: every failure, limit and stop, with time."""
         line = {"at": datetime.now(timezone.utc).isoformat(), "run_id": self.run_id,
@@ -281,6 +314,7 @@ class BackendRunner:
                 "cache_hit": cache_hit, "accepted": record.get("accepted"),
                 "provider": record.get("provider"),
                 "model": record.get("model"),
+                "served_model": record.get("served_model", "unavailable (no successful response)"),
                 "requests": shown_requests,
                 "input_tokens": shown_input,
                 "output_tokens": shown_output,

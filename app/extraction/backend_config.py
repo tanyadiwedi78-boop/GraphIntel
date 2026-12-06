@@ -27,6 +27,8 @@ class ProviderPlan:
     token_budget: Optional[int] = None
     max_prompt_price_per_million: Optional[float] = None
     max_completion_price_per_million: Optional[float] = None
+    fallback_models: tuple = ()
+    daily_request_cap: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -121,8 +123,17 @@ def _parse_provider(raw, position: int, allow_paid: bool) -> ProviderPlan:
         raise BackendConfigError(
             "a paid openrouter model needs token_budget and both price "
             "ceilings, so the approved spend stays a verified dollar cap")
+    fallbacks = raw.get("fallback_models") or []
+    if not isinstance(fallbacks, list) or not all(isinstance(m, str) and m.strip() for m in fallbacks):
+        raise BackendConfigError("fallback_models must be a list of model ids")
+    if fallbacks and name != "openrouter":
+        raise BackendConfigError("fallback_models only apply to openrouter")
+    if name == "openrouter" and not allow_paid and not all(m.endswith(":free") for m in fallbacks):
+        raise BackendConfigError("every fallback model must end in :free unless allow_paid: true")
+    cap_raw = raw.get("daily_request_cap")
+    cap = None if cap_raw is None else _positive_int(cap_raw, "daily_request_cap", 1, 10 ** 6)
     return ProviderPlan(name, model, max_output, rpm, tpm, token_budget,
-                        prompt_price, completion_price)
+                        prompt_price, completion_price, tuple(m.strip() for m in fallbacks), cap)
 
 
 def _parse_breaker(raw) -> BreakerPlan:

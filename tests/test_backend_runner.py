@@ -388,3 +388,37 @@ def test_duplicate_entities_merge_to_one_node(tmp_path):
         await store.aclose()
 
     asyncio.run(scenario())
+
+
+def test_daily_cap_stops_the_run_with_an_event(tmp_path):
+    async def scenario():
+        plan = [ProviderPlan("openrouter", "fake:free", 4096, 100000.0, None,
+                             None, None, None, (), 2)]
+        store, provider, runner = start(tmp_path, [], dynamic_id=True, providers=plan,
+                                        concurrency=1)
+        chunks = [make_chunk(number) for number in range(1, 6)]
+        summary = await runner.run(chunks)
+        assert provider.calls == 2
+        assert summary["stopped_early"]["category"] == "daily_cap"
+        events = (runner.folder / "events.jsonl").read_text(encoding="utf-8")
+        assert "daily_cap" in events
+        await store.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_served_model_comes_from_the_response_envelope(tmp_path):
+    async def scenario():
+        result = good_result()
+        result["raw_envelope"] = json.dumps({"model": "google/gemma-4-31b-it:free"})
+        store, provider, runner = start(tmp_path, [result, good_result()], dynamic_id=True,
+                                        concurrency=1)
+        await runner.run([make_chunk(1), make_chunk(2)])
+        rows = [json.loads(line) for line in
+                (runner.folder / "results.jsonl").read_text(encoding="utf-8").splitlines()]
+        served = sorted(row["served_model"] for row in rows)
+        assert served[0] == "google/gemma-4-31b-it:free"
+        assert served[1].startswith("unavailable")
+        await store.aclose()
+
+    asyncio.run(scenario())

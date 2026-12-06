@@ -91,7 +91,8 @@ class JSONProvider:
     def __init__(self, provider: str, model: str, max_output_tokens: int,
                  timeout: float = 120, opener: Optional[Any] = None,
                  max_prompt_price_per_million: Optional[float] = None,
-                 max_completion_price_per_million: Optional[float] = None) -> None:
+                 max_completion_price_per_million: Optional[float] = None,
+                 fallback_models: Optional[list] = None) -> None:
         # OpenRouter model ids look like "vendor/name:free", so they keep / and :.
         pattern = r'[A-Za-z0-9._/:~-]+' if provider == 'openrouter' else r'[A-Za-z0-9._-]+'
         if provider not in ('gemini', 'openai', 'openrouter') or not re.fullmatch(pattern, model):
@@ -108,6 +109,9 @@ class JSONProvider:
         self.provider = provider
         self.model = model
         self.max_output_tokens = max_output_tokens
+        self.fallback_models = list(fallback_models or [])
+        if provider != 'openrouter' and self.fallback_models:
+            raise ValueError('fallback models only apply to openrouter')
         self.max_prompt_price_per_million = prices[0]
         self.max_completion_price_per_million = prices[1]
         self.timeout = timeout
@@ -219,7 +223,7 @@ class JSONProvider:
             if self.max_prompt_price_per_million is not None:
                 routing['max_price'] = {'prompt': self.max_prompt_price_per_million,
                                         'completion': self.max_completion_price_per_million}
-            return {'model': self.model,
+            body = {'model': self.model,
                     'messages': [{'role': 'user', 'content': prompt}],
                     'max_tokens': self.max_output_tokens,
                     'response_format': {'type': 'json_schema',
@@ -227,6 +231,11 @@ class JSONProvider:
                                                         'schema': schema}},
                     # Route only to endpoints that can enforce the schema.
                     'provider': routing}
+            if self.fallback_models:
+                # Ordered models list replaces the single model field.
+                del body['model']
+                body['models'] = [self.model] + self.fallback_models
+            return body
         return {'model': self.model, 'input': prompt, 'store': False,
                 'max_output_tokens': self.max_output_tokens,
                 'text': {'format': {'type': 'json_schema', 'name': 'extraction',
