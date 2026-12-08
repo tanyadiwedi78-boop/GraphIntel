@@ -145,3 +145,31 @@ def test_paid_fallback_rejected_without_allow_paid(tmp_path):
     text = VALID.replace("      rpm: 20\n", FALLBACK.replace("other/name:free", "other/name") + "      rpm: 20\n")
     with pytest.raises(BackendConfigError, match="fallback model"):
         load_backend_config(write(tmp_path, text))
+
+
+GROQ = ("    - provider: groq\n      model: qwen/qwen3.8-27b\n"
+        "      max_output_tokens: 4096\n      rpm: 2\n      tpm: null\n"
+        "      daily_request_cap: 55\n")
+
+
+def test_groq_free_model_loads(tmp_path):
+    plan = load_backend_config(write(tmp_path, VALID.replace("      tpm: null\n",
+                                                             "      tpm: null\n" + GROQ)))
+    assert [item.provider for item in plan.providers] == ["openrouter", "groq"]
+    assert plan.providers[1].model == "qwen/qwen3.8-27b"
+    assert plan.providers[1].daily_request_cap == 55
+
+
+def test_groq_model_outside_the_free_list_rejected(tmp_path):
+    text = VALID.replace("      tpm: null\n",
+                         "      tpm: null\n" + GROQ.replace("qwen/qwen3.8-27b", "meta-llama/llama-4-maverick-17b-128e-instruct"))
+    with pytest.raises(BackendConfigError, match="free-only"):
+        load_backend_config(write(tmp_path, text))
+
+
+def test_groq_any_model_loads_when_paid_allowed(tmp_path):
+    text = VALID.replace("  allow_paid: false", "  allow_paid: true")
+    text = text.replace("      tpm: null\n",
+                        "      tpm: null\n" + GROQ.replace("qwen/qwen3.8-27b", "meta-llama/llama-4-maverick-17b-128e-instruct"))
+    plan = load_backend_config(write(tmp_path, text))
+    assert plan.providers[1].model == "meta-llama/llama-4-maverick-17b-128e-instruct"

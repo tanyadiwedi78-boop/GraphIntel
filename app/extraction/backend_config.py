@@ -10,7 +10,10 @@ import yaml
 
 MAX_CONCURRENCY = 16
 MAX_CHUNKS_PER_RUN = 1500
-SUPPORTED_PROVIDERS = ("gemini", "openrouter")
+SUPPORTED_PROVIDERS = ("gemini", "openrouter", "groq")
+# Groq has no :free id suffix; free-tier membership is per account, so the
+# free models are an explicit list (console.groq.com/docs/rate-limits).
+FREE_GROQ_MODELS = ("qwen/qwen3.8-27b", "openai/gpt-oss-20b", "openai/gpt-oss-120b")
 
 
 class BackendConfigError(ValueError):
@@ -92,6 +95,10 @@ def _parse_provider(raw, position: int, allow_paid: bool) -> ProviderPlan:
             "OpenRouter backend execution is free-only unless allow_paid: true; "
             "the model must end in :free or allow_paid must be set after a "
             "spend limit is approved")
+    if name == "groq" and not allow_paid and model not in FREE_GROQ_MODELS:
+        raise BackendConfigError(
+            "Groq backend execution is free-only unless allow_paid: true; "
+            "the model must be one of " + ", ".join(FREE_GROQ_MODELS))
     max_output = _positive_int(raw.get("max_output_tokens"), "max_output_tokens", 1, 65536)
     rpm = _positive_number(raw.get("rpm"), "rpm of provider " + str(position))
     tpm_raw = raw.get("tpm")

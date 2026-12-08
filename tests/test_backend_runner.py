@@ -422,3 +422,51 @@ def test_served_model_comes_from_the_response_envelope(tmp_path):
         await store.aclose()
 
     asyncio.run(scenario())
+
+
+def test_daily_cap_falls_through_to_the_second_provider(tmp_path):
+    async def scenario():
+        plan = [ProviderPlan("openrouter", "fake:free", 4096, 100000.0, None,
+                             None, None, None, (), 1),
+                ProviderPlan("groq", "fake-groq", 4096, 100000.0, None,
+                             None, None, None, (), 55)]
+        store = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        first = FakeProvider("openrouter", "fake:free", [], dynamic_id=True)
+        second = FakeProvider("groq", "fake-groq", [], dynamic_id=True)
+        runner = BackendRunner(make_plan(providers=plan, concurrency=1),
+                               ONTOLOGY, store, tmp_path,
+                               providers=[first, second])
+        chunks = [make_chunk(number) for number in range(1, 4)]
+        summary = await runner.run(chunks)
+        # One OpenRouter call, then its cap of 1 sends the rest to Groq.
+        assert first.calls == 1
+        assert second.calls == 2
+        assert summary["outcomes"]["accepted"] == 3
+        assert summary["outcomes"]["remaining"] == 0
+        assert summary["stopped_early"] is None
+        await store.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_run_stops_when_every_provider_hits_its_daily_cap(tmp_path):
+    async def scenario():
+        plan = [ProviderPlan("openrouter", "fake:free", 4096, 100000.0, None,
+                             None, None, None, (), 1),
+                ProviderPlan("groq", "fake-groq", 4096, 100000.0, None,
+                             None, None, None, (), 1)]
+        store = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        first = FakeProvider("openrouter", "fake:free", [], dynamic_id=True)
+        second = FakeProvider("groq", "fake-groq", [], dynamic_id=True)
+        runner = BackendRunner(make_plan(providers=plan, concurrency=1),
+                               ONTOLOGY, store, tmp_path,
+                               providers=[first, second])
+        chunks = [make_chunk(number) for number in range(1, 5)]
+        summary = await runner.run(chunks)
+        assert summary["outcomes"]["accepted"] == 2
+        assert summary["stopped_early"]["category"] == "daily_cap"
+        assert summary["outcomes"]["remaining"] == 2
+        assert summary["outcomes"]["dead_lettered"] == 0
+        await store.aclose()
+
+    asyncio.run(scenario())

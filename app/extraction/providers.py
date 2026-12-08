@@ -93,9 +93,9 @@ class JSONProvider:
                  max_prompt_price_per_million: Optional[float] = None,
                  max_completion_price_per_million: Optional[float] = None,
                  fallback_models: Optional[list] = None) -> None:
-        # OpenRouter model ids look like "vendor/name:free", so they keep / and :.
-        pattern = r'[A-Za-z0-9._/:~-]+' if provider == 'openrouter' else r'[A-Za-z0-9._-]+'
-        if provider not in ('gemini', 'openai', 'openrouter') or not re.fullmatch(pattern, model):
+        # OpenRouter and Groq model ids look like "vendor/name:free", so they keep / and :.
+        pattern = r'[A-Za-z0-9._/:~-]+' if provider in ('openrouter', 'groq') else r'[A-Za-z0-9._-]+'
+        if provider not in ('gemini', 'openai', 'openrouter', 'groq') or not re.fullmatch(pattern, model):
             raise ValueError('explicit provider and model required')
         if type(max_output_tokens) is not int or max_output_tokens <= 0 or isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
             raise ValueError('positive output limit and timeout required')
@@ -193,6 +193,8 @@ class JSONProvider:
             return 'GEMINI_API_KEY'
         if self.provider == 'openrouter':
             return 'OPENROUTER_API_KEY'
+        if self.provider == 'groq':
+            return 'GROQ_API_KEY'
         return 'OPENAI_API_KEY'
 
     def endpoint(self):
@@ -202,6 +204,9 @@ class JSONProvider:
                     {'x-goog-api-key': key})
         if self.provider == 'openrouter':
             return ('https://openrouter.ai/api/v1/chat/completions',
+                    {'Authorization': 'Bearer ' + key})
+        if self.provider == 'groq':
+            return ('https://api.groq.com/openai/v1/chat/completions',
                     {'Authorization': 'Bearer ' + key})
         return 'https://api.openai.com/v1/responses', {'Authorization': 'Bearer ' + key}
 
@@ -236,6 +241,16 @@ class JSONProvider:
                 del body['model']
                 body['models'] = [self.model] + self.fallback_models
             return body
+        if self.provider == 'groq':
+            # OpenAI-compatible chat envelope; reasoning off so thinking
+            # tokens cannot eat the output cap (Groq docs: reasoning_effort).
+            return {'model': self.model,
+                    'messages': [{'role': 'user', 'content': prompt}],
+                    'max_tokens': self.max_output_tokens,
+                    'reasoning_effort': 'none',
+                    'response_format': {'type': 'json_schema',
+                                        'json_schema': {'name': 'extraction', 'strict': True,
+                                                        'schema': schema}}}
         return {'model': self.model, 'input': prompt, 'store': False,
                 'max_output_tokens': self.max_output_tokens,
                 'text': {'format': {'type': 'json_schema', 'name': 'extraction',
@@ -261,7 +276,8 @@ class JSONProvider:
                     for part in step.get('content', []):
                         if part.get('type') == 'text':
                             texts.append(part['text'])
-        elif self.provider == 'openrouter':
+        elif self.provider in ('openrouter', 'groq'):
+            # Same choices envelope for both OpenAI-compatible providers.
             choices = data.get('choices')
             if not isinstance(choices, list) or len(choices) != 1:
                 raise ValueError('incomplete or refused')

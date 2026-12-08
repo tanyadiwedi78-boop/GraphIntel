@@ -36,6 +36,17 @@ backend:
       tpm: null
       # Free tier: 50 requests per day under $10 lifetime credits; retries count.
       daily_request_cap: 50
+    - provider: groq
+      # Free-tier fallback when OpenRouter's day is spent. reasoning is off in
+      # the request, so 4096 output tokens fit the JSON answer.
+      model: qwen/qwen3.8-27b
+      max_output_tokens: 4096
+      # Groq free tier: 30 requests/min, 8000 tokens/min, 1000 requests/day,
+      # 200000 tokens/day. 2 rpm keeps a ~3.2k-token call under the token cap.
+      rpm: 2
+      tpm: null
+      # The 200k tokens/day tier cap binds first (~60 calls); 55 leaves room.
+      daily_request_cap: 55
   breaker:
     # Consecutive 429/5xx/transport failures that trip the provider open.
     failure_streak_to_open: 3

@@ -179,8 +179,9 @@ class BackendRunner:
                 self._log_event("daily_cap", chunk["chunk_id"],
                                 cap=self.daily_caps[provider.provider],
                                 what_happened=human_reason("daily_cap"))
-                if self._stop_failure is None:
-                    self._stop_failure = failure
+                # Not a run stop here: a later provider may still serve this
+                # chunk. _extract_with_retries stops the run once every
+                # provider has failed with a run-level category.
                 return False, failure
             reserved = self._reserved_tokens(provider, prompt)
             if not await budget.reserve(self.store, provider.provider, reserved,
@@ -189,8 +190,7 @@ class BackendRunner:
                                   "Provider token budget is spent.")
                 self._log_event("budget_exhausted", chunk["chunk_id"],
                                 what_happened=human_reason("budget_exhausted"))
-                if self._stop_failure is None:
-                    self._stop_failure = failure
+                # Same deferred stop as daily_cap: try the next provider first.
                 return False, failure
             await self.pacers[provider.provider].acquire(reserved)
             result = await self._call(provider, prompt)
@@ -334,6 +334,11 @@ class BackendRunner:
             if accepted:
                 return "accepted"
             last_failure = failure
+        # Every provider failed with a run-level category (cap, budget,
+        # rate limit, auth): stop the run now, after the fall-through.
+        if (self._stop_failure is None and last_failure is not None
+                and last_failure.category in STOP_NOW):
+            self._stop_failure = last_failure
         # A chunk stopped by a run-level condition is not dead-lettered: it
         # needs no review, only the next launch. Chunk-specific failures
         # (schema, safety, truncation) still dead-letter for her review.
