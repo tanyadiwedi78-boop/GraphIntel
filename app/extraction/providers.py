@@ -199,16 +199,18 @@ class JSONProvider:
 
     def endpoint(self):
         key = os.environ.get(self.key_variable(), '').strip()
+        # urllib's default UA is Cloudflare-blocked on some providers (Groq 403).
+        agent = {'User-Agent': 'Mozilla/5.0'}
         if self.provider == 'gemini':
             return ('https://generativelanguage.googleapis.com/v1beta/models/' + self.model + ':generateContent',
-                    {'x-goog-api-key': key})
+                    {'x-goog-api-key': key, **agent})
         if self.provider == 'openrouter':
             return ('https://openrouter.ai/api/v1/chat/completions',
-                    {'Authorization': 'Bearer ' + key})
+                    {'Authorization': 'Bearer ' + key, **agent})
         if self.provider == 'groq':
             return ('https://api.groq.com/openai/v1/chat/completions',
-                    {'Authorization': 'Bearer ' + key})
-        return 'https://api.openai.com/v1/responses', {'Authorization': 'Bearer ' + key}
+                    {'Authorization': 'Bearer ' + key, **agent})
+        return 'https://api.openai.com/v1/responses', {'Authorization': 'Bearer ' + key, **agent}
 
     def body(self, prompt, schema):
         # Same common JSON schema/prompt for sync and native batch. Only the

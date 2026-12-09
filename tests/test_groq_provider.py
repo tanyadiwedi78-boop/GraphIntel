@@ -32,7 +32,19 @@ def test_groq_endpoint_and_key_variable(monkeypatch):
     assert provider.key_variable() == 'GROQ_API_KEY'
     url, headers = provider.endpoint()
     assert url == 'https://api.groq.com/openai/v1/chat/completions'
-    assert headers == {'Authorization': 'Bearer test-key'}
+    assert headers == {'Authorization': 'Bearer test-key', 'User-Agent': 'Mozilla/5.0'}
+
+
+def test_every_provider_sends_a_browser_user_agent(monkeypatch):
+    # Cloudflare can 403 urllib's default UA; every provider must override it.
+    monkeypatch.setenv('GROQ_API_KEY', 'test-key')
+    monkeypatch.setenv('OPENROUTER_API_KEY', 'test-key')
+    monkeypatch.setenv('GEMINI_API_KEY', 'test-key')
+    monkeypatch.setenv('OPENAI_API_KEY', 'test-key')
+    for name, model in [('groq', MODEL), ('openrouter', 'vendor/model:free'),
+                        ('gemini', 'gemini-3.5-flash-lite'), ('openai', 'gpt-5')]:
+        _, headers = JSONProvider(name, model, 100).endpoint()
+        assert headers.get('User-Agent') == 'Mozilla/5.0', name
 
 
 def test_groq_output_text_reads_the_choices_envelope():
