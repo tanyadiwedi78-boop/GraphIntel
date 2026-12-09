@@ -71,7 +71,8 @@ def transport_failure(result: Dict[str, Any]) -> Optional[Failure]:
     if status == 429:
         return Failure(
             "rate_limit",
-            "HTTP 429: stop this run, do not switch providers.",
+            "HTTP 429: provider rate limit. With another provider configured "
+            "the chunk moves on; when every provider is limited the run stops.",
             systemic=True,
         )
     if outcome == "http_failure_retry_after_unparseable":

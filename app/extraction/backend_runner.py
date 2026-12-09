@@ -234,11 +234,16 @@ class BackendRunner:
             counted = failure.category in circuit_breaker.BREAKER_CATEGORIES
             state = await breaker.record_failure(counted)
             if state.state == circuit_breaker.OPEN:
-                if self._stop_failure is None:
+                # A 429 is provider-specific: fall through to the next
+                # provider; the stop is set after the loop only when every
+                # provider has failed with a run-level category.
+                if (self._stop_failure is None
+                        and failure.category != "rate_limit"):
                     self._stop_failure = failure
                 return False, failure
             if failure.category in STOP_NOW:
-                if self._stop_failure is None:
+                if (self._stop_failure is None
+                        and failure.category != "rate_limit"):
                     self._stop_failure = failure
                 return False, failure
             if not failure.retryable:

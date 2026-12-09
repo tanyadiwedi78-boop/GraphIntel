@@ -470,3 +470,67 @@ def test_run_stops_when_every_provider_hits_its_daily_cap(tmp_path):
         await store.aclose()
 
     asyncio.run(scenario())
+
+
+def two_provider_plan():
+    return [ProviderPlan("openrouter", "fake:free", 4096, 100000.0, None,
+                         None, None, None, (), 50),
+            ProviderPlan("groq", "fake-groq", 4096, 100000.0, None,
+                         None, None, None, (), 55)]
+
+
+def start_two(tmp_path, first_steps, second_steps, **overrides):
+    store = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    first = FakeProvider("openrouter", "fake:free", first_steps, dynamic_id=True)
+    second = FakeProvider("groq", "fake-groq", second_steps, dynamic_id=True)
+    runner = BackendRunner(make_plan(providers=two_provider_plan(), **overrides),
+                           ONTOLOGY, store, tmp_path, providers=[first, second])
+    return store, first, second, runner
+
+
+def test_rate_limit_falls_through_to_the_second_provider(tmp_path):
+    async def scenario():
+        store, first, second, runner = start_two(
+            tmp_path, [CallFailure("http_failure", 429)], [], concurrency=1)
+        chunks = [make_chunk(number) for number in range(1, 4)]
+        summary = await runner.run(chunks)
+        # chunk 1: OpenRouter 429, Groq answers. chunks 2-3: OpenRouter answers.
+        assert first.calls == 3
+        assert second.calls == 1
+        assert summary["outcomes"]["accepted"] == 3
+        assert summary["stopped_early"] is None
+        await store.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_run_stops_when_every_provider_is_rate_limited(tmp_path):
+    async def scenario():
+        store, first, second, runner = start_two(
+            tmp_path, [CallFailure("http_failure", 429)],
+            [CallFailure("http_failure", 429)], concurrency=1)
+        chunks = [make_chunk(number) for number in range(1, 4)]
+        summary = await runner.run(chunks)
+        assert first.calls == 1
+        assert second.calls == 1
+        assert summary["outcomes"]["accepted"] == 0
+        assert summary["outcomes"]["dead_lettered"] == 0
+        assert summary["outcomes"]["remaining"] == 3
+        assert summary["stopped_early"]["category"] == "rate_limit"
+        await store.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_authentication_error_still_stops_with_a_second_provider(tmp_path):
+    async def scenario():
+        store, first, second, runner = start_two(
+            tmp_path, [CallFailure("http_failure", 401)], [], concurrency=1)
+        chunks = [make_chunk(number) for number in range(1, 4)]
+        summary = await runner.run(chunks)
+        assert first.calls == 1
+        assert summary["stopped_early"]["category"] == "authentication_error"
+        assert summary["outcomes"]["remaining"] == 2
+        await store.aclose()
+
+    asyncio.run(scenario())
