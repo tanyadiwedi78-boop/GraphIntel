@@ -85,6 +85,11 @@ def prompt_token_split(prompt: str, text: str, schema: dict) -> dict:
             "chunk_text_tokens": estimate_tokens(text)}
 
 
+def _shown(value, missing: str):
+    # A missing number is said out loud rather than printed as null.
+    return value if value is not None else missing
+
+
 class BackendRunner:
     def __init__(self, plan: BackendPlan, ontology, store, reports_root: Path,
                  providers: Optional[list] = None) -> None:
@@ -346,26 +351,18 @@ class BackendRunner:
                       split: Optional[dict] = None) -> None:
         self._count_nodes(record)
         if cache_hit:
-            shown_input = "not applicable (reused from cache)"
-            shown_output = "not applicable (reused from cache)"
-            shown_fixed = "not applicable (reused from cache)"
-            shown_chunk = "not applicable (reused from cache)"
+            reused = "not applicable (reused from cache)"
+            shown_input = shown_output = shown_fixed = shown_chunk = reused
             shown_requests = 0
         else:
             tokens = tokens or {}
             split = split or {}
-            shown_input = tokens.get("input")
-            shown_output = tokens.get("output")
-            shown_fixed = split.get("prompt_fixed_tokens")
-            shown_chunk = split.get("chunk_text_tokens")
-            if shown_input is None:
-                shown_input = "unavailable (provider did not report)"
-            if shown_output is None:
-                shown_output = "unavailable (provider did not report)"
-            if shown_fixed is None:
-                shown_fixed = "unavailable (prompt could not be split)"
-            if shown_chunk is None:
-                shown_chunk = "unavailable (prompt could not be split)"
+            no_usage = "unavailable (provider did not report)"
+            no_split = "unavailable (prompt could not be split)"
+            shown_input = _shown(tokens.get("input"), no_usage)
+            shown_output = _shown(tokens.get("output"), no_usage)
+            shown_fixed = _shown(split.get("prompt_fixed_tokens"), no_split)
+            shown_chunk = _shown(split.get("chunk_text_tokens"), no_split)
             shown_requests = requests
         line = {"run_id": self.run_id, "chunk_id": chunk["chunk_id"],
                 "cache_hit": cache_hit, "accepted": record.get("accepted"),
@@ -383,10 +380,24 @@ class BackendRunner:
         with (self.folder / "results.jsonl").open("a", encoding="utf-8") as out:
             out.write(json.dumps(line, ensure_ascii=False, sort_keys=True) + "\n")
 
+    async def _run_stop(self, last_failure: Optional[Failure],
+                        blocked_providers: set) -> Optional[Failure]:
+        # The run ends only when nothing is left that could take the next chunk.
+        if not self._providers_left():
+            return Failure("authentication_error", "Every provider rejected its key.")
+        if not await self._usable_providers():
+            return Failure("no_provider_available",
+                           "Every provider is cooling down or was disabled.")
+        if (last_failure is not None
+                and last_failure.category in RUN_STOP_CATEGORIES
+                and set(self._providers_left()) <= blocked_providers):
+            return last_failure
+        return None
+
     async def _extract_with_retries(self, chunk: dict) -> str:
         prompt = build_prompt(chunk, self.ontology)
         last_failure: Optional[Failure] = None
-        stopped_now: set = set()
+        blocked_providers: set = set()
         for provider in self.providers:
             if provider.provider in self._disabled:
                 continue
@@ -398,21 +409,9 @@ class BackendRunner:
                 return "accepted"
             last_failure = failure
             if failure is not None and failure.category in RUN_STOP_CATEGORIES:
-                stopped_now.add(provider.provider)
-        # A provider's failure ends the run only when nothing is left that could
-        # take the next chunk: every provider disabled, or every provider that
-        # is still usable failed this chunk with a run-level category.
-        if self._stop_failure is None and not self._providers_left():
-            self._stop_failure = Failure("authentication_error",
-                                         "Every provider rejected its key.")
-        if self._stop_failure is None and not await self._usable_providers():
-            # Nothing can serve the next chunk right now: stop and resume later.
-            self._stop_failure = Failure("no_provider_available",
-                                         "Every provider is cooling down or was disabled.")
-        if (self._stop_failure is None and last_failure is not None
-                and last_failure.category in RUN_STOP_CATEGORIES
-                and set(self._providers_left()) <= stopped_now):
-            self._stop_failure = last_failure
+                blocked_providers.add(provider.provider)
+        if self._stop_failure is None:
+            self._stop_failure = await self._run_stop(last_failure, blocked_providers)
         # A chunk stopped by a run-level condition is not dead-lettered: it
         # needs no review, only the next launch. Chunk-specific failures
         # (schema, safety, truncation) still dead-letter for her review.

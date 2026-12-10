@@ -224,12 +224,7 @@ class JSONProvider:
         # Same common JSON schema/prompt for sync and native batch. Only the
         # provider's documented request envelope differs. No tool/search calls.
         if self.provider == 'gemini':
-            return {'contents': [{'role': 'user', 'parts': [{'text': prompt}]}],
-                    'generationConfig': {'maxOutputTokens': self.max_output_tokens,
-                        # Documented wire value is the enum name APPLICATION_JSON,
-                        # not the MIME string (aistudio.google.com generate-content
-                        # reference: responseFormat.text.mimeType string enum).
-                        'responseFormat': {'text': {'mimeType': 'APPLICATION_JSON', 'schema': schema}}}}
+            return self._gemini_body(prompt, schema)
         if self.provider == 'openrouter':
             routing = {'require_parameters': True}
             # An OpenRouter-enforced $ per 1M token ceiling: endpoints priced
@@ -266,17 +261,31 @@ class JSONProvider:
                 'text': {'format': {'type': 'json_schema', 'name': 'extraction',
                                     'strict': True, 'schema': schema}}}
 
+    def _gemini_body(self, prompt: str, schema: dict) -> dict:
+        # Documented wire value is the enum name APPLICATION_JSON, not the MIME
+        # string (aistudio.google.com generate-content reference).
+        return {'contents': [{'role': 'user', 'parts': [{'text': prompt}]}],
+                'generationConfig': {'maxOutputTokens': self.max_output_tokens,
+                                     'responseFormat': {'text': {'mimeType': 'APPLICATION_JSON',
+                                                                 'schema': schema}}}}
+
+    def _gemini_texts(self, data: dict) -> list:
+        # Only one finished answer is usable; a limit or a block is a failure.
+        candidates = data['candidates']
+        if len(candidates) != 1 or candidates[0].get('finishReason') != 'STOP':
+            raise ValueError('incomplete or refused')
+        texts = []
+        for part in candidates[0]['content']['parts']:
+            if 'text' in part and not part.get('thought'):
+                texts.append(part['text'])
+        return texts
+
     def output_text(self, data: dict) -> str:
         if not isinstance(data, dict):
             raise ValueError('provider envelope must be an object')
         texts = []
         if self.provider == 'gemini' and 'candidates' in data:
-            candidates = data['candidates']
-            if len(candidates) != 1 or candidates[0].get('finishReason') != 'STOP':
-                raise ValueError('incomplete or refused')
-            for part in candidates[0]['content']['parts']:
-                if 'text' in part and not part.get('thought'):
-                    texts.append(part['text'])
+            texts = self._gemini_texts(data)
         elif self.provider == 'gemini':
             # Read old saved Interactions envelopes, never silently send to it.
             if data.get('status') != 'completed':

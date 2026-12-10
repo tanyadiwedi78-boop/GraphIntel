@@ -82,6 +82,16 @@ def _positive_number(raw, name: str) -> float:
     return float(raw)
 
 
+def _require_free_model(provider: str, model: str, allow_paid: bool) -> None:
+    # Groq and Gemini have no ":free" suffix, so their free ids are explicit lists.
+    free_models = {"groq": FREE_GROQ_MODELS, "gemini": FREE_GEMINI_MODELS}.get(provider)
+    if free_models is None or allow_paid or model in free_models:
+        return
+    raise BackendConfigError(
+        provider.capitalize() + " backend execution is free-only unless "
+        "allow_paid: true; the model must be one of " + ", ".join(free_models))
+
+
 def _parse_provider(raw, position: int, allow_paid: bool) -> ProviderPlan:
     if not isinstance(raw, dict):
         raise BackendConfigError("provider " + str(position) + " must be a mapping")
@@ -100,14 +110,7 @@ def _parse_provider(raw, position: int, allow_paid: bool) -> ProviderPlan:
             "OpenRouter backend execution is free-only unless allow_paid: true; "
             "the model must end in :free or allow_paid must be set after a "
             "spend limit is approved")
-    if name == "groq" and not allow_paid and model not in FREE_GROQ_MODELS:
-        raise BackendConfigError(
-            "Groq backend execution is free-only unless allow_paid: true; "
-            "the model must be one of " + ", ".join(FREE_GROQ_MODELS))
-    if name == "gemini" and not allow_paid and model not in FREE_GEMINI_MODELS:
-        raise BackendConfigError(
-            "Gemini backend execution is free-only unless allow_paid: true; "
-            "the model must be one of " + ", ".join(FREE_GEMINI_MODELS))
+    _require_free_model(name, model, allow_paid)
     max_output = _positive_int(raw.get("max_output_tokens"), "max_output_tokens", 1, 65536)
     rpm = _positive_number(raw.get("rpm"), "rpm of provider " + str(position))
     tpm_raw = raw.get("tpm")
