@@ -58,6 +58,7 @@ HUMAN_REASONS = {
     "truncated_output": "the provider hit the output token limit",
     "schema_error": "the response failed schema or source-evidence checks",
     "empty_output": "the provider returned no usable text",
+    "empty_extraction": "the response was valid but listed no entities",
     "timeout": "the request timed out",
     "unknown_error": "the request failed in transport",
     "request_error": "the provider rejected the request",
@@ -90,6 +91,13 @@ def _shown(value, missing: str):
     return value if value is not None else missing
 
 
+def _empty_failure(record: dict) -> Optional[Failure]:
+    # Valid JSON with no entities is not an extraction; the next provider gets a turn.
+    if not record.get("accepted") or record.get("entities"):
+        return None
+    return Failure("empty_extraction", "The response passed the schema but listed no entities.")
+
+
 class BackendRunner:
     def __init__(self, plan: BackendPlan, ontology, store, reports_root: Path,
                  providers: Optional[list] = None) -> None:
@@ -103,6 +111,8 @@ class BackendRunner:
         self._node_keys: set = set()
         self._attempt_statuses: List[Optional[int]] = []
         self._disabled: Dict[str, str] = {}
+        # Valid-but-empty answers held per chunk until every provider has had a turn.
+        self._empties: Dict[str, tuple] = {}
         if providers is not None:
             self.providers = providers
         else:
@@ -259,15 +269,12 @@ class BackendRunner:
             await budget.settle(self.store, provider.provider, reserved, actual_total,
                                 self.budgets[provider.provider])
             record = validated_record(result.get("raw_text"), chunk, self.ontology)
-            failure = classify_failure(result, record)
+            failure = classify_failure(result, record) or _empty_failure(record)
             await self._record_stats(provider, result, failure)
             if failure is None:
                 await breaker.record_success()
                 tokens = token_counts(result.get("usage"))
-                record.update(provider=provider.provider, model=provider.model,
-                              served_model=self._served_model(result, provider.model),
-                              policy=POLICY_VERSION, run_id=self.run_id,
-                              latency_seconds=result.get("request_seconds"))
+                self._stamp(record, provider, result)
                 key = idempotency.result_key(self.ontology.fingerprint(), chunk)
                 await idempotency.store_result(self.store, key, record,
                                                self.plan.result_ttl_seconds)
@@ -283,6 +290,10 @@ class BackendRunner:
                             retry_after=result.get("retry_after"),
                             attempt=attempt + 1,
                             what_happened=human_reason(failure.category))
+            if failure.category == "empty_extraction":
+                # Kept in case every provider answers empty; then it is stored as empty.
+                self._stamp(record, provider, result)
+                self._empties[chunk["chunk_id"]] = (record, token_counts(result.get("usage")))
             counted = failure.category in circuit_breaker.BREAKER_CATEGORIES
             state = await breaker.record_failure(counted)
             if failure.category == "authentication_error":
@@ -296,6 +307,23 @@ class BackendRunner:
             if not failure.retryable:
                 return False, failure
         return False, failure
+
+    def _stamp(self, record: dict, provider, result: dict) -> None:
+        record.update(provider=provider.provider, model=provider.model,
+                      served_model=self._served_model(result, provider.model),
+                      policy=POLICY_VERSION, run_id=self.run_id,
+                      latency_seconds=result.get("request_seconds"))
+
+    async def _store_empty(self, chunk: dict, prompt: str) -> str:
+        record, tokens = self._empties.pop(chunk["chunk_id"])
+        record.update(accepted=False, empty=True)
+        key = idempotency.result_key(self.ontology.fingerprint(), chunk)
+        await idempotency.store_result(self.store, key, record, self.plan.result_ttl_seconds)
+        self._log_event("stored_empty", chunk["chunk_id"], provider=record["provider"],
+                        what_happened="a valid answer with no entities, kept and counted as empty")
+        self._write_result(chunk, record, cache_hit=False, tokens=tokens, requests=1,
+                           split=prompt_token_split(prompt, chunk["text"], self.schema))
+        return "empty"
 
     async def _dead_letter(self, chunk: dict, category: str) -> None:
         entry = {"run_id": self.run_id,
@@ -366,6 +394,7 @@ class BackendRunner:
             shown_requests = requests
         line = {"run_id": self.run_id, "chunk_id": chunk["chunk_id"],
                 "cache_hit": cache_hit, "accepted": record.get("accepted"),
+                "empty": bool(record.get("empty")),
                 "provider": record.get("provider"),
                 "model": record.get("model"),
                 "served_model": record.get("served_model", "unavailable (no successful response)"),
@@ -398,6 +427,7 @@ class BackendRunner:
         prompt = build_prompt(chunk, self.ontology)
         last_failure: Optional[Failure] = None
         blocked_providers: set = set()
+        self._empties.pop(chunk["chunk_id"], None)
         for provider in self.providers:
             if provider.provider in self._disabled:
                 continue
@@ -406,6 +436,7 @@ class BackendRunner:
                 continue
             accepted, failure = await self._provider_attempts(provider, chunk, prompt)
             if accepted:
+                self._empties.pop(chunk["chunk_id"], None)
                 return "accepted"
             last_failure = failure
             if failure is not None and failure.category in RUN_STOP_CATEGORIES:
@@ -420,6 +451,8 @@ class BackendRunner:
                 or last_failure.category in STOP_NOW
                 or last_failure.category in circuit_breaker.BREAKER_CATEGORIES):
             return "remaining"
+        if chunk["chunk_id"] in self._empties:
+            return await self._store_empty(chunk, prompt)
         category = last_failure.category if last_failure else "no_provider_available"
         await self._dead_letter(chunk, category)
         return "dead_lettered"
@@ -430,7 +463,7 @@ class BackendRunner:
         cached = await idempotency.read_result(self.store, key)
         if cached is not None:
             self._write_result(chunk, cached, cache_hit=True)
-            return "cached"
+            return "empty" if cached.get("empty") else "cached"
         lock = idempotency.lock_key(version, chunk)
         token = await idempotency.claim(self.store, lock, self.plan.lock_ttl_seconds)
         if not token:
@@ -556,8 +589,8 @@ class BackendRunner:
         queue: asyncio.Queue = asyncio.Queue()
         for chunk in chunks:
             queue.put_nowait(chunk)
-        outcomes = {"accepted": 0, "cached": 0, "locked": 0, "dead_lettered": 0,
-                    "remaining": 0}
+        outcomes = {"accepted": 0, "cached": 0, "empty": 0, "locked": 0,
+                    "dead_lettered": 0, "remaining": 0}
         guard = asyncio.Lock()
         semaphore = asyncio.Semaphore(min(self.plan.concurrency, len(chunks)))
 
