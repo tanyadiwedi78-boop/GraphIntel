@@ -37,8 +37,8 @@ class CallFailure(Exception):
 
 
 def provider_error_codes(error):
-    # Google's error body carries machine-readable codes beside prose. Keep
-    # only the codes: never the message text, which can echo request data.
+    # Error bodies carry machine-readable codes beside prose. Keep only the
+    # codes: never the message text, which can echo request data.
     try:
         envelope = json.loads(error.read().decode('utf-8'))
     except (OSError, ValueError, UnicodeDecodeError):
@@ -47,6 +47,7 @@ def provider_error_codes(error):
     if not isinstance(detail, dict):
         return None
     codes = {}
+    # Google style: a status name plus a list of reason codes.
     if isinstance(detail.get('status'), str):
         codes['status'] = detail['status']
     reasons = []
@@ -55,6 +56,13 @@ def provider_error_codes(error):
             reasons.append(entry['reason'])
     if reasons:
         codes['reasons'] = reasons
+    # OpenAI-compatible style (Groq): a short code and a type name. The code
+    # is what tells a failed generation (json_validate_failed) apart from a
+    # broken request, so it must reach the failure classifier.
+    if isinstance(detail.get('code'), str):
+        codes['code'] = detail['code']
+    if isinstance(detail.get('type'), str):
+        codes['type'] = detail['type']
     return codes or None
 
 

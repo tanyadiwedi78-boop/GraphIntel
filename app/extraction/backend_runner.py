@@ -57,6 +57,7 @@ HUMAN_REASONS = {
     "timeout": "the request timed out",
     "unknown_error": "the request failed in transport",
     "request_error": "the provider rejected the request",
+    "request_too_large": "one request was larger than the provider's token limit",
     "no_provider_available": "every provider circuit breaker was open",
     "budget_exhausted": "the provider token budget was spent",
     "daily_cap": "the daily request cap was reached",
@@ -132,8 +133,11 @@ class BackendRunner:
         try:
             return await asyncio.to_thread(provider.call, prompt, self.schema)
         except CallFailure as error:
+            # The provider's own error code travels with the result so the
+            # classifier can tell a failed generation from a broken request.
             return {"raw_envelope": None, "raw_text": None, "http_status": error.status,
                     "outcome": error.kind, "retry_after": error.retry_after,
+                    "provider_codes": error.provider_codes,
                     "usage": None, "request_seconds": None}
         except ValueError:
             return {"raw_envelope": None, "raw_text": None, "http_status": None,
@@ -228,6 +232,7 @@ class BackendRunner:
             self._log_event("attempt_failed", chunk["chunk_id"],
                             category=failure.category, reason=failure.reason,
                             http_status=result.get("http_status"),
+                            provider_codes=result.get("provider_codes"),
                             retry_after=result.get("retry_after"),
                             attempt=attempt + 1,
                             what_happened=human_reason(failure.category))

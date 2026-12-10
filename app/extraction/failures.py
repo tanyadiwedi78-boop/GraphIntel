@@ -6,6 +6,10 @@ from typing import Any, Dict, Optional
 
 SAFETY_REASONS = ("SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT", "RECITATION", "SPII")
 RETRYABLE_HTTP = (500, 502, 503, 504)
+# HTTP 400 codes that describe one bad generation rather than a broken request.
+# Groq reports a failed strict-schema generation this way, and an over-long
+# chunk the same way on some API versions.
+CHUNK_LEVEL_400_CODES = frozenset({"json_validate_failed", "context_length_exceeded"})
 
 
 @dataclass(frozen=True)
@@ -59,6 +63,18 @@ def envelope_failure(result: Dict[str, Any]) -> Optional[Failure]:
     return None
 
 
+def provider_code(result: Dict[str, Any]) -> Optional[str]:
+    # The provider's own short error code, when its body carried one.
+    codes = result.get("provider_codes")
+    if not isinstance(codes, dict):
+        return None
+    for key in ("code", "type"):
+        value = codes.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
 def transport_failure(result: Dict[str, Any]) -> Optional[Failure]:
     status = result.get("http_status")
     outcome = str(result.get("outcome", ""))
@@ -74,6 +90,27 @@ def transport_failure(result: Dict[str, Any]) -> Optional[Failure]:
             "HTTP 429: provider rate limit. With another provider configured "
             "the chunk moves on; when every provider is limited the run stops.",
             systemic=True,
+        )
+    code = provider_code(result)
+    if status == 400 and code in CHUNK_LEVEL_400_CODES:
+        # One chunk's generation failed, or the chunk is longer than the model
+        # can take. That is not a broken request, so it must never stop the run.
+        if code == "json_validate_failed":
+            return Failure(
+                "schema_error",
+                "Provider reported that the generated JSON failed its schema.",
+                retryable=True,
+            )
+        return Failure(
+            "request_too_large",
+            "The chunk is larger than this model's context window.",
+        )
+    if status == 413:
+        # One request above the provider's per-minute token ceiling. The same
+        # bytes never fit, so the chunk moves on instead of being retried.
+        return Failure(
+            "request_too_large",
+            "One request is larger than the provider's per-request token limit.",
         )
     if outcome == "http_failure_retry_after_unparseable":
         return Failure(
