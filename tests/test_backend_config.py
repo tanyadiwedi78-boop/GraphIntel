@@ -97,7 +97,7 @@ def test_price_ceilings_come_as_a_pair(tmp_path):
 
 def test_price_ceilings_are_openrouter_only(tmp_path):
     text = VALID.replace("provider: openrouter", "provider: gemini")
-    text = text.replace("model: vendor/name:free", "model: gemini-2.0-flash")
+    text = text.replace("model: vendor/name:free", "model: gemini-4-hydrogen")
     text = text.replace("      tpm: null\n",
                         "      tpm: null\n      max_prompt_price_per_million: 0.18\n"
                         "      max_completion_price_per_million: 0.50\n")

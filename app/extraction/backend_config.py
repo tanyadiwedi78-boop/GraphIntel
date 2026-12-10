@@ -14,6 +14,11 @@ SUPPORTED_PROVIDERS = ("gemini", "openrouter", "groq")
 # Groq has no :free id suffix; free-tier membership is per account, so the
 # free models are an explicit list (console.groq.com/docs/rate-limits).
 FREE_GROQ_MODELS = ("qwen/qwen3.8-27b", "openai/gpt-oss-20b", "openai/gpt-oss-120b")
+# Gemini free-tier text models (ai.google.dev/gemini-api/docs/pricing, Dec 10).
+# Gemini 4 Carbon, Neon and Argon are paid only, so they are absent on purpose.
+FREE_GEMINI_MODELS = ("gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash",
+                      "gemini-3.5-flash-lite", "gemini-3.1-flash-lite",
+                      "gemini-3-flash-preview")
 
 
 class BackendConfigError(ValueError):
@@ -99,6 +104,10 @@ def _parse_provider(raw, position: int, allow_paid: bool) -> ProviderPlan:
         raise BackendConfigError(
             "Groq backend execution is free-only unless allow_paid: true; "
             "the model must be one of " + ", ".join(FREE_GROQ_MODELS))
+    if name == "gemini" and not allow_paid and model not in FREE_GEMINI_MODELS:
+        raise BackendConfigError(
+            "Gemini backend execution is free-only unless allow_paid: true; "
+            "the model must be one of " + ", ".join(FREE_GEMINI_MODELS))
     max_output = _positive_int(raw.get("max_output_tokens"), "max_output_tokens", 1, 65536)
     rpm = _positive_number(raw.get("rpm"), "rpm of provider " + str(position))
     tpm_raw = raw.get("tpm")

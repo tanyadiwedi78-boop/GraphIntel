@@ -199,7 +199,8 @@ def test_breaker_open_stops_the_run(tmp_path):
         assert provider.calls == 3
         assert summary["outcomes"]["dead_lettered"] == 1
         assert summary["outcomes"]["remaining"] == 3
-        assert summary["stopped_early"]["category"] == "server_error"
+        # Nothing can serve the next chunk while the only breaker is open.
+        assert summary["stopped_early"]["category"] == "no_provider_available"
         state = await cb.load_state(store, "openrouter")
         assert state.state == cb.OPEN
         await store.aclose()
@@ -327,7 +328,13 @@ def test_quality_unavailable_without_labels(tmp_path):
     async def scenario():
         store, provider, runner = start(tmp_path, [])
         summary = await runner.run([make_chunk()])
-        assert summary["quality"]["status"] == "unavailable"
+        quality = summary["quality"]
+        # Label-free metrics still report; only precision and recall wait for labels.
+        assert quality["status"] == "label-free metrics only; precision and recall need labels"
+        assert quality["labels"]["status"] == "no labels_path in configs/backend.yaml"
+        assert quality["coverage"]["reviewed_labels"] == 0
+        assert quality["entity_f1"]["status"] == "Not measured"
+        assert quality["json_schema_pass_rate"]["value"] == 1.0
         await store.aclose()
 
     asyncio.run(scenario())
@@ -522,15 +529,21 @@ def test_run_stops_when_every_provider_is_rate_limited(tmp_path):
     asyncio.run(scenario())
 
 
-def test_authentication_error_still_stops_with_a_second_provider(tmp_path):
+def test_authentication_error_disables_that_provider_and_the_run_continues(tmp_path):
     async def scenario():
         store, first, second, runner = start_two(
             tmp_path, [CallFailure("http_failure", 401)], [], concurrency=1)
         chunks = [make_chunk(number) for number in range(1, 4)]
         summary = await runner.run(chunks)
+        # The rejected key is OpenRouter's problem: it is dropped, Groq serves all three.
         assert first.calls == 1
-        assert summary["stopped_early"]["category"] == "authentication_error"
-        assert summary["outcomes"]["remaining"] == 2
+        assert second.calls == 3
+        assert summary["outcomes"]["accepted"] == 3
+        assert summary["stopped_early"] is None
+        assert summary["providers"][0]["disabled"] is not None
+        lines = (runner.folder / "events.jsonl").read_text(encoding="utf-8").splitlines()
+        kinds = [json.loads(line)["event"] for line in lines]
+        assert "provider_disabled" in kinds
         await store.aclose()
 
     asyncio.run(scenario())

@@ -1,22 +1,23 @@
-"""Phase 1 extraction backend: bounded async workers over one provider.
+"""Phase 1 extraction backend: bounded async workers over a provider chain.
 
 Per chunk the flow is: reuse a cached result, claim the chunk lock, call the
-provider, retry bounded times, and dead-letter a chunk whose failures
-persist. A chunk failure never crashes the run. The breaker, per-provider
-counters and locks live in Redis, so a crashed or finished run resumes
-without re-sending chunks whose results were saved. Retries and ambiguous
-timeouts can still send one chunk's text to the provider more than once; on
-a free model that costs request quota, on a priced one fractions of a cent.
+first provider, retry bounded times, then move the chunk to the next provider
+before dead-lettering it. A chunk failure never crashes the run. The breaker,
+per-provider counters and locks live in Redis, so a crashed or finished run
+resumes without re-sending chunks whose results were saved. Retries and
+ambiguous timeouts can still send one chunk's text to the provider more than
+once; on a free model that costs request quota, on a priced one fractions of
+a cent.
 
-There is one configured provider, so there is no failover: when its breaker
-is open the chunk dead-letters with no_provider_available instead of moving
-to a second provider. The breaker, dead-letter queue and idempotency keep
-the run safe; a stopped run resumes on the next launch.
-
-A rate limit, an auth or quota rejection, or an opened breaker stops the
-whole run cleanly: finished chunks stay saved, unstarted chunks are left
-untouched, and the summary prints where the run stopped. Nothing crashes;
-the next launch resumes from there.
+Providers are tried in configured order, and one provider's problem never ends
+a run another provider could still finish. A rejected key (401, 403) disables
+that provider for the rest of the run and the others carry on. The run stops
+only when nothing is left that could take the next chunk: every provider
+disabled, every breaker open, or every remaining provider rejected this same
+chunk with a run-level category (request error, spent budget, daily cap, rate
+limit). Then finished chunks stay saved, unstarted chunks are left untouched,
+and the summary prints where the run stopped. Nothing crashes; the next launch
+resumes from there.
 """
 from __future__ import annotations
 
@@ -28,6 +29,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from app.corpus.chunking import estimate_tokens
 from app.extraction import budget, circuit_breaker, idempotency
 from app.extraction.backend_config import BackendPlan
 from app.extraction.failures import Failure, classify_failure
@@ -39,12 +41,14 @@ from app.graph.construction import normalized
 
 STATS_PREFIX = "graphintel:stats:"
 DLQ_KEY = "graphintel:dlq"
-POLICY_VERSION = "backend-single-provider-v1"
+POLICY_VERSION = "backend-multi-provider-v1"
 
 # Failures that stop the whole run at once, on the first occurrence: her
 # golden gate (stop on the first 401/402/403/429) plus a spent token budget.
 STOP_NOW = frozenset({"rate_limit", "authentication_error", "request_error",
                       "budget_exhausted", "daily_cap"})
+# Categories that can end a run, but only once no provider is left to try.
+RUN_STOP_CATEGORIES = STOP_NOW
 
 HUMAN_REASONS = {
     "rate_limit": "the provider rate limit was hit",
@@ -69,6 +73,18 @@ def human_reason(category: str) -> str:
     return HUMAN_REASONS.get(category, "an unclassified failure (" + category + ")")
 
 
+TOKEN_SPLIT_BASIS = "estimated at 4 characters per token, the same basis as the chunker's est_tokens"
+
+
+def prompt_token_split(prompt: str, text: str, schema: dict) -> dict:
+    # Split what the model receives into fixed overhead (rules, ontology, schema) and the chunk text.
+    if not text or not prompt.endswith(text):
+        return {"prompt_fixed_tokens": None, "chunk_text_tokens": None}
+    fixed = prompt[:-len(text)] + json.dumps(schema, sort_keys=True)
+    return {"prompt_fixed_tokens": estimate_tokens(fixed),
+            "chunk_text_tokens": estimate_tokens(text)}
+
+
 class BackendRunner:
     def __init__(self, plan: BackendPlan, ontology, store, reports_root: Path,
                  providers: Optional[list] = None) -> None:
@@ -80,6 +96,8 @@ class BackendRunner:
         self.folder = Path(reports_root) / ("backend-" + self.run_id)
         self._mentions = 0
         self._node_keys: set = set()
+        self._attempt_statuses: List[Optional[int]] = []
+        self._disabled: Dict[str, str] = {}
         if providers is not None:
             self.providers = providers
         else:
@@ -170,6 +188,27 @@ class BackendRunner:
         await asyncio.sleep(wait)
         return True
 
+    def _providers_left(self) -> List[str]:
+        return [provider.provider for provider in self.providers
+                if provider.provider not in self._disabled]
+
+    async def _usable_providers(self) -> List[str]:
+        usable = []
+        for name in self._providers_left():
+            state = await self.breakers[name].state()
+            if state.state != circuit_breaker.OPEN:
+                usable.append(name)
+        return usable
+
+    def _disable_provider(self, name: str) -> None:
+        # A rejected key cannot be fixed by the next chunk, so the run moves on without it.
+        if name in self._disabled:
+            return
+        self._disabled[name] = human_reason("authentication_error")
+        self._log_event("provider_disabled", None, provider=name,
+                        what_happened="this provider rejected the key, so the run "
+                                      "continues on the providers still left")
+
     async def _provider_attempts(self, provider, chunk: dict,
                                  prompt: str) -> Tuple[bool, Optional[Failure]]:
         failure: Optional[Failure] = None
@@ -198,6 +237,7 @@ class BackendRunner:
                 return False, failure
             await self.pacers[provider.provider].acquire(reserved)
             result = await self._call(provider, prompt)
+            self._attempt_statuses.append(result.get("http_status"))
             actual = token_counts(result.get("usage"))
             actual_total = None
             if actual.get("input") is not None and actual.get("output") is not None:
@@ -227,7 +267,9 @@ class BackendRunner:
                 await idempotency.store_result(self.store, key, record,
                                                self.plan.result_ttl_seconds)
                 self._write_result(chunk, record, cache_hit=False,
-                                   tokens=tokens, requests=attempt + 1)
+                                   tokens=tokens, requests=attempt + 1,
+                                   split=prompt_token_split(prompt, chunk["text"],
+                                                            self.schema))
                 return True, None
             self._log_event("attempt_failed", chunk["chunk_id"],
                             category=failure.category, reason=failure.reason,
@@ -238,18 +280,13 @@ class BackendRunner:
                             what_happened=human_reason(failure.category))
             counted = failure.category in circuit_breaker.BREAKER_CATEGORIES
             state = await breaker.record_failure(counted)
+            if failure.category == "authentication_error":
+                # A rejected key belongs to this provider, not to the chunk.
+                self._disable_provider(provider.provider)
+                return False, failure
             if state.state == circuit_breaker.OPEN:
-                # A 429 is provider-specific: fall through to the next
-                # provider; the stop is set after the loop only when every
-                # provider has failed with a run-level category.
-                if (self._stop_failure is None
-                        and failure.category != "rate_limit"):
-                    self._stop_failure = failure
                 return False, failure
             if failure.category in STOP_NOW:
-                if (self._stop_failure is None
-                        and failure.category != "rate_limit"):
-                    self._stop_failure = failure
                 return False, failure
             if not failure.retryable:
                 return False, failure
@@ -305,20 +342,30 @@ class BackendRunner:
 
     def _write_result(self, chunk: dict, record: dict, cache_hit: bool,
                       tokens: Optional[dict] = None,
-                      requests: Optional[int] = None) -> None:
+                      requests: Optional[int] = None,
+                      split: Optional[dict] = None) -> None:
         self._count_nodes(record)
         if cache_hit:
             shown_input = "not applicable (reused from cache)"
             shown_output = "not applicable (reused from cache)"
+            shown_fixed = "not applicable (reused from cache)"
+            shown_chunk = "not applicable (reused from cache)"
             shown_requests = 0
         else:
             tokens = tokens or {}
+            split = split or {}
             shown_input = tokens.get("input")
             shown_output = tokens.get("output")
+            shown_fixed = split.get("prompt_fixed_tokens")
+            shown_chunk = split.get("chunk_text_tokens")
             if shown_input is None:
                 shown_input = "unavailable (provider did not report)"
             if shown_output is None:
                 shown_output = "unavailable (provider did not report)"
+            if shown_fixed is None:
+                shown_fixed = "unavailable (prompt could not be split)"
+            if shown_chunk is None:
+                shown_chunk = "unavailable (prompt could not be split)"
             shown_requests = requests
         line = {"run_id": self.run_id, "chunk_id": chunk["chunk_id"],
                 "cache_hit": cache_hit, "accepted": record.get("accepted"),
@@ -326,6 +373,9 @@ class BackendRunner:
                 "model": record.get("model"),
                 "served_model": record.get("served_model", "unavailable (no successful response)"),
                 "requests": shown_requests,
+                "prompt_fixed_tokens": shown_fixed,
+                "chunk_text_tokens": shown_chunk,
+                "token_estimate_basis": TOKEN_SPLIT_BASIS,
                 "input_tokens": shown_input,
                 "output_tokens": shown_output,
                 "entities": len(record.get("entities", [])),
@@ -336,7 +386,10 @@ class BackendRunner:
     async def _extract_with_retries(self, chunk: dict) -> str:
         prompt = build_prompt(chunk, self.ontology)
         last_failure: Optional[Failure] = None
+        stopped_now: set = set()
         for provider in self.providers:
+            if provider.provider in self._disabled:
+                continue
             decision = await self.breakers[provider.provider].allow_request()
             if decision == "deny":
                 continue
@@ -344,10 +397,21 @@ class BackendRunner:
             if accepted:
                 return "accepted"
             last_failure = failure
-        # Every provider failed with a run-level category (cap, budget,
-        # rate limit, auth): stop the run now, after the fall-through.
+            if failure is not None and failure.category in RUN_STOP_CATEGORIES:
+                stopped_now.add(provider.provider)
+        # A provider's failure ends the run only when nothing is left that could
+        # take the next chunk: every provider disabled, or every provider that
+        # is still usable failed this chunk with a run-level category.
+        if self._stop_failure is None and not self._providers_left():
+            self._stop_failure = Failure("authentication_error",
+                                         "Every provider rejected its key.")
+        if self._stop_failure is None and not await self._usable_providers():
+            # Nothing can serve the next chunk right now: stop and resume later.
+            self._stop_failure = Failure("no_provider_available",
+                                         "Every provider is cooling down or was disabled.")
         if (self._stop_failure is None and last_failure is not None
-                and last_failure.category in STOP_NOW):
+                and last_failure.category in RUN_STOP_CATEGORIES
+                and set(self._providers_left()) <= stopped_now):
             self._stop_failure = last_failure
         # A chunk stopped by a run-level condition is not dead-lettered: it
         # needs no review, only the next launch. Chunk-specific failures
@@ -394,18 +458,20 @@ class BackendRunner:
                 "token_budget_used": await budget.used(self.store, provider.provider),
                 "token_budget": self.budgets[provider.provider],
                 "spend_usd": "not measured by this runner; token counts are measured",
+                "disabled": self._disabled.get(provider.provider),
                 "breaker": (await self.breakers[provider.provider].state()).state}
 
     async def _quality(self, chunks: List[dict]) -> Dict[str, Any]:
-        """Score the run against her reviewed labels; unavailable stays unavailable."""
-        if self.plan.labels_path is None:
-            return {"status": "unavailable",
-                    "reason": "no labels_path in configs/backend.yaml"}
-        path = Path(self.plan.labels_path)
-        if not path.exists():
-            return {"status": "unavailable",
-                    "reason": "labels file not found: " + str(path)}
-        labels = json.loads(path.read_text(encoding="utf-8"))
+        # Label-free metrics are reported now; precision and recall wait for her reviewed labels.
+        labels: Dict[str, Any] = {}
+        label_status = "no labels_path in configs/backend.yaml"
+        if self.plan.labels_path is not None:
+            path = Path(self.plan.labels_path)
+            if path.exists():
+                labels = json.loads(path.read_text(encoding="utf-8"))
+                label_status = "labels file loaded; only chunks marked reviewed are scored"
+            else:
+                label_status = "labels file not found: " + str(path)
         version = self.ontology.fingerprint()
         observations = {}
         for chunk in chunks:
@@ -417,11 +483,44 @@ class BackendRunner:
         try:
             from app.evaluation.extraction_benchmark import benchmark
             report = benchmark(texts, observations, labels=labels,
-                               expanded_contract=True, ontology=self.ontology)
+                               expanded_contract=True, ontology=self.ontology,
+                               submission_attempts=self._attempt_statuses or None)
         except ValueError as error:
-            return {"status": "not scored", "reason": str(error)}
-        report["status"] = "scored against reviewed labels"
+            return {"status": "not scored", "reason": str(error),
+                    "labels": {"status": label_status}}
+        report["labels"] = {"status": label_status,
+                            "reviewed_chunks": report["coverage"]["reviewed_labels"]}
+        if report["coverage"]["reviewed_labels"]:
+            report["status"] = "scored against reviewed labels"
+        else:
+            report["status"] = "label-free metrics only; precision and recall need labels"
         return report
+
+    def _token_totals(self) -> Dict[str, Any]:
+        # Per-run token split from this run's results.jsonl; the fixed/chunk split is estimated.
+        path = self.folder / "results.jsonl"
+        if not path.exists():
+            return {"status": "not measured", "reason": "no results.jsonl for this run"}
+        names = ("prompt_fixed_tokens", "chunk_text_tokens", "input_tokens", "output_tokens")
+        totals: Dict[str, Any] = {"chunks": 0}
+        for name in names:
+            totals[name] = 0
+        for line in path.read_text(encoding="utf-8").splitlines():
+            row = json.loads(line)
+            if row.get("cache_hit"):
+                continue
+            totals["chunks"] += 1
+            for name in names:
+                value = row.get(name)
+                if isinstance(value, int):
+                    totals[name] += value
+        if not totals["chunks"]:
+            return {"status": "not measured", "reason": "no request was sent in this run"}
+        totals["per_chunk"] = {name: round(totals[name] / totals["chunks"], 1)
+                               for name in names}
+        totals["status"] = "token counts are measured; the fixed/chunk split is estimated"
+        totals["estimate_basis"] = TOKEN_SPLIT_BASIS
+        return totals
 
     async def _summary(self, chunks: List[dict], outcomes: Dict[str, int],
                        wall_seconds: float) -> Dict[str, Any]:
@@ -440,6 +539,7 @@ class BackendRunner:
                                 "duplicates_merged": self._mentions - len(self._node_keys),
                                 "rule": "same normalized name (casefold, single spaces) and type is one node"},
                 "events_file": str(self.folder / "events.jsonl"),
+                "token_accounting": self._token_totals(),
                 "quality": await self._quality(chunks),
                 "dead_lettered_waiting_review": await self.store.llen(DLQ_KEY),
                 "wall_seconds": round(wall_seconds, 2),

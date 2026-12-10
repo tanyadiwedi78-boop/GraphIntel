@@ -1,4 +1,4 @@
-# Phase 1 extraction backend: one OpenRouter provider, Redis state, circuit breaker.
+# Phase 1 extraction backend: Gemini, OpenRouter and Groq, Redis state, circuit breaker.
 # This file grants no live authority. Fill the model on run day, keep the key
 # in .env, and set live_authorized: true only then.
 backend:
@@ -23,8 +23,17 @@ backend:
   live_authorized: false
   # Free models only: every model id must end in :free, no paid spend path.
   allow_paid: false
-  labels_path: null
+  labels_path: reports/labels-15.json
   providers:
+    - provider: gemini
+      # Free-tier text model (ai.google.dev/gemini-api/docs/pricing, Dec 10): free of charge, 1M context.
+      # Free-tier ids only: 4 Carbon, 4 Neon and 4 Argon are paid only.
+      model: gemini-4-hydrogen
+      max_output_tokens: 8192
+      # Replace rpm and daily_request_cap with the numbers on her AI Studio rate-limits page.
+      rpm: 5
+      tpm: null
+      daily_request_cap: 100
     - provider: openrouter
       # Primary: supports response_format and structured_outputs (live catalog, Dec 6).
       model: baidu/ernie-5.5-flash-preview:free
