@@ -15,16 +15,21 @@ on a priced one fractions of a cent.
 """
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import redis.asyncio as aioredis
 
-from app.extraction.backend_config import BackendConfigError, load_backend_config
+from app.extraction.backend_config import (
+    BackendConfigError, check_chunk_count, check_key_prefix, check_section_aware,
+    load_backend_config,
+)
 from app.extraction.backend_runner import BackendRunner
 from app.graph.ontology import OntologyError, load_ontology
 
@@ -32,6 +37,34 @@ CONFIG_PATH = Path("configs/backend.yaml")
 ONTOLOGY_PATH = Path("configs/ontology.json")
 CHUNKS_PATH = Path("data/chunks/chunks.jsonl")
 REPORTS_ROOT = Path("reports")
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Run the Phase 1 extraction backend over the first N saved chunks.")
+    parser.add_argument("--chunks", type=int,
+                        help="override chunk_count for this run only")
+    parser.add_argument("--section-aware",
+                        help="true or false, overrides section_aware for this run only")
+    parser.add_argument("--key-prefix",
+                        help="override key_prefix for this run only")
+    return parser.parse_args(argv)
+
+
+def apply_overrides(plan, args):
+    """The plan with this run's command-line overrides, and what they were."""
+    changes = {}
+    if args.chunks is not None:
+        changes["chunk_count"] = check_chunk_count(args.chunks)
+    if args.section_aware is not None:
+        if args.section_aware not in ("true", "false"):
+            raise BackendConfigError("section_aware must be true or false")
+        changes["section_aware"] = check_section_aware(args.section_aware == "true")
+    if args.key_prefix is not None:
+        changes["key_prefix"] = check_key_prefix(args.key_prefix)
+    if not changes:
+        return plan, {}
+    return replace(plan, **changes), changes
 
 
 def read_chunks(path: Path, count: int) -> list:
@@ -59,6 +92,12 @@ def print_summary(summary: dict) -> None:
     print("  not started:          " + str(outcomes["remaining"]))
     print("  total accounted:      " + str(sum(outcomes.values())) + " of "
           + str(summary["chunks_selected"]))
+    overrides = summary.get("overrides") or {}
+    if overrides:
+        print("Overrides for this run only: " + ", ".join(
+            name + "=" + str(value) for name, value in sorted(overrides.items())))
+    else:
+        print("Overrides for this run only: none, config values as written")
     stopped = summary.get("stopped_early")
     if stopped is not None:
         print("")
@@ -125,10 +164,12 @@ def print_quality(quality: dict) -> None:
           + ", unreviewed: " + str(coverage.get("unreviewed_labels")))
 
 
-async def amain() -> int:
+async def amain(argv=None) -> int:
+    args = parse_args(argv)
     try:
         plan = load_backend_config(CONFIG_PATH)
         ontology = load_ontology(ONTOLOGY_PATH)
+        plan, overrides = apply_overrides(plan, args)
     except (BackendConfigError, OntologyError) as error:
         print("Config problem: " + str(error))
         return 1
@@ -151,7 +192,7 @@ async def amain() -> int:
     print("Selected " + str(len(chunks)) + " chunks, concurrency "
           + str(plan.concurrency) + ", providers: "
           + " then ".join(item.provider for item in plan.providers) + ".")
-    runner = BackendRunner(plan, ontology, store, REPORTS_ROOT)
+    runner = BackendRunner(plan, ontology, store, REPORTS_ROOT, overrides=overrides)
     try:
         summary = await runner.run(chunks)
     except ValueError as error:
@@ -164,7 +205,7 @@ async def amain() -> int:
 
 
 def main() -> int:
-    return asyncio.run(amain())
+    return asyncio.run(amain(sys.argv[1:]))
 
 
 if __name__ == "__main__":

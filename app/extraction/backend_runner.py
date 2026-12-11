@@ -119,8 +119,11 @@ def _reusable(cached: dict) -> bool:
 
 class BackendRunner:
     def __init__(self, plan: BackendPlan, ontology, store, reports_root: Path,
-                 providers: Optional[list] = None) -> None:
+                 providers: Optional[list] = None,
+                 overrides: Optional[dict] = None) -> None:
         self.plan = plan
+        # What this run changed from the config, so a report can say which arm it was.
+        self.overrides = overrides or {}
         self.ontology = ontology
         self.store = store
         self.schema = common_schema(ontology)
@@ -694,6 +697,7 @@ class BackendRunner:
                 "dead_letter_queue": dlq_key(self.plan.key_prefix),
                 "key_prefix": self.plan.key_prefix,
                 "section_aware": self.plan.section_aware,
+                "overrides": self.overrides,
                 "wall_seconds": round(wall_seconds, 2),
                 "chunks_per_minute": (round(len(chunks) / (wall_seconds / 60), 1)
                                       if wall_seconds > 0 else "unavailable"),

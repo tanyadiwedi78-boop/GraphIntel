@@ -74,6 +74,25 @@ class BackendPlan:
     section_aware: bool = True
 
 
+def check_chunk_count(value) -> int:
+    return _positive_int(value, "chunk_count", 1, MAX_CHUNKS_PER_RUN)
+
+
+def check_key_prefix(value) -> str:
+    prefix = str(value).strip()
+    if not KEY_PREFIX_PATTERN.match(prefix):
+        raise BackendConfigError(
+            "key_prefix must start with a letter or digit and use only lowercase "
+            "letters, digits, colon, dash or underscore")
+    return prefix
+
+
+def check_section_aware(value) -> bool:
+    if type(value) is not bool:
+        raise BackendConfigError("section_aware must be true or false")
+    return value
+
+
 def _positive_int(raw, name: str, minimum: int, maximum: int) -> int:
     if type(raw) is not int or not minimum <= raw <= maximum:
         raise BackendConfigError(name + " must be a whole number between "
@@ -211,14 +230,8 @@ def load_backend_config(path: Path) -> BackendPlan:
     names = [item.provider for item in providers]
     if len(set(names)) != len(names):
         raise BackendConfigError("each provider may appear once, primary first")
-    section_aware = section.get("section_aware", True)
-    if type(section_aware) is not bool:
-        raise BackendConfigError("section_aware must be true or false")
-    key_prefix = str(section.get("key_prefix", DEFAULT_KEY_PREFIX)).strip()
-    if not KEY_PREFIX_PATTERN.match(key_prefix):
-        raise BackendConfigError(
-            "key_prefix must start with a letter or digit and use only lowercase "
-            "letters, digits, colon, dash or underscore")
+    section_aware = check_section_aware(section.get("section_aware", True))
+    key_prefix = check_key_prefix(section.get("key_prefix", DEFAULT_KEY_PREFIX))
     labels_path = section.get("labels_path")
     if labels_path is not None and not str(labels_path).strip():
         raise BackendConfigError("labels_path must be a path or null")
@@ -228,7 +241,7 @@ def load_backend_config(path: Path) -> BackendPlan:
         concurrency=_positive_int(section.get("concurrency"), "concurrency", 1, MAX_CONCURRENCY),
         result_ttl_seconds=_positive_int(section.get("result_ttl_seconds"), "result_ttl_seconds", 60, 30 * 86400),
         lock_ttl_seconds=_positive_int(section.get("lock_ttl_seconds"), "lock_ttl_seconds", 10, 3600),
-        chunk_count=_positive_int(section.get("chunk_count"), "chunk_count", 1, MAX_CHUNKS_PER_RUN),
+        chunk_count=check_chunk_count(section.get("chunk_count")),
         live_authorized=live,
         providers=providers,
         breaker=_parse_breaker(section.get("breaker")),
