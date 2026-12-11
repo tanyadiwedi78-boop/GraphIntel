@@ -19,22 +19,21 @@ from typing import Optional
 from redis.exceptions import WatchError
 
 from app.evaluation.extraction_benchmark import identity
-
-RESULT_PREFIX = "graphintel:result:"
-LOCK_PREFIX = "graphintel:lock:"
-
+from app.extraction.backend_config import DEFAULT_KEY_PREFIX
 
 def chunk_text_hash(chunk: dict) -> str:
     return identity(chunk["text"])
 
 
-def result_key(ontology_version: str, chunk: dict) -> str:
-    return (RESULT_PREFIX + ontology_version + ":"
+def result_key(ontology_version: str, chunk: dict,
+               prefix: str = DEFAULT_KEY_PREFIX) -> str:
+    return (prefix + ":result:" + ontology_version + ":"
             + chunk["chunk_id"] + ":" + chunk_text_hash(chunk))
 
 
-def lock_key(ontology_version: str, chunk: dict) -> str:
-    return (LOCK_PREFIX + ontology_version + ":"
+def lock_key(ontology_version: str, chunk: dict,
+             prefix: str = DEFAULT_KEY_PREFIX) -> str:
+    return (prefix + ":lock:" + ontology_version + ":"
             + chunk["chunk_id"] + ":" + chunk_text_hash(chunk))
 
 

@@ -10,7 +10,8 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass
 
-BREAKER_PREFIX = "graphintel:breaker:"
+from app.extraction.backend_config import DEFAULT_KEY_PREFIX
+
 CLOSED = "closed"
 OPEN = "open"
 HALF_OPEN = "half_open"
@@ -56,8 +57,9 @@ def next_after_failure(breaker: BreakerState, streak_to_open: int, counted: bool
     return BreakerState(CLOSED, streak, 0.0)
 
 
-async def load_state(store, provider: str) -> BreakerState:
-    raw = await store.hgetall(BREAKER_PREFIX + provider)
+async def load_state(store, provider: str,
+                     prefix: str = DEFAULT_KEY_PREFIX) -> BreakerState:
+    raw = await store.hgetall(prefix + ":breaker:" + provider)
     if not raw:
         return initial_state()
     try:
@@ -68,56 +70,63 @@ async def load_state(store, provider: str) -> BreakerState:
         return initial_state()
 
 
-async def _save_state(store, provider: str, breaker: BreakerState) -> None:
-    await store.hset(BREAKER_PREFIX + provider, mapping={
+async def _save_state(store, provider: str, breaker: BreakerState,
+                      prefix: str = DEFAULT_KEY_PREFIX) -> None:
+    await store.hset(prefix + ":breaker:" + provider, mapping={
         "state": breaker.state,
         "streak": str(breaker.streak),
         "opened_at": str(breaker.opened_at),
     })
 
 
-async def allows(store, provider: str, policy, now: float = None) -> str:
+async def allows(store, provider: str, policy, now: float = None,
+                 prefix: str = DEFAULT_KEY_PREFIX) -> str:
     """'allow', 'probe' or 'deny'; an expired cooldown becomes one probe."""
     if now is None:
         now = time.monotonic()
-    breaker = await load_state(store, provider)
+    breaker = await load_state(store, provider, prefix)
     decision = decide(breaker, policy.cooldown_seconds, now)
     if decision == "probe" and breaker.state == OPEN:
         await _save_state(store, provider, BreakerState(HALF_OPEN, breaker.streak,
-                                                        breaker.opened_at))
+                                                        breaker.opened_at), prefix)
     return decision
 
 
-async def record_success(store, provider: str) -> None:
-    await _save_state(store, provider, next_after_success())
+async def record_success(store, provider: str,
+                         prefix: str = DEFAULT_KEY_PREFIX) -> None:
+    await _save_state(store, provider, next_after_success(), prefix)
 
 
 async def record_failure(store, provider: str, policy, counted: bool,
-                         now: float = None) -> BreakerState:
+                         now: float = None,
+                         prefix: str = DEFAULT_KEY_PREFIX) -> BreakerState:
     if now is None:
         now = time.monotonic()
-    breaker = await load_state(store, provider)
+    breaker = await load_state(store, provider, prefix)
     breaker = next_after_failure(breaker, policy.failure_streak_to_open, counted, now)
-    await _save_state(store, provider, breaker)
+    await _save_state(store, provider, breaker, prefix)
     return breaker
 
 
 class CircuitBreaker:
     """One provider's breaker: allow_request, record_success, record_failure."""
 
-    def __init__(self, store, provider: str, policy) -> None:
+    def __init__(self, store, provider: str, policy,
+                 prefix: str = DEFAULT_KEY_PREFIX) -> None:
         self.store = store
         self.provider = provider
         self.policy = policy
+        self.prefix = prefix
 
     async def allow_request(self) -> str:
-        return await allows(self.store, self.provider, self.policy)
+        return await allows(self.store, self.provider, self.policy, prefix=self.prefix)
 
     async def record_success(self) -> None:
-        await record_success(self.store, self.provider)
+        await record_success(self.store, self.provider, self.prefix)
 
     async def record_failure(self, counted: bool) -> BreakerState:
-        return await record_failure(self.store, self.provider, self.policy, counted)
+        return await record_failure(self.store, self.provider, self.policy, counted,
+                                    prefix=self.prefix)
 
     async def state(self) -> BreakerState:
-        return await load_state(self.store, self.provider)
+        return await load_state(self.store, self.provider, self.prefix)

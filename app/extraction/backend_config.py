@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional
@@ -9,6 +10,10 @@ from typing import List, Optional
 import yaml
 
 MAX_CONCURRENCY = 16
+# Every Redis key the backend owns starts with this, so one A/B run can use a
+# separate cache and separate stats without touching the real ones.
+DEFAULT_KEY_PREFIX = "graphintel"
+KEY_PREFIX_PATTERN = re.compile(r"^[a-z0-9][a-z0-9:_-]*$")
 MAX_CHUNKS_PER_RUN = 1500
 SUPPORTED_PROVIDERS = ("gemini", "openrouter", "groq")
 # Groq has no :free id suffix; free-tier membership is per account, so the
@@ -65,6 +70,7 @@ class BackendPlan:
     retry: RetryPlan
     labels_path: Optional[str] = None
     allow_paid: bool = False
+    key_prefix: str = DEFAULT_KEY_PREFIX
 
 
 def _positive_int(raw, name: str, minimum: int, maximum: int) -> int:
@@ -204,6 +210,11 @@ def load_backend_config(path: Path) -> BackendPlan:
     names = [item.provider for item in providers]
     if len(set(names)) != len(names):
         raise BackendConfigError("each provider may appear once, primary first")
+    key_prefix = str(section.get("key_prefix", DEFAULT_KEY_PREFIX)).strip()
+    if not KEY_PREFIX_PATTERN.match(key_prefix):
+        raise BackendConfigError(
+            "key_prefix must start with a letter or digit and use only lowercase "
+            "letters, digits, colon, dash or underscore")
     labels_path = section.get("labels_path")
     if labels_path is not None and not str(labels_path).strip():
         raise BackendConfigError("labels_path must be a path or null")
@@ -220,4 +231,5 @@ def load_backend_config(path: Path) -> BackendPlan:
         retry=_parse_retry(section.get("retry")),
         labels_path=str(labels_path).strip() if labels_path is not None else None,
         allow_paid=allow_paid,
+        key_prefix=key_prefix,
     )

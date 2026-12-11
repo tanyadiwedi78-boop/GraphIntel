@@ -31,7 +31,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from app.corpus.chunking import estimate_tokens
 from app.extraction import budget, circuit_breaker, idempotency
-from app.extraction.backend_config import BackendPlan
+from app.extraction.backend_config import DEFAULT_KEY_PREFIX, BackendPlan
 from app.extraction.failures import Failure, classify_failure, finish_reason
 from app.extraction.pacer import Pacer
 from app.extraction.pipeline import (build_prompt, common_schema, repair_prompt, save_new,
@@ -40,9 +40,12 @@ from app.extraction.providers import CallFailure, JSONProvider
 from app.extraction.reporting import token_counts
 from app.graph.construction import normalized
 
-STATS_PREFIX = "graphintel:stats:"
+def dlq_key(prefix: str = DEFAULT_KEY_PREFIX) -> str:
+    """The cross-run dead-letter queue, which outlives every run that adds to it."""
+    return prefix + ":dlq"
+
+
 RAW_BODY_LIMIT = 20000
-DLQ_KEY = "graphintel:dlq"
 POLICY_VERSION = "backend-multi-provider-v1"
 
 # Failures that stop the whole run at once, on the first occurrence: her
@@ -143,7 +146,8 @@ class BackendRunner:
         self.pacers = {name: Pacer(item.rpm, item.tpm)
                        for name, item in rpm_by_name.items()}
         self.breakers = {provider.provider: circuit_breaker.CircuitBreaker(
-            store, provider.provider, plan.breaker) for provider in self.providers}
+            store, provider.provider, plan.breaker, plan.key_prefix)
+            for provider in self.providers}
         self.budgets = {item.provider: item.token_budget for item in plan.providers}
         self.daily_caps = {item.provider: item.daily_request_cap for item in plan.providers}
         self._stop_failure: Optional[Failure] = None
@@ -209,9 +213,12 @@ class BackendRunner:
         name = envelope.get("model") or envelope.get("modelVersion")
         return name if isinstance(name, str) and name else None
 
+    def _stats_key(self, provider) -> str:
+        return self.plan.key_prefix + ":stats:" + provider.provider
+
     async def _record_stats(self, provider, result: dict,
                             failure: Optional[Failure]) -> None:
-        key = STATS_PREFIX + provider.provider
+        key = self._stats_key(provider)
         await self.store.hincrby(key, "calls", 1)
         if failure is None:
             await self.store.hincrby(key, "accepted", 1)
@@ -290,7 +297,8 @@ class BackendRunner:
                                     repair.get("raw_text"))
             reserved = self._reserved_tokens(provider, ask)
             if not await budget.reserve(self.store, provider.provider, reserved,
-                                        self.budgets[provider.provider]):
+                                        self.budgets[provider.provider],
+                                        self.plan.key_prefix):
                 failure = Failure("budget_exhausted",
                                   "Provider token budget is spent.")
                 self._log_event("budget_exhausted", chunk["chunk_id"],
@@ -314,7 +322,7 @@ class BackendRunner:
             if actual_total is None and self._may_be_billed(result):
                 actual_total = reserved
             await budget.settle(self.store, provider.provider, reserved, actual_total,
-                                self.budgets[provider.provider])
+                                self.budgets[provider.provider], self.plan.key_prefix)
             record = validated_record(result.get("raw_text"), chunk, self.ontology)
             failure = classify_failure(result, record) or _empty_failure(record)
             await self._record_stats(provider, result, failure)
@@ -322,7 +330,8 @@ class BackendRunner:
                 await breaker.record_success()
                 tokens = token_counts(result.get("usage"))
                 self._stamp(record, provider, result)
-                key = idempotency.result_key(self.ontology.fingerprint(), chunk)
+                key = idempotency.result_key(self.ontology.fingerprint(), chunk,
+                                             self.plan.key_prefix)
                 await idempotency.store_result(self.store, key, record,
                                                self.plan.result_ttl_seconds)
                 self._write_result(chunk, record, cache_hit=False,
@@ -368,7 +377,8 @@ class BackendRunner:
     async def _store_empty(self, chunk: dict, prompt: str) -> str:
         record, tokens = self._empties.pop(chunk["chunk_id"])
         record.update(accepted=False, empty=True)
-        key = idempotency.result_key(self.ontology.fingerprint(), chunk)
+        key = idempotency.result_key(self.ontology.fingerprint(), chunk,
+                                     self.plan.key_prefix)
         await idempotency.store_result(self.store, key, record, self.plan.result_ttl_seconds)
         self._log_event("stored_empty", chunk["chunk_id"], provider=record["provider"],
                         what_happened="a valid answer with no entities, kept and counted as empty")
@@ -415,7 +425,7 @@ class BackendRunner:
                  "policy": POLICY_VERSION,
                  "at": datetime.now(timezone.utc).isoformat()}
         body = json.dumps(entry, ensure_ascii=False, sort_keys=True)
-        await self.store.rpush(DLQ_KEY, body)
+        await self.store.rpush(dlq_key(self.plan.key_prefix), body)
         self._log_event("dead_lettered", chunk["chunk_id"], category=category)
         with (self.folder / "dead-letter.jsonl").open("a", encoding="utf-8") as out:
             out.write(body + "\n")
@@ -426,7 +436,8 @@ class BackendRunner:
         if cap is None:
             return True
         day = datetime.now(timezone.utc).strftime("%Y%m%d")
-        used = await self.store.incr("graphintel:daily:" + provider.provider + ":" + day)
+        used = await self.store.incr(self.plan.key_prefix + ":daily:"
+                                     + provider.provider + ":" + day)
         return used <= cap
 
     @staticmethod
@@ -542,14 +553,14 @@ class BackendRunner:
 
     async def process_chunk(self, chunk: dict) -> str:
         version = self.ontology.fingerprint()
-        key = idempotency.result_key(version, chunk)
+        key = idempotency.result_key(version, chunk, self.plan.key_prefix)
         cached = await idempotency.read_result(self.store, key)
         if cached is not None and _reusable(cached):
             self._write_result(chunk, cached, cache_hit=True)
             return "empty" if cached.get("empty") else "cached"
         if cached is not None:
             self._set_aside(chunk, cached)
-        lock = idempotency.lock_key(version, chunk)
+        lock = idempotency.lock_key(version, chunk, self.plan.key_prefix)
         token = await idempotency.claim(self.store, lock, self.plan.lock_ttl_seconds)
         if not token:
             return "locked"
@@ -563,7 +574,7 @@ class BackendRunner:
 
     async def _model_stats(self, provider) -> Dict[str, Any]:
         # Per served model, because a provider with fallbacks answers as more than one.
-        key = STATS_PREFIX + provider.provider
+        key = self._stats_key(provider)
         calls = await self.store.hgetall(key + ":model:calls")
         accepted = await self.store.hgetall(key + ":model:accepted")
         failures = await self.store.hgetall(key + ":model:failures")
@@ -578,7 +589,7 @@ class BackendRunner:
         return models
 
     async def _provider_summary(self, provider) -> Dict[str, Any]:
-        raw = await self.store.hgetall(STATS_PREFIX + provider.provider)
+        raw = await self.store.hgetall(self._stats_key(provider))
         numbers = {name: int(value) for name, value in raw.items()}
         failures = {name.replace("failures_", ""): value
                     for name, value in numbers.items() if name.startswith("failures_")}
@@ -589,7 +600,8 @@ class BackendRunner:
                 "models": await self._model_stats(provider),
                 "input_tokens": numbers.get("input_tokens"),
                 "output_tokens": numbers.get("output_tokens"),
-                "token_budget_used": await budget.used(self.store, provider.provider),
+                "token_budget_used": await budget.used(self.store, provider.provider,
+                                                       self.plan.key_prefix),
                 "token_budget": self.budgets[provider.provider],
                 "spend_usd": "not measured by this runner; token counts are measured",
                 "disabled": self._disabled.get(provider.provider),
@@ -610,7 +622,7 @@ class BackendRunner:
         observations = {}
         for chunk in chunks:
             record = await idempotency.read_result(
-                self.store, idempotency.result_key(version, chunk))
+                self.store, idempotency.result_key(version, chunk, self.plan.key_prefix))
             if record is not None:
                 observations[chunk["chunk_id"]] = record
         texts = {chunk["chunk_id"]: chunk["text"] for chunk in chunks}
@@ -676,7 +688,10 @@ class BackendRunner:
                 "events_file": str(self.folder / "events.jsonl"),
                 "token_accounting": self._token_totals(),
                 "quality": await self._quality(chunks),
-                "dead_lettered_waiting_review": await self.store.llen(DLQ_KEY),
+                "dead_lettered_waiting_review": await self.store.llen(
+                    dlq_key(self.plan.key_prefix)),
+                "dead_letter_queue": dlq_key(self.plan.key_prefix),
+                "key_prefix": self.plan.key_prefix,
                 "wall_seconds": round(wall_seconds, 2),
                 "chunks_per_minute": (round(len(chunks) / (wall_seconds / 60), 1)
                                       if wall_seconds > 0 else "unavailable"),

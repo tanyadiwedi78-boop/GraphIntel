@@ -17,7 +17,7 @@ import fakeredis.aioredis
 import pytest
 
 from app.extraction.backend_config import ProviderPlan
-from app.extraction.backend_runner import STOP_NOW, BackendRunner, DLQ_KEY
+from app.extraction.backend_runner import STOP_NOW, BackendRunner, dlq_key
 from app.extraction.failures import transport_failure
 from app.extraction.providers import CallFailure, JSONProvider, provider_error_codes
 from tests.test_backend_runner import (
@@ -185,7 +185,7 @@ def test_a_413_parks_the_chunk_and_the_run_continues(tmp_path):
         assert summary["outcomes"]["dead_lettered"] == 2
         assert summary["outcomes"]["remaining"] == 0
         assert provider.calls == 2
-        assert await store.llen(DLQ_KEY) == 2
+        assert await store.llen(dlq_key()) == 2
         await store.aclose()
 
     asyncio.run(scenario())

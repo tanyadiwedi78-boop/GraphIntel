@@ -12,7 +12,7 @@ from app.extraction import idempotency
 from app.extraction.backend_config import (
     BackendPlan, BreakerPlan, ProviderPlan, RetryPlan,
 )
-from app.extraction.backend_runner import BackendRunner, DLQ_KEY
+from app.extraction.backend_runner import BackendRunner, dlq_key
 from app.extraction.providers import CallFailure
 from app.graph.ontology import load_ontology
 
@@ -216,7 +216,7 @@ def test_persistent_schema_failure_goes_to_dlq_without_stopping(tmp_path):
         summary = await runner.run(chunks)
         assert summary["outcomes"]["dead_lettered"] == 2
         assert summary["stopped_early"] is None
-        queued = await store.lrange(DLQ_KEY, 0, -1)
+        queued = await store.lrange(dlq_key(), 0, -1)
         assert len(queued) == 2
         entry = json.loads(queued[0])
         assert entry["chunk_id"] == "chunk-1"
