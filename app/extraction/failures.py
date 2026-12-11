@@ -10,6 +10,13 @@ RETRYABLE_HTTP = (500, 502, 503, 504)
 # Groq reports a failed strict-schema generation this way, and an over-long
 # chunk the same way on some API versions.
 CHUNK_LEVEL_400_CODES = frozenset({"json_validate_failed", "context_length_exceeded"})
+# Codes and phrases a provider uses when the model id itself is the problem, so
+# calling it again with the same id can only fail the same way.
+MODEL_REJECTED_CODES = frozenset({"model_not_found", "model_not_available",
+                                  "invalid_model", "model_decommissioned"})
+MODEL_REJECTED_PHRASES = ("not a valid model", "no endpoints found", "model not found",
+                          "model_not_found", "unknown model", "does not exist",
+                          "not found for model", "is not found")
 
 
 @dataclass(frozen=True)
@@ -102,6 +109,24 @@ def provider_code(result: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+def model_rejected(result: Dict[str, Any]) -> bool:
+    """True when the provider refused the model id rather than this request."""
+    codes = result.get("provider_codes")
+    if isinstance(codes, dict):
+        for key in ("code", "type"):
+            value = codes.get(key)
+            if isinstance(value, str) and value.lower() in MODEL_REJECTED_CODES:
+                return True
+        for reason in codes.get("reasons") or []:
+            if str(reason).lower() in MODEL_REJECTED_CODES:
+                return True
+    message = str(result.get("error_message") or "").lower()
+    for phrase in MODEL_REJECTED_PHRASES:
+        if phrase in message:
+            return True
+    return False
+
+
 def transport_failure(result: Dict[str, Any]) -> Optional[Failure]:
     status = result.get("http_status")
     outcome = str(result.get("outcome", ""))
@@ -116,6 +141,14 @@ def transport_failure(result: Dict[str, Any]) -> Optional[Failure]:
             "rate_limit",
             "HTTP 429: provider rate limit. With another provider configured "
             "the chunk moves on; when every provider is limited the run stops.",
+            systemic=True,
+        )
+    if status in (400, 404) and model_rejected(result):
+        # The id is wrong or withdrawn. Every later chunk would fail the same
+        # way, so the provider is taken out of this run instead of retried.
+        return Failure(
+            "model_unavailable",
+            "The provider rejected the model id.",
             systemic=True,
         )
     code = provider_code(result)

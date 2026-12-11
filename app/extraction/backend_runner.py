@@ -54,6 +54,9 @@ STOP_NOW = frozenset({"rate_limit", "authentication_error", "request_error",
                       "budget_exhausted", "daily_cap"})
 # Categories that can end a run, but only once no provider is left to try.
 RUN_STOP_CATEGORIES = STOP_NOW
+# A chunk stopped by one of these was never really tried, so it waits for the
+# next run instead of going to the dead-letter queue for review.
+WAITING_CATEGORIES = frozenset(STOP_NOW | {"model_unavailable"})
 
 HUMAN_REASONS = {
     "rate_limit": "the provider rate limit was hit",
@@ -291,14 +294,14 @@ class BackendRunner:
                 usable.append(name)
         return usable
 
-    def _disable_provider(self, name: str) -> None:
-        # A rejected key cannot be fixed by the next chunk, so the run moves on without it.
+    def _disable_provider(self, name: str, reason: Optional[str] = None) -> None:
+        # A rejected key or model id cannot be fixed by the next chunk, so the run
+        # moves on without this provider and says why in the summary.
         if name in self._disabled:
             return
-        self._disabled[name] = human_reason("authentication_error")
+        self._disabled[name] = reason or human_reason("authentication_error")
         self._log_event("provider_disabled", None, provider=name,
-                        what_happened="this provider rejected the key, so the run "
-                                      "continues on the providers still left")
+                        what_happened=self._disabled[name])
 
     async def _provider_attempts(self, provider, chunk: dict,
                                  prompt: str) -> Tuple[bool, Optional[Failure]]:
@@ -387,6 +390,12 @@ class BackendRunner:
             if failure.category == "authentication_error":
                 # A rejected key belongs to this provider, not to the chunk.
                 self._disable_provider(provider.provider)
+                return False, failure
+            if failure.category == "model_unavailable":
+                # A rejected model id is the provider's whole run, not one chunk.
+                said = result.get("error_message") or provider.model
+                self._disable_provider(provider.provider,
+                                       human_reason("model_unavailable") + ": " + said)
                 return False, failure
             if state.state == circuit_breaker.OPEN:
                 return False, failure
@@ -536,7 +545,12 @@ class BackendRunner:
                         blocked_providers: set) -> Optional[Failure]:
         # The run ends only when nothing is left that could take the next chunk.
         if not self._providers_left():
-            return Failure("authentication_error", "Every provider rejected its key.")
+            reasons = sorted(set(self._disabled.values()))
+            stopped = "authentication_error"
+            for reason in reasons:
+                if "model" in reason:
+                    stopped = "model_unavailable"
+            return Failure(stopped, "Every provider was disabled: " + "; ".join(reasons))
         if not await self._usable_providers():
             return Failure("no_provider_available",
                            "Every provider is cooling down or was disabled.")
@@ -572,7 +586,7 @@ class BackendRunner:
         # (schema, safety, truncation) still dead-letter for her review.
         if self._stop_failure is not None and (
                 last_failure is None
-                or last_failure.category in STOP_NOW
+                or last_failure.category in WAITING_CATEGORIES
                 or last_failure.category in circuit_breaker.BREAKER_CATEGORIES):
             return "remaining"
         if chunk["chunk_id"] in self._empties:
@@ -709,6 +723,7 @@ class BackendRunner:
                 "outcomes": outcomes,
                 "cache_rejected_empty": self._rejected_empty,
                 "stopped_early": ({"category": self._stop_failure.category,
+                                   "reason": self._stop_failure.reason,
                                    "what_happened": human_reason(self._stop_failure.category)}
                                   if self._stop_failure is not None else None),
                 "chunks_per_request": 1,
