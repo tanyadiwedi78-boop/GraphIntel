@@ -87,6 +87,14 @@ def check_key_prefix(value) -> str:
     return prefix
 
 
+def check_max_output_tokens(value) -> int:
+    return _positive_int(value, "max_output_tokens", 1, 65536)
+
+
+def check_batch_size(value) -> int:
+    return _positive_int(value, "batch_size", 1, 8)
+
+
 def check_labels_path(value) -> str:
     path = str(value).strip()
     if not path:

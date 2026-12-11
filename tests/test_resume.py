@@ -35,7 +35,7 @@ def summary(accepted=0, empty=0, stopped=None, selected=1):
 
 def fake_runner(behaviour):
     class Runner:
-        def __init__(self, plan, ontology, store, root, overrides=None):
+        def __init__(self, plan, ontology, store, root, overrides=None, batch_size=1):
             self.plan = plan
             self.ontology = ontology
             self.store = store

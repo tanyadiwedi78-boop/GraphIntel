@@ -29,8 +29,9 @@ import redis.asyncio as aioredis
 
 from app.extraction import idempotency
 from app.extraction.backend_config import (
-    BackendConfigError, check_chunk_count, check_key_prefix, check_labels_path,
-    check_section_aware, load_backend_config,
+    BackendConfigError, check_batch_size, check_chunk_count, check_key_prefix,
+    check_labels_path, check_max_output_tokens, check_section_aware,
+    load_backend_config,
 )
 from app.extraction.backend_runner import BackendRunner
 from app.graph.ontology import OntologyError, load_ontology
@@ -58,6 +59,11 @@ def parse_args(argv=None):
                         help="read chunks from this file instead of " + str(CHUNKS_PATH))
     parser.add_argument("--labels",
                         help="score against this labels file for this run only")
+    parser.add_argument("--batch-size", type=int, default=1,
+                        help="chunks per request; 1 (the default) is one chunk per request, "
+                             "exactly as before. Nothing in the config can switch this on.")
+    parser.add_argument("--max-output-tokens", type=int,
+                        help="override max_output_tokens for every provider, this run only")
     parser.add_argument("--until-done", action="store_true",
                         help="keep running passes over the file until every chunk has a result")
     parser.add_argument("--max-wait-hours", type=float, default=12.0,
@@ -68,19 +74,31 @@ def parse_args(argv=None):
 def apply_overrides(plan, args):
     """The plan with this run's command-line overrides, and what they were."""
     changes = {}
+    recorded = {}
     if args.chunks is not None:
         changes["chunk_count"] = check_chunk_count(args.chunks)
+        recorded["chunk_count"] = changes["chunk_count"]
     if args.section_aware is not None:
         if args.section_aware not in ("true", "false"):
             raise BackendConfigError("section_aware must be true or false")
         changes["section_aware"] = check_section_aware(args.section_aware == "true")
+        recorded["section_aware"] = changes["section_aware"]
     if args.key_prefix is not None:
         changes["key_prefix"] = check_key_prefix(args.key_prefix)
+        recorded["key_prefix"] = changes["key_prefix"]
     if args.labels is not None:
         changes["labels_path"] = check_labels_path(args.labels)
+        recorded["labels_path"] = changes["labels_path"]
+    if args.max_output_tokens is not None:
+        size = check_max_output_tokens(args.max_output_tokens)
+        changes["providers"] = [replace(item, max_output_tokens=size)
+                                for item in plan.providers]
+        recorded["max_output_tokens"] = size
+    if args.batch_size != 1:
+        recorded["batch_size"] = check_batch_size(args.batch_size)
     if not changes:
-        return plan, {}
-    return replace(plan, **changes), changes
+        return plan, recorded
+    return replace(plan, **changes), recorded
 
 
 async def unfinished_chunks(store, chunks, ontology, prefix):
@@ -201,7 +219,7 @@ def print_quality(quality: dict) -> None:
 
 
 async def run_until_done(store, ontology, plan, all_chunks, overrides,
-                         max_wait_hours):
+                         max_wait_hours, batch_size=1):
     """Run pass after pass until every chunk has a result, or a person is needed."""
     pass_number = 0
     while True:
@@ -213,7 +231,8 @@ async def run_until_done(store, ontology, plan, all_chunks, overrides,
             print("Every chunk has a stored result. Nothing left to send.")
             return 0
         batch = pending[:plan.chunk_count]
-        runner = BackendRunner(plan, ontology, store, REPORTS_ROOT, overrides=overrides)
+        runner = BackendRunner(plan, ontology, store, REPORTS_ROOT, overrides=overrides,
+                               batch_size=batch_size)
         summary = await runner.run(batch)
         print_summary(summary)
         pass_number += 1
@@ -280,8 +299,9 @@ async def amain(argv=None) -> int:
     try:
         if args.until_done:
             return await run_until_done(store, ontology, plan, all_chunks, overrides,
-                                        args.max_wait_hours)
-        runner = BackendRunner(plan, ontology, store, REPORTS_ROOT, overrides=overrides)
+                                        args.max_wait_hours, args.batch_size)
+        runner = BackendRunner(plan, ontology, store, REPORTS_ROOT, overrides=overrides,
+                               batch_size=args.batch_size)
         summary = await runner.run(chunks)
     except ValueError as error:
         print("Run blocked: " + str(error))

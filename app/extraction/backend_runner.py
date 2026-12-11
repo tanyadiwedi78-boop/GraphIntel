@@ -32,9 +32,11 @@ from typing import Any, Dict, List, Optional, Tuple
 from app.corpus.chunking import estimate_tokens
 from app.extraction import budget, circuit_breaker, idempotency
 from app.extraction.backend_config import DEFAULT_KEY_PREFIX, BackendPlan
-from app.extraction.failures import Failure, classify_failure, finish_reason
+from app.extraction.failures import (Failure, classify_failure, envelope_failure,
+                                    finish_reason, transport_failure)
 from app.extraction.pacer import Pacer
-from app.extraction.pipeline import (build_prompt, common_schema, repair_prompt, save_new,
+from app.extraction.pipeline import (build_batch_prompt, build_prompt, common_schema,
+                                     repair_prompt, save_new, split_batch_results,
                                      validated_record)
 from app.extraction.providers import CallFailure, JSONProvider
 from app.extraction.reporting import token_counts
@@ -129,10 +131,16 @@ def _reusable(cached: dict) -> bool:
 class BackendRunner:
     def __init__(self, plan: BackendPlan, ontology, store, reports_root: Path,
                  providers: Optional[list] = None,
-                 overrides: Optional[dict] = None) -> None:
+                 overrides: Optional[dict] = None,
+                 batch_size: int = 1) -> None:
         self.plan = plan
         # What this run changed from the config, so a report can say which arm it was.
         self.overrides = overrides or {}
+        # Off unless asked for on the command line: 1 is one chunk per request, as always.
+        self.batch_size = batch_size
+        self._batched: set = set()
+        self._batch_calls = 0
+        self._batches_attempted = 0
         self.ontology = ontology
         self.store = store
         self.schema = common_schema(ontology)
@@ -601,6 +609,8 @@ class BackendRunner:
         cached = await idempotency.read_result(self.store, key)
         if cached is not None and _reusable(cached):
             self._write_result(chunk, cached, cache_hit=True)
+            if chunk["chunk_id"] in self._batched:
+                return "batched"
             return "empty" if cached.get("empty") else "cached"
         if cached is not None:
             self._set_aside(chunk, cached)
@@ -740,6 +750,12 @@ class BackendRunner:
                 "key_prefix": self.plan.key_prefix,
                 "section_aware": self.plan.section_aware,
                 "overrides": self.overrides,
+                "batching": {"batch_size": self.batch_size,
+                             "batches_attempted": self._batches_attempted,
+                             "requests_used": self._batch_calls,
+                             "chunks_filled_by_batch": len(self._batched),
+                             "note": "A batch only saves calls; every chunk it does not fill "
+                                     "still goes through the single-chunk path."},
                 "wall_seconds": round(wall_seconds, 2),
                 "chunks_per_minute": (round(len(chunks) / (wall_seconds / 60), 1)
                                       if wall_seconds > 0 else "unavailable"),
@@ -747,6 +763,74 @@ class BackendRunner:
                 "reports_folder": str(self.folder),
                 "measured": "calls, tokens and wall time are measured from this run",
                 "not_measured": "spend is not measured; accuracy is not measured here"}
+
+    async def _prefetch_in_batches(self, chunks: List[dict]) -> None:
+        """Ask for several chunks per request first; anything short falls back later.
+
+        A batch only ever saves calls. A chunk that comes back missing, duplicated
+        or invalid is left without a result, so the normal single-chunk path below
+        picks it up with the usual retries, repair and fallback.
+        """
+        version = self.ontology.fingerprint()
+        pending = []
+        for chunk in chunks:
+            key = idempotency.result_key(version, chunk, self.plan.key_prefix)
+            if await idempotency.read_result(self.store, key) is None:
+                pending.append(chunk)
+        for start in range(0, len(pending), self.batch_size):
+            if self._stop_failure is not None:
+                return
+            group = pending[start:start + self.batch_size]
+            if len(group) < 2:
+                continue
+            await self._one_batch(group)
+
+    async def _one_batch(self, group: List[dict]) -> None:
+        ids = [chunk["chunk_id"] for chunk in group]
+        prompt = build_batch_prompt(group, self.ontology, self.plan.section_aware)
+        self._batches_attempted += 1
+        for provider in self.providers:
+            if provider.provider in self._disabled:
+                continue
+            if (await self.breakers[provider.provider].allow_request()) == "deny":
+                continue
+            if not await self._take_daily_request(provider):
+                return
+            self._batch_calls += 1
+            result = await self._call(provider, prompt)
+            # A batch answer is judged per chunk below, so only the transport and
+            # the envelope are judged here.
+            failure = transport_failure(result) or envelope_failure(result)
+            if failure is not None:
+                self._record_stats(provider, result, failure)
+                self._record_raw_failure(group[0], provider, 1, result, failure)
+                if failure.category in ("authentication_error", "model_unavailable"):
+                    self._disable_provider(provider.provider, human_reason(failure.category))
+                continue
+            answers, problems = split_batch_results(result.get("raw_text"), ids)
+            for problem in problems:
+                self._log_event("batch_problem", None, provider=provider.provider,
+                                what_happened=problem)
+            filled = 0
+            for chunk in group:
+                raw = answers.get(chunk["chunk_id"])
+                if raw is None:
+                    continue
+                record = validated_record(raw, chunk, self.ontology)
+                if not record.get("accepted"):
+                    continue
+                self._stamp(record, provider, result)
+                key = idempotency.result_key(self.ontology.fingerprint(), chunk,
+                                             self.plan.key_prefix)
+                await idempotency.store_result(self.store, key, record,
+                                               self.plan.result_ttl_seconds)
+                self._batched.add(chunk["chunk_id"])
+                filled += 1
+            await self.breakers[provider.provider].record_success()
+            self._log_event("batch_answered", None, provider=provider.provider,
+                            chunks=len(group), filled=filled)
+            if filled:
+                return
 
     async def run(self, chunks: List[dict]) -> Dict[str, Any]:
         await self.preflight()
@@ -756,7 +840,7 @@ class BackendRunner:
         for chunk in chunks:
             queue.put_nowait(chunk)
         outcomes = {"accepted": 0, "cached": 0, "empty": 0, "locked": 0,
-                    "dead_lettered": 0, "remaining": 0}
+                    "dead_lettered": 0, "remaining": 0, "batched": 0}
         guard = asyncio.Lock()
         semaphore = asyncio.Semaphore(min(self.plan.concurrency, len(chunks)))
 
@@ -779,6 +863,8 @@ class BackendRunner:
                     outcomes[outcome] += 1
                 queue.task_done()
 
+        if self.batch_size > 1:
+            await self._prefetch_in_batches(chunks)
         started = time.monotonic()
         workers = [asyncio.create_task(worker())
                    for _ in range(min(self.plan.concurrency, len(chunks)))]
