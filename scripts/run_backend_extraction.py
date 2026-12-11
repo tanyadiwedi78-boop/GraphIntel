@@ -19,6 +19,7 @@ import argparse
 import asyncio
 import json
 import sys
+from datetime import datetime, timedelta, timezone
 from dataclasses import replace
 from pathlib import Path
 
@@ -26,6 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import redis.asyncio as aioredis
 
+from app.extraction import idempotency
 from app.extraction.backend_config import (
     BackendConfigError, check_chunk_count, check_key_prefix, check_labels_path,
     check_section_aware, load_backend_config,
@@ -34,6 +36,10 @@ from app.extraction.backend_runner import BackendRunner
 from app.graph.ontology import OntologyError, load_ontology
 
 CONFIG_PATH = Path("configs/backend.yaml")
+# A stop in one of these needs a person: the same command would fail the same
+# way, so the loop hands the corpus back instead of spending quota on it.
+NEEDS_A_PERSON = frozenset({"authentication_error", "model_unavailable",
+                            "request_error", "budget_exhausted"})
 ONTOLOGY_PATH = Path("configs/ontology.json")
 CHUNKS_PATH = Path("data/chunks/chunks.jsonl")
 REPORTS_ROOT = Path("reports")
@@ -52,6 +58,10 @@ def parse_args(argv=None):
                         help="read chunks from this file instead of " + str(CHUNKS_PATH))
     parser.add_argument("--labels",
                         help="score against this labels file for this run only")
+    parser.add_argument("--until-done", action="store_true",
+                        help="keep running passes over the file until every chunk has a result")
+    parser.add_argument("--max-wait-hours", type=float, default=12.0,
+                        help="longest wait for a daily cap before handing back, default 12")
     return parser.parse_args(argv)
 
 
@@ -71,6 +81,26 @@ def apply_overrides(plan, args):
     if not changes:
         return plan, {}
     return replace(plan, **changes), changes
+
+
+async def unfinished_chunks(store, chunks, ontology, prefix):
+    """The chunks with no stored result yet, so a pass never re-sends a finished one."""
+    version = ontology.fingerprint()
+    pending = []
+    for chunk in chunks:
+        key = idempotency.result_key(version, chunk, prefix)
+        if not await store.exists(key):
+            pending.append(chunk)
+    return pending
+
+
+def seconds_until_utc_midnight(now=None):
+    """How long a daily cap has to clear, in seconds."""
+    moment = now or datetime.now(timezone.utc)
+    tomorrow = (moment + timedelta(days=1)).date()
+    midnight = datetime(tomorrow.year, tomorrow.month, tomorrow.day,
+                        tzinfo=timezone.utc)
+    return max(0.0, (midnight - moment).total_seconds())
 
 
 def read_chunks(path: Path, count: int) -> list:
@@ -170,6 +200,50 @@ def print_quality(quality: dict) -> None:
           + ", unreviewed: " + str(coverage.get("unreviewed_labels")))
 
 
+async def run_until_done(store, ontology, plan, all_chunks, overrides,
+                         max_wait_hours):
+    """Run pass after pass until every chunk has a result, or a person is needed."""
+    pass_number = 0
+    while True:
+        pending = await unfinished_chunks(store, all_chunks, ontology, plan.key_prefix)
+        print("")
+        print("Pass " + str(pass_number + 1) + ": " + str(len(pending)) + " of "
+              + str(len(all_chunks)) + " chunks still have no stored result.")
+        if not pending:
+            print("Every chunk has a stored result. Nothing left to send.")
+            return 0
+        batch = pending[:plan.chunk_count]
+        runner = BackendRunner(plan, ontology, store, REPORTS_ROOT, overrides=overrides)
+        summary = await runner.run(batch)
+        print_summary(summary)
+        pass_number += 1
+        stopped = summary.get("stopped_early")
+        outcomes = summary["outcomes"]
+        if stopped is not None and stopped["category"] in NEEDS_A_PERSON:
+            print("")
+            print("Stopped for a person: " + stopped["reason"])
+            print("Fix that, then run the same command again to continue.")
+            return 1
+        if outcomes["accepted"] + outcomes["empty"] == 0:
+            print("")
+            print("No chunk was stored this pass, so another pass would repeat it.")
+            print("Look at the run folder above, then run the same command again later.")
+            return 1
+        if stopped is not None and stopped["category"] == "daily_cap":
+            wait = seconds_until_utc_midnight()
+            if wait > max_wait_hours * 3600:
+                print("")
+                print("Daily cap reached and the next UTC day is "
+                      + str(round(wait / 3600, 1)) + " hours away, past the "
+                      + str(max_wait_hours) + " hour limit.")
+                print("Run the same command again after the cap resets.")
+                return 1
+            print("")
+            print("Daily cap reached. Waiting " + str(round(wait / 60, 1))
+                  + " minutes for the next UTC day, then continuing.")
+            await asyncio.sleep(wait)
+
+
 async def amain(argv=None) -> int:
     args = parse_args(argv)
     try:
@@ -196,14 +270,18 @@ async def amain(argv=None) -> int:
     if not source.exists():
         print("No chunks at " + str(source) + ". Run scripts/build_chunks.py first.")
         return 1
-    chunks = read_chunks(source, plan.chunk_count)
+    all_chunks = read_chunks(source, 10 ** 9)
+    chunks = all_chunks[:plan.chunk_count]
     if len(chunks) < plan.chunk_count:
         print("Only " + str(len(chunks)) + " chunks exist; running on those.")
     print("Selected " + str(len(chunks)) + " chunks, concurrency "
           + str(plan.concurrency) + ", providers: "
           + " then ".join(item.provider for item in plan.providers) + ".")
-    runner = BackendRunner(plan, ontology, store, REPORTS_ROOT, overrides=overrides)
     try:
+        if args.until_done:
+            return await run_until_done(store, ontology, plan, all_chunks, overrides,
+                                        args.max_wait_hours)
+        runner = BackendRunner(plan, ontology, store, REPORTS_ROOT, overrides=overrides)
         summary = await runner.run(chunks)
     except ValueError as error:
         print("Run blocked: " + str(error))
