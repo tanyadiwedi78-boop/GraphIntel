@@ -53,9 +53,12 @@ def print_summary(summary: dict) -> None:
     outcomes = summary["outcomes"]
     print("  extracted now:        " + str(outcomes["accepted"]))
     print("  reused from cache:    " + str(outcomes["cached"]))
+    print("  valid but empty:      " + str(outcomes["empty"]))
     print("  locked by another:    " + str(outcomes["locked"]))
     print("  dead-lettered:        " + str(outcomes["dead_lettered"]))
     print("  not started:          " + str(outcomes["remaining"]))
+    print("  total accounted:      " + str(sum(outcomes.values())) + " of "
+          + str(summary["chunks_selected"]))
     stopped = summary.get("stopped_early")
     if stopped is not None:
         print("")
@@ -85,8 +88,14 @@ def print_summary(summary: dict) -> None:
     print("")
     waiting = summary["dead_lettered_waiting_review"]
     if waiting:
-        print(str(waiting) + " chunk(s) wait in the dead-letter queue for your review.")
-        print("They are listed in " + summary["reports_folder"] + "/dead-letter.jsonl")
+        queue = summary.get("dead_letter_queue", "graphintel:dlq")
+        print(str(waiting) + " chunk(s) sit in the cross-run dead-letter queue " + queue
+              + " in Redis.")
+        print("That queue keeps every chunk dead-lettered by any run until it is cleared, "
+              "so it is not this run's count.")
+        if outcomes["dead_lettered"]:
+            print("This run added " + str(outcomes["dead_lettered"])
+                  + "; those entries are in " + summary["reports_folder"] + "/dead-letter.jsonl")
     print_quality(summary["quality"])
     nodes = summary["graph_nodes"]
     print("Graph nodes: " + str(nodes["entity_mentions"]) + " mentions -> "
