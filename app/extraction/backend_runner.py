@@ -34,7 +34,8 @@ from app.extraction import budget, circuit_breaker, idempotency
 from app.extraction.backend_config import BackendPlan
 from app.extraction.failures import Failure, classify_failure, finish_reason
 from app.extraction.pacer import Pacer
-from app.extraction.pipeline import build_prompt, common_schema, save_new, validated_record
+from app.extraction.pipeline import (build_prompt, common_schema, repair_prompt, save_new,
+                                     validated_record)
 from app.extraction.providers import CallFailure, JSONProvider
 from app.extraction.reporting import token_counts
 from app.graph.construction import normalized
@@ -244,6 +245,7 @@ class BackendRunner:
                                  prompt: str) -> Tuple[bool, Optional[Failure]]:
         failure: Optional[Failure] = None
         result: dict = {}
+        repair: Optional[dict] = None
         breaker = self.breakers[provider.provider]
         for attempt in range(self.plan.retry.per_provider_attempts):
             if attempt > 0 and not await self._backoff(attempt, result):
@@ -257,7 +259,12 @@ class BackendRunner:
                 # chunk. _extract_with_retries stops the run once every
                 # provider has failed with a run-level category.
                 return False, failure
-            reserved = self._reserved_tokens(provider, prompt)
+            ask = prompt
+            if attempt > 0 and repair is not None:
+                # A rejected answer gets the reasons and the same source text back.
+                ask = repair_prompt(prompt, repair.get("problems") or [],
+                                    repair.get("raw_text"))
+            reserved = self._reserved_tokens(provider, ask)
             if not await budget.reserve(self.store, provider.provider, reserved,
                                         self.budgets[provider.provider]):
                 failure = Failure("budget_exhausted",
@@ -267,7 +274,7 @@ class BackendRunner:
                 # Same deferred stop as daily_cap: try the next provider first.
                 return False, failure
             await self.pacers[provider.provider].acquire(reserved)
-            result = await self._call(provider, prompt)
+            result = await self._call(provider, ask)
             self._attempt_statuses.append(result.get("http_status"))
             actual = token_counts(result.get("usage"))
             actual_total = None
@@ -307,6 +314,7 @@ class BackendRunner:
                             attempt=attempt + 1,
                             what_happened=human_reason(failure.category))
             self._record_raw_failure(chunk, provider, attempt + 1, result, failure)
+            repair = record if failure.category == "schema_error" else None
             if failure.category == "empty_extraction":
                 # Kept in case every provider answers empty; then it is stored as empty.
                 self._stamp(record, provider, result)

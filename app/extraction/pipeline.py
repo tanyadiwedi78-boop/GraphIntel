@@ -95,6 +95,29 @@ def build_prompt(chunk, ontology, version=None):
             + '\nSOURCE TEXT:\n' + chunk['text'])
 
 
+def repair_prompt(prompt, problems, previous):
+    """The same request plus what failed, for one repair attempt."""
+    lines = ['', '', 'REPAIR NEEDED. Your previous answer to this source was rejected:']
+    for problem in list(problems)[:5]:
+        lines.append('- ' + str(problem))
+    if isinstance(previous, str) and previous.strip():
+        lines.append('Your previous answer began: ' + ' '.join(previous.split())[:400])
+    lines.append('Return the whole answer again for the same source text, fixing exactly these '
+                 'problems and keeping every item that was already valid.')
+    return prompt + '\n'.join(lines)
+
+
+def validation_details(error):
+    """The field and the reason for each schema failure, in plain words."""
+    if not hasattr(error, 'errors'):
+        return ['the answer could not be read: ' + str(error)[:200]]
+    details = []
+    for item in error.errors()[:5]:
+        where = '.'.join(str(part) for part in item.get('loc') or ()) or 'answer'
+        details.append(where + ': ' + str(item.get('msg', 'invalid')))
+    return details
+
+
 def common_schema(ontology):
     return ontology_contract(ontology).model_json_schema()
 
@@ -324,8 +347,10 @@ def validated_record(raw, chunk, ontology):
               'schema_pass': False, 'semantic_evidence_status': 'Not reviewed'}
     try:
         payload = ontology_contract(ontology).model_validate_json(raw)
-    except (ValueError, TypeError):
-        record['problems'] = ['raw response failed strict common schema']
+    except (ValueError, TypeError) as error:
+        # The field and the reason travel with the problem so a repair can name them.
+        record['problems'] = (['raw response failed strict common schema']
+                              + validation_details(error))
         return record
     checks = check_source_contract(payload, chunk, ontology)
     record.update(checks)
