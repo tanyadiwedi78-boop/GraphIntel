@@ -93,6 +93,10 @@ def benchmark(chunks, observations, labels=None, evidence_reviews=None,
                 'contained_quotes': 0, 'exact_quotes': 0, 'latency_observations': 0, 'reviewed_name_groups': 0}
     entity = empty_metrics()
     relationship = empty_metrics()
+    # The same reviewed labels seen field by field: names alone, endpoints alone,
+    # and whether the matched item also carried the right type.
+    entity_name = empty_metrics()
+    relationship_endpoints = empty_metrics()
     supported = 0
     latencies = []
     quality_review = []
@@ -124,6 +128,14 @@ def benchmark(chunks, observations, labels=None, evidence_reviews=None,
             for target, predicted, expected, fields in (
                 (entity, predictions, label['entities'], entity_fields),
                 (relationship, relations, label['relationships'], edge_fields)):
+                correct, count, total = precision_recall(predicted, expected, fields, names)
+                target['correct'] += correct
+                target['predicted'] += count
+                target['expected'] += total
+            for target, predicted, expected, fields in (
+                (entity_name, predictions, label['entities'], ('canonical_name',)),
+                (relationship_endpoints, relations, label['relationships'],
+                 ('source_entity', 'target_entity'))):
                 correct, count, total = precision_recall(predicted, expected, fields, names)
                 target['correct'] += correct
                 target['predicted'] += count
@@ -180,13 +192,23 @@ def benchmark(chunks, observations, labels=None, evidence_reviews=None,
         'rate_limit_failure_rate': {'status': 'Not measured', 'value': None,
             'basis': 'HTTP 429 responses / all observed submission HTTP attempts; GET polls excluded.'},
         'warning': 'Offline tests and schema acceptance do not measure factual accuracy. No provider selection is implied.'}
-    for name, totals in (('entity', entity), ('relationship', relationship)):
+    for name, totals in (('entity', entity), ('relationship', relationship),
+                         ('entity_name', entity_name),
+                         ('relationship_endpoint', relationship_endpoints)):
         report[name + '_f1'] = measured_ratio(2 * totals['correct'], totals['predicted'] + totals['expected'],
             'Micro F1: 2*correct/(predicted+expected). Source-bound reviewed name_groups apply only when explicitly supplied.')
         report[name + '_precision'] = measured_ratio(totals['correct'], totals['predicted'],
             'Accepted predictions on source-bound reviewed labels, including reviewed-empty chunks. Explicit reviewed name_groups only; otherwise case/space-normalized exact names.')
         report[name + '_recall'] = measured_ratio(totals['correct'], totals['expected'],
             'Expected items across reviewed chunks; missing or rejected outputs count as missed.')
+    report['entity_type_accuracy'] = measured_ratio(
+        entity['correct'], entity_name['correct'],
+        'Of the entities whose name matched the reviewed name, the share that also carried '
+        'the reviewed type. A wrong type is counted here, never in the name score.')
+    report['relationship_type_accuracy'] = measured_ratio(
+        relationship['correct'], relationship_endpoints['correct'],
+        'Of the relationships whose two endpoints matched, the share that also carried the '
+        'reviewed relationship type.')
     if sample_cost_usd is not None:
         try:
             cost = Decimal(str(sample_cost_usd))

@@ -44,6 +44,11 @@ def test_each_flag_changes_only_its_own_setting():
     assert (plan.chunk_count, plan.section_aware, plan.key_prefix) == (10, True, "ab_off")
     assert overrides == {"key_prefix": "ab_off"}
 
+    plan, overrides = overridden("--labels", "reports/labels-eval.json")
+    assert plan.labels_path == "reports/labels-eval.json"
+    assert (plan.chunk_count, plan.section_aware, plan.key_prefix) == (10, True, "graphintel")
+    assert overrides == {"labels_path": "reports/labels-eval.json"}
+
 
 def test_bad_values_are_rejected_with_the_configs_own_message():
     with pytest.raises(BackendConfigError) as caught:
@@ -55,6 +60,9 @@ def test_bad_values_are_rejected_with_the_configs_own_message():
     with pytest.raises(BackendConfigError) as caught:
         overridden("--chunks", "0")
     assert "chunk_count must be a whole number between 1 and 1500" in str(caught.value)
+    with pytest.raises(BackendConfigError) as caught:
+        overridden("--labels", "   ")
+    assert "labels_path must be a path or null" in str(caught.value)
 
 
 def test_the_summary_records_the_overrides(tmp_path):

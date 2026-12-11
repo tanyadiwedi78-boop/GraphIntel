@@ -7,6 +7,7 @@ marks it reviewed.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -25,6 +26,10 @@ def load_chunks(path):
     return chunks
 
 
+def by_chunk_id(chunk):
+    return str(chunk["chunk_id"])
+
+
 def group_key(chunk):
     # Same form, same table flag and same section are the same kind of reading.
     return (str(chunk.get("form")), bool(chunk.get("is_table")),
@@ -34,7 +39,7 @@ def group_key(chunk):
 def spread(chunks, count):
     # Round-robin across the kinds so the sample covers her real mix.
     groups = {}
-    for chunk in sorted(chunks, key=lambda item: str(item["chunk_id"])):
+    for chunk in sorted(chunks, key=by_chunk_id):
         groups.setdefault(group_key(chunk), []).append(chunk)
     picked = []
     keys = sorted(groups)
@@ -70,7 +75,11 @@ def main():
     parser = argparse.ArgumentParser(description="Write the labelling template.")
     parser.add_argument("--chunks", default="data/chunks/chunks.jsonl")
     parser.add_argument("--out", default="reports/labels-15.json")
-    parser.add_argument("--count", type=int, default=15)
+    parser.add_argument("--count", type=int, default=200)
+    parser.add_argument("--chunks-out", default=None,
+                        help="also write the picked chunks here, so the eval set is fixed")
+    parser.add_argument("--manifest", default=None,
+                        help="also write a small manifest describing the fixed set")
     args = parser.parse_args()
 
     chunks = load_chunks(args.chunks)
@@ -83,6 +92,28 @@ def main():
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(template, indent=2, ensure_ascii=False) + "\n",
                    encoding="utf-8")
+
+    if args.chunks_out is not None:
+        target = Path(args.chunks_out)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("w", encoding="utf-8") as handle:
+            for chunk in picked:
+                handle.write(json.dumps(chunk, ensure_ascii=False) + "\n")
+    if args.manifest is not None:
+        digest = hashlib.sha256(
+            "".join(entry_key + "\n" for entry_key in sorted(template)).encode("utf-8")
+        ).hexdigest()
+        manifest = {
+            "count": len(picked),
+            "selection": "round-robin over form, table flag and item id, chunk id order inside each group",
+            "chunk_ids_sha256": digest,
+            "chunks_file": args.chunks,
+            "labels_file": args.out,
+            "chunks_out": args.chunks_out,
+        }
+        where = Path(args.manifest)
+        where.parent.mkdir(parents=True, exist_ok=True)
+        where.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
     forms = {}
     tables = 0

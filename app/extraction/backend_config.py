@@ -87,6 +87,13 @@ def check_key_prefix(value) -> str:
     return prefix
 
 
+def check_labels_path(value) -> str:
+    path = str(value).strip()
+    if not path:
+        raise BackendConfigError("labels_path must be a path or null")
+    return path
+
+
 def check_section_aware(value) -> bool:
     if type(value) is not bool:
         raise BackendConfigError("section_aware must be true or false")
@@ -233,8 +240,8 @@ def load_backend_config(path: Path) -> BackendPlan:
     section_aware = check_section_aware(section.get("section_aware", True))
     key_prefix = check_key_prefix(section.get("key_prefix", DEFAULT_KEY_PREFIX))
     labels_path = section.get("labels_path")
-    if labels_path is not None and not str(labels_path).strip():
-        raise BackendConfigError("labels_path must be a path or null")
+    if labels_path is not None:
+        labels_path = check_labels_path(labels_path)
 
     return BackendPlan(
         redis_url=redis_url,

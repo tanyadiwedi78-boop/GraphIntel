@@ -27,8 +27,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import redis.asyncio as aioredis
 
 from app.extraction.backend_config import (
-    BackendConfigError, check_chunk_count, check_key_prefix, check_section_aware,
-    load_backend_config,
+    BackendConfigError, check_chunk_count, check_key_prefix, check_labels_path,
+    check_section_aware, load_backend_config,
 )
 from app.extraction.backend_runner import BackendRunner
 from app.graph.ontology import OntologyError, load_ontology
@@ -48,6 +48,10 @@ def parse_args(argv=None):
                         help="true or false, overrides section_aware for this run only")
     parser.add_argument("--key-prefix",
                         help="override key_prefix for this run only")
+    parser.add_argument("--chunks-file",
+                        help="read chunks from this file instead of " + str(CHUNKS_PATH))
+    parser.add_argument("--labels",
+                        help="score against this labels file for this run only")
     return parser.parse_args(argv)
 
 
@@ -62,6 +66,8 @@ def apply_overrides(plan, args):
         changes["section_aware"] = check_section_aware(args.section_aware == "true")
     if args.key_prefix is not None:
         changes["key_prefix"] = check_key_prefix(args.key_prefix)
+    if args.labels is not None:
+        changes["labels_path"] = check_labels_path(args.labels)
     if not changes:
         return plan, {}
     return replace(plan, **changes), changes
@@ -186,7 +192,11 @@ async def amain(argv=None) -> int:
         print("  wsl --install, then in Ubuntu: sudo apt install redis-server")
         print("  and: redis-server")
         return 1
-    chunks = read_chunks(CHUNKS_PATH, plan.chunk_count)
+    source = Path(args.chunks_file) if args.chunks_file else CHUNKS_PATH
+    if not source.exists():
+        print("No chunks at " + str(source) + ". Run scripts/build_chunks.py first.")
+        return 1
+    chunks = read_chunks(source, plan.chunk_count)
     if len(chunks) < plan.chunk_count:
         print("Only " + str(len(chunks)) + " chunks exist; running on those.")
     print("Selected " + str(len(chunks)) + " chunks, concurrency "
