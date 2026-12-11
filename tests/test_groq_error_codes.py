@@ -94,7 +94,7 @@ def test_google_style_codes_are_still_read(monkeypatch):
 
 def test_a_body_without_codes_gives_no_codes():
     error = http_error(400, b"not json at all")
-    assert provider_error_codes(error) is None
+    assert provider_error_codes(error.read().decode("utf-8")) is None
 
 
 def test_a_failed_generation_is_a_chunk_problem():

@@ -63,6 +63,30 @@ def envelope_failure(result: Dict[str, Any]) -> Optional[Failure]:
     return None
 
 
+def finish_reason(result: Dict[str, Any]) -> Optional[str]:
+    # The provider's own stop reason, kept even when the answer was unusable.
+    raw_envelope = result.get("raw_envelope")
+    if not isinstance(raw_envelope, str):
+        return None
+    try:
+        envelope = json.loads(raw_envelope)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(envelope, dict):
+        return None
+    candidates = envelope.get("candidates")
+    choices = envelope.get("choices")
+    both = (candidates if isinstance(candidates, list) else []) + (
+        choices if isinstance(choices, list) else [])
+    for candidate in both:
+        if not isinstance(candidate, dict):
+            continue
+        reason = candidate.get("finishReason") or candidate.get("finish_reason")
+        if isinstance(reason, str):
+            return reason
+    return None
+
+
 def provider_code(result: Dict[str, Any]) -> Optional[str]:
     # The provider's own short error code, when its body carried one.
     codes = result.get("provider_codes")

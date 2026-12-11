@@ -32,7 +32,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from app.corpus.chunking import estimate_tokens
 from app.extraction import budget, circuit_breaker, idempotency
 from app.extraction.backend_config import BackendPlan
-from app.extraction.failures import Failure, classify_failure
+from app.extraction.failures import Failure, classify_failure, finish_reason
 from app.extraction.pacer import Pacer
 from app.extraction.pipeline import build_prompt, common_schema, save_new, validated_record
 from app.extraction.providers import CallFailure, JSONProvider
@@ -40,6 +40,7 @@ from app.extraction.reporting import token_counts
 from app.graph.construction import normalized
 
 STATS_PREFIX = "graphintel:stats:"
+RAW_BODY_LIMIT = 20000
 DLQ_KEY = "graphintel:dlq"
 POLICY_VERSION = "backend-multi-provider-v1"
 
@@ -84,6 +85,13 @@ def prompt_token_split(prompt: str, text: str, schema: dict) -> dict:
     fixed = prompt[:-len(text)] + json.dumps(schema, sort_keys=True)
     return {"prompt_fixed_tokens": estimate_tokens(fixed),
             "chunk_text_tokens": estimate_tokens(text)}
+
+
+def _short(value):
+    # One failed body is kept whole unless it is very large; the cut is marked.
+    if not isinstance(value, str) or len(value) <= RAW_BODY_LIMIT:
+        return value
+    return value[:RAW_BODY_LIMIT] + "... truncated at " + str(RAW_BODY_LIMIT) + " characters"
 
 
 def _shown(value, missing: str):
@@ -178,7 +186,7 @@ class BackendRunner:
             # classifier can tell a failed generation from a broken request.
             return {"raw_envelope": None, "raw_text": None, "http_status": error.status,
                     "outcome": error.kind, "retry_after": error.retry_after,
-                    "provider_codes": error.provider_codes,
+                    "provider_codes": error.provider_codes, "error_body": error.body,
                     "usage": None, "request_seconds": None}
         except ValueError:
             return {"raw_envelope": None, "raw_text": None, "http_status": None,
@@ -298,6 +306,7 @@ class BackendRunner:
                             retry_after=result.get("retry_after"),
                             attempt=attempt + 1,
                             what_happened=human_reason(failure.category))
+            self._record_raw_failure(chunk, provider, attempt + 1, result, failure)
             if failure.category == "empty_extraction":
                 # Kept in case every provider answers empty; then it is stored as empty.
                 self._stamp(record, provider, result)
@@ -332,6 +341,24 @@ class BackendRunner:
         self._write_result(chunk, record, cache_hit=False, tokens=tokens, requests=1,
                            split=prompt_token_split(prompt, chunk["text"], self.schema))
         return "empty"
+
+    def _record_raw_failure(self, chunk: dict, provider, attempt: int,
+                            result: dict, failure: Failure) -> None:
+        # The failed body is the only evidence of why the answer was rejected, and
+        # it is never kept in Redis, so the run folder holds it for review.
+        line = {"at": datetime.now(timezone.utc).isoformat(), "run_id": self.run_id,
+                "chunk_id": chunk["chunk_id"], "provider": provider.provider,
+                "model": provider.model, "attempt": attempt,
+                "category": failure.category, "reason": failure.reason,
+                "http_status": result.get("http_status"),
+                "outcome": result.get("outcome"),
+                "finish_reason": finish_reason(result),
+                "provider_codes": result.get("provider_codes"),
+                "error_body": _short(result.get("error_body")),
+                "raw_envelope": _short(result.get("raw_envelope")),
+                "raw_text": _short(result.get("raw_text"))}
+        with (self.folder / "raw-failures.jsonl").open("a", encoding="utf-8") as out:
+            out.write(json.dumps(line, ensure_ascii=False, sort_keys=True) + "\n")
 
     def _set_aside(self, chunk: dict, cached: dict) -> None:
         # The key is overwritten by the re-extraction, so the old value is kept in this run's folder.

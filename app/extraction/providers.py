@@ -27,21 +27,35 @@ def number_or_none(value):
 
 
 class CallFailure(Exception):
-    def __init__(self, kind, status=None, retry_after=None, detail=None, provider_codes=None):
+    def __init__(self, kind, status=None, retry_after=None, detail=None,
+                 provider_codes=None, body=None):
         super().__init__(kind)  # Never echo provider bodies, headers or secrets.
         self.kind = kind
         self.status = status
         self.retry_after = retry_after
         self.detail = detail
         self.provider_codes = provider_codes
+        # The error body itself, kept for the run folder's failure record only.
+        self.body = body
 
 
-def provider_error_codes(error):
-    # Error bodies carry machine-readable codes beside prose. Keep only the
-    # codes: never the message text, which can echo request data.
+def error_body_text(error):
+    # One read of the error body: the stream cannot be read twice, and the text
+    # is needed both for the codes and for the run folder's failure record.
     try:
-        envelope = json.loads(error.read().decode('utf-8'))
-    except (OSError, ValueError, UnicodeDecodeError):
+        return error.read().decode('utf-8', 'replace')
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def provider_error_codes(body):
+    # Error bodies carry machine-readable codes beside prose. Keep only the
+    # codes here: never the message text, which can echo request data.
+    if not isinstance(body, str):
+        return None
+    try:
+        envelope = json.loads(body)
+    except ValueError:
         return None
     detail = envelope.get('error') if isinstance(envelope, dict) else None
     if not isinstance(detail, dict):
@@ -160,8 +174,10 @@ class JSONProvider:
                         retry_after = max(0, (date - datetime.now(timezone.utc)).total_seconds())
                     except (ValueError, TypeError, OverflowError):
                         kind = 'http_failure_retry_after_unparseable'
+            body = error_body_text(error)
             raise CallFailure(kind, error.code, retry_after,
-                              provider_codes=provider_error_codes(error)) from None
+                              provider_codes=provider_error_codes(body),
+                              body=body) from None
         except (OSError, EOFError, http.client.HTTPException) as error:
             cause = transport_cause(error)
             raise CallFailure(transport_kind(cause), detail=transport_detail(cause)) from None
