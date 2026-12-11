@@ -98,6 +98,13 @@ def _empty_failure(record: dict) -> Optional[Failure]:
     return Failure("empty_extraction", "The response passed the schema but listed no entities.")
 
 
+def _reusable(cached: dict) -> bool:
+    # Reuse needs entities, or an empty answer this code version verified across providers.
+    if cached.get("entities"):
+        return True
+    return bool(cached.get("empty")) and cached.get("policy") == POLICY_VERSION
+
+
 class BackendRunner:
     def __init__(self, plan: BackendPlan, ontology, store, reports_root: Path,
                  providers: Optional[list] = None) -> None:
@@ -113,6 +120,7 @@ class BackendRunner:
         self._disabled: Dict[str, str] = {}
         # Valid-but-empty answers held per chunk until every provider has had a turn.
         self._empties: Dict[str, tuple] = {}
+        self._rejected_empty = 0
         if providers is not None:
             self.providers = providers
         else:
@@ -325,6 +333,19 @@ class BackendRunner:
                            split=prompt_token_split(prompt, chunk["text"], self.schema))
         return "empty"
 
+    def _set_aside(self, chunk: dict, cached: dict) -> None:
+        # The key is overwritten by the re-extraction, so the old value is kept in this run's folder.
+        self._rejected_empty += 1
+        reason = "empty cached record not marked verified-empty by " + POLICY_VERSION
+        line = {"at": datetime.now(timezone.utc).isoformat(), "run_id_now": self.run_id,
+                "chunk_id": chunk["chunk_id"], "reason": reason,
+                "provider": cached.get("provider"), "served_model": cached.get("served_model"),
+                "run_id": cached.get("run_id"), "schema_pass": cached.get("schema_pass"),
+                "problems": cached.get("problems"), "raw_text": cached.get("raw_text")}
+        with (self.folder / "superseded_cache.jsonl").open("a", encoding="utf-8") as out:
+            out.write(json.dumps(line, ensure_ascii=False, sort_keys=True) + "\n")
+        self._log_event("cache_rejected_empty", chunk["chunk_id"], what_happened=reason)
+
     async def _dead_letter(self, chunk: dict, category: str) -> None:
         entry = {"run_id": self.run_id,
                  "chunk_id": chunk["chunk_id"],
@@ -461,9 +482,11 @@ class BackendRunner:
         version = self.ontology.fingerprint()
         key = idempotency.result_key(version, chunk)
         cached = await idempotency.read_result(self.store, key)
-        if cached is not None:
+        if cached is not None and _reusable(cached):
             self._write_result(chunk, cached, cache_hit=True)
             return "empty" if cached.get("empty") else "cached"
+        if cached is not None:
+            self._set_aside(chunk, cached)
         lock = idempotency.lock_key(version, chunk)
         token = await idempotency.claim(self.store, lock, self.plan.lock_ttl_seconds)
         if not token:
@@ -562,6 +585,7 @@ class BackendRunner:
                 "policy": POLICY_VERSION,
                 "chunks_selected": len(chunks),
                 "outcomes": outcomes,
+                "cache_rejected_empty": self._rejected_empty,
                 "stopped_early": ({"category": self._stop_failure.category,
                                    "what_happened": human_reason(self._stop_failure.category)}
                                   if self._stop_failure is not None else None),
