@@ -10,6 +10,9 @@ backend:
   # the stats, the daily caps, the budget and the breaker. Change it to run an
   # A/B with an empty cache and separate stats; graphintel keeps today's keys.
   key_prefix: graphintel
+  # Adds the one-line section header to the prompt; false sends the prompt
+  # without it, for a fair A/B on the same chunks.
+  section_aware: true
   # Async workers. Sized to the provider RPM; the pacer still enforces the
   # window, so more workers never means more calls.
   concurrency: 4

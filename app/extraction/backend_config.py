@@ -71,6 +71,7 @@ class BackendPlan:
     labels_path: Optional[str] = None
     allow_paid: bool = False
     key_prefix: str = DEFAULT_KEY_PREFIX
+    section_aware: bool = True
 
 
 def _positive_int(raw, name: str, minimum: int, maximum: int) -> int:
@@ -210,6 +211,9 @@ def load_backend_config(path: Path) -> BackendPlan:
     names = [item.provider for item in providers]
     if len(set(names)) != len(names):
         raise BackendConfigError("each provider may appear once, primary first")
+    section_aware = section.get("section_aware", True)
+    if type(section_aware) is not bool:
+        raise BackendConfigError("section_aware must be true or false")
     key_prefix = str(section.get("key_prefix", DEFAULT_KEY_PREFIX)).strip()
     if not KEY_PREFIX_PATTERN.match(key_prefix):
         raise BackendConfigError(
@@ -232,4 +236,5 @@ def load_backend_config(path: Path) -> BackendPlan:
         labels_path=str(labels_path).strip() if labels_path is not None else None,
         allow_paid=allow_paid,
         key_prefix=key_prefix,
+        section_aware=section_aware,
     )

@@ -518,7 +518,8 @@ class BackendRunner:
         return None
 
     async def _extract_with_retries(self, chunk: dict) -> str:
-        prompt = build_prompt(chunk, self.ontology)
+        prompt = build_prompt(chunk, self.ontology,
+                              section_aware=self.plan.section_aware)
         last_failure: Optional[Failure] = None
         blocked_providers: set = set()
         self._empties.pop(chunk["chunk_id"], None)
@@ -692,6 +693,7 @@ class BackendRunner:
                     dlq_key(self.plan.key_prefix)),
                 "dead_letter_queue": dlq_key(self.plan.key_prefix),
                 "key_prefix": self.plan.key_prefix,
+                "section_aware": self.plan.section_aware,
                 "wall_seconds": round(wall_seconds, 2),
                 "chunks_per_minute": (round(len(chunks) / (wall_seconds / 60), 1)
                                       if wall_seconds > 0 else "unavailable"),
