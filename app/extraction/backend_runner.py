@@ -194,6 +194,21 @@ class BackendRunner:
                     "outcome": "request_error", "retry_after": None,
                     "usage": None, "request_seconds": None}
 
+    @staticmethod
+    def _reported_model(result: dict) -> Optional[str]:
+        """The model that answered, when the response envelope names one."""
+        raw = result.get("raw_envelope")
+        if not isinstance(raw, str):
+            return None
+        try:
+            envelope = json.loads(raw)
+        except (ValueError, TypeError):
+            return None
+        if not isinstance(envelope, dict):
+            return None
+        name = envelope.get("model") or envelope.get("modelVersion")
+        return name if isinstance(name, str) and name else None
+
     async def _record_stats(self, provider, result: dict,
                             failure: Optional[Failure]) -> None:
         key = STATS_PREFIX + provider.provider
@@ -202,6 +217,15 @@ class BackendRunner:
             await self.store.hincrby(key, "accepted", 1)
         else:
             await self.store.hincrby(key, "failures_" + failure.category, 1)
+        # One provider can serve several models, so the count follows the one that answered.
+        served = self._reported_model(result)
+        if served is not None:
+            await self.store.hincrby(key + ":model:calls", served, 1)
+            if failure is None:
+                await self.store.hincrby(key + ":model:accepted", served, 1)
+            else:
+                await self.store.hincrby(key + ":model:failures",
+                                         served + "|" + failure.category, 1)
         usage = token_counts(result.get("usage"))
         if usage.get("input") is not None:
             await self.store.hincrby(key, "input_tokens", usage["input"])
@@ -534,6 +558,22 @@ class BackendRunner:
         finally:
             await idempotency.release(self.store, lock, token)
 
+    async def _model_stats(self, provider) -> Dict[str, Any]:
+        # Per served model, because a provider with fallbacks answers as more than one.
+        key = STATS_PREFIX + provider.provider
+        calls = await self.store.hgetall(key + ":model:calls")
+        accepted = await self.store.hgetall(key + ":model:accepted")
+        failures = await self.store.hgetall(key + ":model:failures")
+        models: Dict[str, Any] = {}
+        for name, count in calls.items():
+            models[name] = {"calls": int(count), "accepted": int(accepted.get(name, 0)),
+                            "failures": {}}
+        for field, count in failures.items():
+            name, _, category = field.partition("|")
+            models.setdefault(name, {"calls": 0, "accepted": 0, "failures": {}})
+            models[name]["failures"][category] = int(count)
+        return models
+
     async def _provider_summary(self, provider) -> Dict[str, Any]:
         raw = await self.store.hgetall(STATS_PREFIX + provider.provider)
         numbers = {name: int(value) for name, value in raw.items()}
@@ -543,6 +583,7 @@ class BackendRunner:
                 "calls": numbers.get("calls", 0),
                 "accepted": numbers.get("accepted", 0),
                 "failures": failures,
+                "models": await self._model_stats(provider),
                 "input_tokens": numbers.get("input_tokens"),
                 "output_tokens": numbers.get("output_tokens"),
                 "token_budget_used": await budget.used(self.store, provider.provider),
