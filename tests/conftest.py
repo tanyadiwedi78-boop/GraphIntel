@@ -107,7 +107,8 @@ class FakeProvider:
     def body(self, prompt, schema):
         return {'contents': [{'role': 'user', 'parts': [{'text': prompt}]}],
                 'generationConfig': {'maxOutputTokens': self.recipe['max_output_tokens'],
-                    'responseFormat': {'text': {'mimeType': 'APPLICATION_JSON', 'schema': schema}}}}
+                    'responseMimeType': 'application/json', 'responseSchema': schema,
+                    'thinkingConfig': {'thinkingLevel': 'LOW'}}}
 
     def output_text(self, data):
         candidates = data['candidates']

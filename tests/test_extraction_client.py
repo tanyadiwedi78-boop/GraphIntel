@@ -104,9 +104,10 @@ def test_constructor_makes_no_call_and_request_carries_schema(monkeypatch):
     body = client.body('PROMPT TEXT', {'type': 'object'})
     assert body['contents'][0]['parts'][0]['text'] == 'PROMPT TEXT'
     assert body['generationConfig']['maxOutputTokens'] == 128
-    assert body['generationConfig']['responseFormat']['text']['schema'] == {'type': 'object'}
-    # Documented wire value is the enum name, not the MIME string.
-    assert body['generationConfig']['responseFormat']['text']['mimeType'] == 'APPLICATION_JSON'
+    assert body['generationConfig']['responseSchema'] == {'type': 'object'}
+    # Documented wire value is the MIME string, not an enum name.
+    assert body['generationConfig']['responseMimeType'] == 'application/json'
+    assert body['generationConfig']['thinkingConfig'] == {'thinkingLevel': 'LOW'}
     assert opener.requests == []
     openai = make_client(provider='openai', opener=opener, monkeypatch=monkeypatch)
     body = openai.body('PROMPT TEXT', {'type': 'object'})

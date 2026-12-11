@@ -39,6 +39,22 @@ class CallFailure(Exception):
         self.body = body
 
 
+def first_finish_reason(data):
+    # The provider's own stop reason, kept even when the answer is unusable.
+    if not isinstance(data, dict):
+        return None
+    candidates = data.get('candidates')
+    choices = data.get('choices')
+    both = (candidates if isinstance(candidates, list) else []) + (
+        choices if isinstance(choices, list) else [])
+    for item in both:
+        if isinstance(item, dict):
+            reason = item.get('finishReason') or item.get('finish_reason')
+            if isinstance(reason, str):
+                return reason
+    return None
+
+
 def error_body_text(error):
     # One read of the error body: the stream cannot be read twice, and the text
     # is needed both for the codes and for the run folder's failure record.
@@ -190,10 +206,11 @@ class JSONProvider:
             # A completed HTTP request with unusable content is not a safe retry.
             return {'raw_envelope': raw, 'raw_text': None, 'http_status': status,
                     'request_seconds': elapsed, 'usage': data.get('usage') or data.get('usageMetadata') if isinstance(data, dict) else None, 'outcome': 'unusable_response',
-                    'cost_usd': None}
+                    'finish_reason': first_finish_reason(data), 'cost_usd': None}
         return {'raw_envelope': raw, 'raw_text': text, 'http_status': status,
                 'request_seconds': elapsed, 'usage': data.get('usage') or data.get('usageMetadata'),
-                'outcome': 'returned', 'cost_usd': None}
+                'outcome': 'returned', 'finish_reason': first_finish_reason(data),
+                'cost_usd': None}
 
     def check_dns(self, resolver=None):
         """Read-only name resolution check before any live request is claimed.
@@ -278,12 +295,14 @@ class JSONProvider:
                                     'strict': True, 'schema': schema}}}
 
     def _gemini_body(self, prompt: str, schema: dict) -> dict:
-        # Documented wire value is the enum name APPLICATION_JSON, not the MIME
-        # string (aistudio.google.com generate-content reference).
+        # Documented generationConfig fields: responseMimeType takes the MIME
+        # string, and thinkingLevel takes an enum name whose lowest level on
+        # Gemini 4 is LOW (MINIMAL is not supported there).
         return {'contents': [{'role': 'user', 'parts': [{'text': prompt}]}],
                 'generationConfig': {'maxOutputTokens': self.max_output_tokens,
-                                     'responseFormat': {'text': {'mimeType': 'APPLICATION_JSON',
-                                                                 'schema': schema}}}}
+                                     'responseMimeType': 'application/json',
+                                     'responseSchema': schema,
+                                     'thinkingConfig': {'thinkingLevel': 'LOW'}}}
 
     def _gemini_texts(self, data: dict) -> list:
         # Only one finished answer is usable; a limit or a block is a failure.

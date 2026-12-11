@@ -849,7 +849,7 @@ def test_gemini_generatecontent_body_common_schema_and_output(payload_data):
     provider = JSONProvider('gemini', 'explicit-model', 100)
     body = provider.body('same prompt', {'type': 'object'})
     assert body['contents'][0]['parts'][0]['text'] == 'same prompt'
-    assert body['generationConfig']['responseFormat']['text']['schema'] == {'type': 'object'}
+    assert body['generationConfig']['responseSchema'] == {'type': 'object'}
     envelope = {'candidates': [{'finishReason': 'STOP', 'content': {'parts': [{'text': json.dumps(payload_data)}]}}]}
     assert json.loads(provider.output_text(envelope)) == payload_data
     envelope['candidates'][0]['finishReason'] = 'MAX_TOKENS'

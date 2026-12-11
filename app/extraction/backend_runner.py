@@ -336,6 +336,7 @@ class BackendRunner:
                             provider_codes=result.get("provider_codes"),
                             retry_after=result.get("retry_after"),
                             attempt=attempt + 1,
+                            finish_reason=finish_reason(result),
                             what_happened=human_reason(failure.category))
             self._record_raw_failure(chunk, provider, attempt + 1, result, failure)
             repair = record if failure.category == "schema_error" else None
@@ -360,6 +361,7 @@ class BackendRunner:
     def _stamp(self, record: dict, provider, result: dict) -> None:
         record.update(provider=provider.provider, model=provider.model,
                       served_model=self._served_model(result, provider.model),
+                      finish_reason=finish_reason(result),
                       policy=POLICY_VERSION, run_id=self.run_id,
                       latency_seconds=result.get("request_seconds"))
 
@@ -478,6 +480,7 @@ class BackendRunner:
                 "provider": record.get("provider"),
                 "model": record.get("model"),
                 "served_model": record.get("served_model", "unavailable (no successful response)"),
+                "finish_reason": _shown(record.get("finish_reason"), "unavailable (not reported)"),
                 "requests": shown_requests,
                 "prompt_fixed_tokens": shown_fixed,
                 "chunk_text_tokens": shown_chunk,

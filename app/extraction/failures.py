@@ -65,6 +65,9 @@ def envelope_failure(result: Dict[str, Any]) -> Optional[Failure]:
 
 def finish_reason(result: Dict[str, Any]) -> Optional[str]:
     # The provider's own stop reason, kept even when the answer was unusable.
+    recorded = result.get("finish_reason")
+    if isinstance(recorded, str):
+        return recorded
     raw_envelope = result.get("raw_envelope")
     if not isinstance(raw_envelope, str):
         return None

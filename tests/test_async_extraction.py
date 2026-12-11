@@ -338,7 +338,7 @@ def test_provider_wire_settings_are_explicit_and_truncation_rejected():
     fallback = JSONProvider('openrouter', 'vendor/model:free', 512, timeout=90)
     schema = {'type': 'object'}
     assert gemini.timeout == fallback.timeout == 90
-    assert gemini.body('same source', schema)['generationConfig']['responseFormat']['text']['schema'] == schema
+    assert gemini.body('same source', schema)['generationConfig']['responseSchema'] == schema
     body = fallback.body('same source', schema)
     assert body['response_format']['json_schema']['schema'] == schema
     assert body['response_format']['json_schema']['strict'] is True
