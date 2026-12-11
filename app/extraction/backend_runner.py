@@ -63,6 +63,7 @@ HUMAN_REASONS = {
     "truncated_output": "the provider hit the output token limit",
     "schema_error": "the response failed schema or source-evidence checks",
     "empty_output": "the provider returned no usable text",
+    "model_unavailable": "the provider rejected the model id",
     "empty_extraction": "the response was valid but listed no entities",
     "timeout": "the request timed out",
     "unknown_error": "the request failed in transport",
@@ -89,6 +90,11 @@ def prompt_token_split(prompt: str, text: str, schema: dict) -> dict:
     fixed = prompt[:-len(text)] + json.dumps(schema, sort_keys=True)
     return {"prompt_fixed_tokens": estimate_tokens(fixed),
             "chunk_text_tokens": estimate_tokens(text)}
+
+
+def _error_order(row: dict):
+    # Most frequent first, then by status and message, so the list is stable.
+    return (-row["count"], str(row["http_status"]), row["message"])
 
 
 def _short(value):
@@ -136,6 +142,8 @@ class BackendRunner:
         # Valid-but-empty answers held per chunk until every provider has had a turn.
         self._empties: Dict[str, tuple] = {}
         self._rejected_empty = 0
+        # What each provider actually said when it refused, so a run can be explained.
+        self._error_counts: Dict[str, Dict[tuple, int]] = {}
         if providers is not None:
             self.providers = providers
         else:
@@ -195,6 +203,7 @@ class BackendRunner:
             return {"raw_envelope": None, "raw_text": None, "http_status": error.status,
                     "outcome": error.kind, "retry_after": error.retry_after,
                     "provider_codes": error.provider_codes, "error_body": error.body,
+                    "error_message": error.message,
                     "usage": None, "request_seconds": None}
         except ValueError:
             return {"raw_envelope": None, "raw_text": None, "http_status": None,
@@ -216,6 +225,21 @@ class BackendRunner:
         name = envelope.get("model") or envelope.get("modelVersion")
         return name if isinstance(name, str) and name else None
 
+    def _count_error(self, name: str, result: dict, failure: Failure) -> None:
+        # Deduplicated per provider: one row per distinct status and message.
+        message = result.get("error_message") or failure.reason
+        status = result.get("http_status")
+        counts = self._error_counts.setdefault(name, {})
+        counts[(status, message)] = counts.get((status, message), 0) + 1
+
+    def _error_list(self, name: str) -> List[Dict[str, Any]]:
+        counts = self._error_counts.get(name, {})
+        rows = []
+        for (status, message), count in counts.items():
+            rows.append({"http_status": status, "message": message, "count": count})
+        rows.sort(key=_error_order)
+        return rows
+
     def _stats_key(self, provider) -> str:
         return self.plan.key_prefix + ":stats:" + provider.provider
 
@@ -227,6 +251,7 @@ class BackendRunner:
             await self.store.hincrby(key, "accepted", 1)
         else:
             await self.store.hincrby(key, "failures_" + failure.category, 1)
+            self._count_error(provider.provider, result, failure)
         # One provider can serve several models, so the count follows the one that answered.
         served = self._reported_model(result)
         if served is not None:
@@ -349,6 +374,7 @@ class BackendRunner:
                             retry_after=result.get("retry_after"),
                             attempt=attempt + 1,
                             finish_reason=finish_reason(result),
+                            error_message=result.get("error_message"),
                             what_happened=human_reason(failure.category))
             self._record_raw_failure(chunk, provider, attempt + 1, result, failure)
             repair = record if failure.category == "schema_error" else None
@@ -602,6 +628,7 @@ class BackendRunner:
                 "accepted": numbers.get("accepted", 0),
                 "failures": failures,
                 "models": await self._model_stats(provider),
+                "errors": self._error_list(provider.provider),
                 "input_tokens": numbers.get("input_tokens"),
                 "output_tokens": numbers.get("output_tokens"),
                 "token_budget_used": await budget.used(self.store, provider.provider,

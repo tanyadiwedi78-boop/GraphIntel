@@ -28,7 +28,7 @@ def number_or_none(value):
 
 class CallFailure(Exception):
     def __init__(self, kind, status=None, retry_after=None, detail=None,
-                 provider_codes=None, body=None):
+                 provider_codes=None, body=None, message=None):
         super().__init__(kind)  # Never echo provider bodies, headers or secrets.
         self.kind = kind
         self.status = status
@@ -37,6 +37,8 @@ class CallFailure(Exception):
         self.provider_codes = provider_codes
         # The error body itself, kept for the run folder's failure record only.
         self.body = body
+        # What the provider said in its own words, for the event log and the summary.
+        self.message = message
 
 
 def first_finish_reason(data):
@@ -62,6 +64,22 @@ def error_body_text(error):
         return error.read().decode('utf-8', 'replace')
     except (OSError, UnicodeDecodeError):
         return None
+
+
+def provider_error_message(body):
+    """The provider's own words about a rejection, kept short and on one line."""
+    if not isinstance(body, str) or not body.strip():
+        return None
+    try:
+        envelope = json.loads(body)
+    except ValueError:
+        return ' '.join(body.split())[:300]
+    detail = envelope.get('error') if isinstance(envelope, dict) else None
+    if isinstance(detail, dict) and isinstance(detail.get('message'), str):
+        return ' '.join(detail['message'].split())[:300]
+    if isinstance(detail, str):
+        return ' '.join(detail.split())[:300]
+    return None
 
 
 def provider_error_codes(body):
@@ -193,7 +211,7 @@ class JSONProvider:
             body = error_body_text(error)
             raise CallFailure(kind, error.code, retry_after,
                               provider_codes=provider_error_codes(body),
-                              body=body) from None
+                              body=body, message=provider_error_message(body)) from None
         except (OSError, EOFError, http.client.HTTPException) as error:
             cause = transport_cause(error)
             raise CallFailure(transport_kind(cause), detail=transport_detail(cause)) from None
