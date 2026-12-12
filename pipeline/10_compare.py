@@ -217,6 +217,51 @@ def count_status(rows: List[Dict[str, Any]], path: str, status: str) -> int:
     return count
 
 
+def model_order(row: Dict[str, Any]) -> str:
+    """Sort key: model name, so the temperature table is stable between runs."""
+    return row["model"]
+
+
+def temperature_findings(rows: List[Dict[str, Any]], sent: Any) -> Dict[str, Any]:
+    """What each model did with the temperature it was sent, counted per call."""
+    models: Dict[str, Dict[str, Any]] = {}
+    for row in rows:
+        for path in ("graph", "vector"):
+            result = row[path]
+            name = (str(result.get("provider") or "unknown") + " "
+                    + str(result.get("model") or "")).strip()
+            entry = models.setdefault(name, {"model": name, "calls": 0, "accepted": 0,
+                                             "rejected": 0, "not_confirmed": 0,
+                                             "temperature": result.get("temperature")})
+            entry["calls"] = entry["calls"] + 1
+            status = str(result.get("temperature_status") or "")
+            if status.startswith("rejected"):
+                entry["rejected"] = entry["rejected"] + 1
+            elif status.startswith("accepted"):
+                entry["accepted"] = entry["accepted"] + 1
+            else:
+                entry["not_confirmed"] = entry["not_confirmed"] + 1
+    ordered = sorted(models.values(), key=model_order)
+    return {"sent": sent, "by_model": ordered, "honoured": honoured_line(ordered, sent)}
+
+
+def honoured_line(rows: List[Dict[str, Any]], sent: Any) -> str:
+    """One line naming which models accepted the temperature, and what acceptance proves."""
+    if not rows:
+        return "no answer call was made, so nothing is claimed about the temperature"
+    parts = []
+    for row in rows:
+        if row["rejected"]:
+            parts.append(row["model"] + " rejected it on " + str(row["rejected"]) + " call(s)")
+        elif row["accepted"]:
+            parts.append(row["model"] + " accepted it on " + str(row["accepted"]) + " call(s)")
+        else:
+            parts.append(row["model"] + " never confirmed it")
+    return ("temperature " + str(sent) + " was sent on both paths: " + "; ".join(parts)
+            + ". Accepted means the provider returned an answer with that value in the request; "
+              "no provider here reports the temperature it actually applied")
+
+
 def build_report(rows: List[Dict[str, Any]], settings: Dict[str, Any]) -> Dict[str, Any]:
     """The per-question rows plus the totals a reader asks for first."""
     scored = []
@@ -245,6 +290,7 @@ def build_report(rows: List[Dict[str, Any]], settings: Dict[str, Any]) -> Dict[s
     }
     return {"stage": "10_compare", "built_at": datetime.now(timezone.utc).isoformat(),
             "rule": RULE, "settings": settings, "totals": totals, "questions": rows,
+            "temperature": temperature_findings(rows, settings["temperature"]),
             "not_proven": not_proven_notes(totals)}
 
 
@@ -301,10 +347,13 @@ def markdown_report(report: Dict[str, Any], show: int) -> str:
     lines = ["# GraphIntel: graph retrieval versus vector retrieval", ""]
     lines.append("Built " + report["built_at"] + ".")
     lines.append("")
-    lines.append("Answer model: " + settings["model"] + ". Evidence lines per path: "
+    lines.append("Answer model: " + settings["model_label"] + ". Temperature: "
+                 + str(settings["temperature"]) + " on both paths. Evidence lines per path: "
                  + str(settings["k"]) + ". Embedder: " + settings["embedder"]
                  + " (" + str(settings["vectors"]) + " vectors over "
                  + str(settings["chunks"]) + " chunks).")
+    lines.append("")
+    lines.append(report["temperature"]["honoured"] + ".")
     lines.append("")
     lines.append("Rule: " + report["rule"] + ".")
     lines.append("")
@@ -351,6 +400,9 @@ def print_report(report: Dict[str, Any], show: int) -> None:
     for row in report["questions"][:show]:
         print("  " + row["id"].ljust(6) + path_cell(row["graph"]).ljust(14)
               + path_cell(row["vector"]).ljust(14) + row["winner"])
+    support.show_row("temperature sent", str(report["settings"]["temperature"])
+                     + " on both paths")
+    print("  " + report["temperature"]["honoured"])
     totals = report["totals"]
     support.show_row("questions", totals["questions"])
     support.show_row("scored", totals["scored"])
@@ -386,15 +438,17 @@ def main(argv: List[str] = None) -> int:
                                       ask.VECTORS_PATH, ask.VECTORS_META_PATH)
     model = ask.answer_model()
     answerer = ask.provider_answerer(model["provider"], model["model"],
-                                     config["max_output_tokens"])
-    context = {"nodes": nodes, "edges": edges, "records": ask.records_by_chunk(records),
-               "has_graph": has_graph, "chunks": chunks, "vectors": vector_store["vectors"],
-               "embedder": embedder, "embedder_name": embedder_name}
-    settings = {"model": model["provider"] + " " + model["model"], "k": k,
+                                     config["max_output_tokens"], config["temperature"])
+    settings = {"provider": model["provider"], "model": model["model"],
+                "model_label": model["provider"] + " " + model["model"], "k": k,
                 "embedder": embedder_name, "vectors": vector_store["meta"]["count"],
                 "chunks": len(chunks), "nodes": len(nodes), "edges": len(edges),
                 "graph": "built" if has_graph else "no graph file",
-                "temperature": "provider default, identical for both paths"}
+                "temperature": config["temperature"],
+                "temperature_source": "pipeline/ask.json, sent explicitly on both paths"}
+    context = {"nodes": nodes, "edges": edges, "records": ask.records_by_chunk(records),
+               "has_graph": has_graph, "chunks": chunks, "vectors": vector_store["vectors"],
+               "embedder": embedder, "embedder_name": embedder_name, "settings": settings}
     rows = []
     for row in ask.questions_from_file(Path(args.questions)):
         rows.append(compare_one(row, context, k, answerer, ask))

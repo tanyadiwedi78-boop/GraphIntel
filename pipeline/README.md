@@ -67,7 +67,7 @@ Stages 05 to 08 need no Redis and no key: they read the files stage 04 wrote.
 | `06_resolve_entities.py` | verified records | `graph/entities.json` | `app/graph/construction.py` (`resolve`) |
 | `07_build_graph.py` | entities, verified records | `graph/nodes.json`, `edges.json`, and `neo4j_plan.json` from a review file | `app/graph/construction.py` (`graph_plan`) |
 | `08_evaluate.py` | kept chunks, verified records, the run reports | `reports/clean_pipeline/eval_report.json` and `.md` | `app/evaluation/extraction_benchmark.py` |
-| `09_ask.py` | the question file, kept chunks, verified records, the graph | printed answers with evidence ids, `data/clean_pipeline/embeddings/` | `app/extraction/providers.py` for the answer call, `pipeline/embed.py` for vectors |
+| `09_ask.py` | the question file, kept chunks, verified records, the graph | printed answers with evidence ids, `reports/clean_pipeline/ask_report.json`, `data/clean_pipeline/embeddings/` | `app/extraction/providers.py` for the answer call, `pipeline/embed.py` for vectors |
 | `10_compare.py` | the question file, both paths | `reports/clean_pipeline/compare_report.json` and `.md` | `09_ask.py`, `pipeline/embed.py` |
 
 `pipeline/support.py` holds the paths and the JSON helpers the stages share,
@@ -318,6 +318,7 @@ data/clean_pipeline/graph/                    entities, nodes, edges, plan
 data/clean_pipeline/embeddings/               vectors.jsonl and vectors_meta.json
 reports/clean_pipeline/extraction/backend-<id>/  the runner's own run folder
 reports/clean_pipeline/eval_report.json|.md
+reports/clean_pipeline/ask_report.json
 reports/clean_pipeline/compare_report.json|.md
 ```
 
@@ -355,6 +356,15 @@ a vector line is one whole chunk, so the paths get the same number of lines, not
 the same amount of text; the report says so rather than implying the two are
 equal.
 
+**Temperature.** It is sent explicitly, `0` by default from `pipeline/ask.json`,
+on both paths, so a re-run cannot differ for a reason that has nothing to do
+with the graph. It is recorded in `ask_report.json` and in `compare_report.json`
+beside the model and the embedder. If a provider rejects it, the call is not
+retried without it: the rejection is kept on that answer, counted per model, and
+named in one line in both reports. That line says "accepted", not "honoured",
+because acceptance means the provider returned an answer with the value in the
+request, and no provider here reports the temperature it actually applied.
+
 **The rule the experiment rests on.** An answer counts as correct only when the
 expected answer appears in the text of the evidence lines it cites, and the
 answer itself matches. A right answer with the wrong citation scores zero. A
@@ -389,9 +399,9 @@ unavailable, stage 09 stops and says exactly which line to fill.
 configured id serves both paths and no id is invented here. The call goes
 through `app/extraction/providers.py`, the tested transport the extraction
 already uses, with a small JSON schema asking for `answer`, `evidence_ids` and
-`insufficient_evidence`. That provider class does not expose a temperature, so
-the provider default applies and applies identically to both paths; the report
-records that rather than claiming a temperature it did not set.
+`insufficient_evidence`. That client now takes an optional `temperature` and
+puts it in each provider's own request body; the extraction stages pass none, so
+their behaviour is unchanged.
 
 **What a graph win on ten examples proves, and does not.** A win shows the
 wiring: that entity matching, the two-hop walk and the citation collection find
@@ -414,13 +424,16 @@ offline tests with fake providers and an in-memory cache, including one
 end-to-end test that runs 03 to 08 in sequence; stages 09 and 10 are covered by
 offline tests over a three-chunk fixture graph with a fake embedder and a fake
 answerer, including the citation rule, the vector cache, the placeholder case
-and the missing-graph case; the whole repository suite passes (744 passed, 1
+and the missing-graph case; the whole repository suite passes (751 passed, 1
 skipped).
 
 Not proven for 09 and 10: no live answer call and no live embedding call was
 made from here, so her provider key, the free-tier limits on an answer call, the
 Gemini embedding endpoint and the real vectors are all unverified. The local
 embedding model is not installed here, so only its absence path was exercised.
+Whether her configured model accepts `temperature: 0` is likewise unproven until
+the first real call: the client puts the value in the request, and the report
+will say per model whether the provider took it.
 
 Not proven here, and to check on the laptop: Redis or Memurai actually running;
 her real provider keys and free-tier limits; whether a free model returns a valid

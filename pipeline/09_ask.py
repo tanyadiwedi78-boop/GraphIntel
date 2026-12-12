@@ -21,6 +21,7 @@ import json
 import re
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -38,12 +39,14 @@ EDGES_PATH = support.DATA_DIR / "graph" / "edges.json"
 EMBEDDING_DIR = support.DATA_DIR / "embeddings"
 VECTORS_PATH = EMBEDDING_DIR / "vectors.jsonl"
 VECTORS_META_PATH = EMBEDDING_DIR / "vectors_meta.json"
+ASK_REPORT_PATH = support.REPORTS_DIR / "ask_report.json"
 ASK_CONFIG_PATH = support.REPO_ROOT / "pipeline" / "ask.json"
 QUESTIONS_PATH = support.REPO_ROOT / "pipeline" / "questions.json"
 BACKEND_CONFIG_PATH = support.REPO_ROOT / "configs" / "backend.yaml"
 
 MAX_HOPS = 2
 DEFAULT_K = 5
+DEFAULT_TEMPERATURE = 0.0
 GEMINI_EMBED_URL = "https://generativelanguage.googleapis.com/v1beta/models/"
 
 NO_GRAPH_REASON = ("no graph file: stage 09 has no nodes.json and edges.json to walk. "
@@ -98,6 +101,7 @@ def load_ask_config(path: Path = None) -> Dict[str, Any]:
     embedding = config.get("embedding") or {}
     return {"k": int(answer.get("k") or DEFAULT_K),
             "max_output_tokens": int(answer.get("max_output_tokens") or 700),
+            "temperature": float(answer.get("temperature", DEFAULT_TEMPERATURE)),
             "local_model": str(embedding.get("local_model") or ""),
             "local_dimensions": int(embedding.get("local_dimensions") or 0),
             "gemini_fallback_model": str(embedding.get("gemini_fallback_model") or "").strip(),
@@ -329,9 +333,11 @@ def parse_answer(raw_text: Optional[str]) -> Dict[str, Any]:
             "insufficient": bool(document.get("insufficient_evidence"))}
 
 
-def provider_answerer(provider: str, model: str, max_output_tokens: int) -> Callable[[str], Dict[str, Any]]:
+def provider_answerer(provider: str, model: str, max_output_tokens: int,
+                      temperature: float) -> Callable[[str], Dict[str, Any]]:
     """One plain answer call, over the same tested transport the extraction uses."""
-    client = JSONProvider(provider=provider, model=model, max_output_tokens=max_output_tokens)
+    client = JSONProvider(provider=provider, model=model, max_output_tokens=max_output_tokens,
+                          temperature=temperature)
     try:
         client.ready()
     except ValueError as error:
@@ -344,25 +350,39 @@ def provider_answerer(provider: str, model: str, max_output_tokens: int) -> Call
     return answer
 
 
+def temperature_status(message: Any) -> str:
+    """What the provider said about the temperature, so a silent ignore is not read as honoured."""
+    text = str(message or "").casefold()
+    if "temperature" in text:
+        return "rejected: " + str(message)
+    if text:
+        return "not confirmed: the call failed before an answer (" + str(message) + ")"
+    return "not confirmed: the call failed before an answer"
+
+
 def ask(question: str, lines: List[Dict[str, Any]],
-        answerer: Callable[[str], Dict[str, Any]]) -> Dict[str, Any]:
+        answerer: Callable[[str], Dict[str, Any]], settings: Dict[str, Any]) -> Dict[str, Any]:
     """Send one prompt and keep the answer, its citations, its tokens and its latency."""
     prompt = answer_prompt(question, lines)
     started = time.monotonic()
     try:
         result = answerer(prompt)
     except (CallFailure, ValueError) as error:
+        message = getattr(error, "message", None) or str(error)
         return {"answer": None, "cited_ids": [], "usage": {"input": None, "output": None},
-                "seconds": round(time.monotonic() - started, 3), "error": str(error)}
+                "seconds": round(time.monotonic() - started, 3), "error": str(error),
+                "temperature_status": temperature_status(message)}
     seconds = round(time.monotonic() - started, 3)
     try:
         parsed = parse_answer(result.get("raw_text"))
     except (ValueError, TypeError) as error:
         return {"answer": None, "cited_ids": [], "usage": token_counts(result.get("usage")),
-                "seconds": seconds, "error": str(error)}
+                "seconds": seconds, "error": str(error),
+                "temperature_status": "not confirmed: the answer was unusable"}
     return {"answer": parsed["answer"], "cited_ids": parsed["cited_ids"],
             "insufficient": parsed["insufficient"], "usage": token_counts(result.get("usage")),
-            "seconds": seconds, "error": None}
+            "seconds": seconds, "error": None,
+            "temperature_status": "accepted without error"}
 
 
 def chunk_lines(chunks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -375,36 +395,44 @@ def chunk_lines(chunks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return lines
 
 
-def empty_result(path: str, status: str, reason: str) -> Dict[str, Any]:
+def empty_result(path: str, status: str, reason: str,
+                 settings: Dict[str, Any]) -> Dict[str, Any]:
     """A path that could not answer, saying why, so a missing graph is never a silent blank."""
     return {"path": path, "status": status, "reason": reason, "answer": None,
             "cited_ids": [], "evidence": [], "hops_used": None, "seeds": [],
-            "usage": {"input": None, "output": None}, "seconds": 0.0, "error": None}
+            "usage": {"input": None, "output": None}, "seconds": 0.0, "error": None,
+            "provider": settings["provider"], "model": settings["model"],
+            "temperature": settings["temperature"],
+            "temperature_status": "not sent: no answer was asked for"}
 
 
-def answered_result(path: str, found: Dict[str, Any], answered: Dict[str, Any]) -> Dict[str, Any]:
+def answered_result(path: str, found: Dict[str, Any], answered: Dict[str, Any],
+                    settings: Dict[str, Any]) -> Dict[str, Any]:
     """One path's answer with the evidence lines it was allowed to use."""
     status = "answered" if answered["error"] is None else "error"
     return {"path": path, "status": status, "reason": "", "answer": answered["answer"],
             "cited_ids": answered["cited_ids"], "evidence": found["lines"],
             "hops_used": found.get("hops_used"), "seeds": found.get("seeds") or [],
             "usage": answered["usage"], "seconds": answered["seconds"],
-            "error": answered["error"]}
+            "error": answered["error"], "provider": settings["provider"],
+            "model": settings["model"], "temperature": settings["temperature"],
+            "temperature_status": answered["temperature_status"]}
 
 
 def graph_path(question: str, context: Dict[str, Any], k: int,
                answerer: Callable[[str], Dict[str, Any]]) -> Dict[str, Any]:
     """Find the question's entities, walk the edges, answer from the cited sentences."""
     if not context["has_graph"]:
-        return empty_result("graph", "no graph", NO_GRAPH_REASON)
+        return empty_result("graph", "no graph", NO_GRAPH_REASON, context["settings"])
     found = graph_evidence(question, context["nodes"], context["edges"], context["records"], k)
     if found["status"] != "ok":
-        return empty_result("graph", "no evidence", found["reason"])
+        return empty_result("graph", "no evidence", found["reason"], context["settings"])
     if not found["lines"]:
         return empty_result("graph", "no evidence",
-                            "the graph holds no cited sentence for this question")
-    answered = ask(question, found["lines"], answerer)
-    return answered_result("graph", found, answered)
+                            "the graph holds no cited sentence for this question",
+                            context["settings"])
+    answered = ask(question, found["lines"], answerer, context["settings"])
+    return answered_result("graph", found, answered, context["settings"])
 
 
 def vector_path(question: str, context: Dict[str, Any], k: int,
@@ -412,14 +440,16 @@ def vector_path(question: str, context: Dict[str, Any], k: int,
     """Embed the question, take the top k chunks by similarity, answer from those chunks."""
     if not context["chunks"]:
         return empty_result("vector", "no corpus",
-                            "no kept chunks to embed; run python pipeline/03_filter_boilerplate.py")
+                            "no kept chunks to embed; run python pipeline/03_filter_boilerplate.py",
+                            context["settings"])
     question_vectors = context["embedder"]([question])
     if len(question_vectors) != 1:
-        return empty_result("vector", "error", "the embedder returned no vector for the question")
+        return empty_result("vector", "error", "the embedder returned no vector for the question",
+                            context["settings"])
     retrieved = embed.top_chunks(question_vectors[0], context["vectors"], k)
     found = {"lines": chunk_lines(retrieved), "hops_used": None, "seeds": []}
-    answered = ask(question, found["lines"], answerer)
-    return answered_result("vector", found, answered)
+    answered = ask(question, found["lines"], answerer, context["settings"])
+    return answered_result("vector", found, answered, context["settings"])
 
 
 def print_answer(result: Dict[str, Any], show: int) -> None:
@@ -457,6 +487,20 @@ def select_questions(args: argparse.Namespace) -> List[Dict[str, Any]]:
     return chosen
 
 
+def report_result(result: Dict[str, Any]) -> Dict[str, Any]:
+    """One result as the run report keeps it: the answer, the ids and the cost, not the text."""
+    evidence_ids = []
+    for line in result["evidence"]:
+        evidence_ids.append(line["id"])
+    return {"status": result["status"], "reason": result["reason"],
+            "answer": result["answer"], "cited_ids": result["cited_ids"],
+            "evidence_ids": evidence_ids, "hops_used": result["hops_used"],
+            "usage": result["usage"], "seconds": result["seconds"], "error": result["error"],
+            "provider": result["provider"], "model": result["model"],
+            "temperature": result["temperature"],
+            "temperature_status": result["temperature_status"]}
+
+
 def main(argv: List[str] = None) -> int:
     args = parse_args(argv)
     support.require_file(CHUNKS_PATH, "python pipeline/03_filter_boilerplate.py")
@@ -469,14 +513,21 @@ def main(argv: List[str] = None) -> int:
     edges = support.read_json(EDGES_PATH) if has_graph else []
     embedder, embedder_name = embed.resolve_embedder(args.embedder, config)
     vector_store = embed.chunk_vectors(chunks, embedder, embedder_name,
-                                   VECTORS_PATH, VECTORS_META_PATH)
+                                       VECTORS_PATH, VECTORS_META_PATH)
     model = answer_model()
-    answerer = provider_answerer(model["provider"], model["model"], config["max_output_tokens"])
+    settings = {"provider": model["provider"], "model": model["model"],
+                "temperature": config["temperature"], "k": k, "embedder": embedder_name,
+                "vectors": vector_store["meta"]["count"], "chunks": len(chunks),
+                "nodes": len(nodes), "edges": len(edges),
+                "graph": "built" if has_graph else "no graph file"}
+    answerer = provider_answerer(model["provider"], model["model"],
+                                 config["max_output_tokens"], config["temperature"])
     context = {"nodes": nodes, "edges": edges, "records": records_by_chunk(records),
                "has_graph": has_graph, "chunks": chunks, "vectors": vector_store["vectors"],
-               "embedder": embedder, "embedder_name": embedder_name}
+               "embedder": embedder, "embedder_name": embedder_name, "settings": settings}
     support.show_step("09", "answer two ways")
-    support.show_row("answer model", model["provider"] + " " + model["model"])
+    support.show_row("answer model", settings["provider"] + " " + settings["model"])
+    support.show_row("temperature sent", str(settings["temperature"]) + " on both paths")
     support.show_row("evidence lines per path", k)
     support.show_row("embedder", embedder_name)
     support.show_row("vectors", str(vector_store["meta"]["count"]) + " for "
@@ -484,12 +535,21 @@ def main(argv: List[str] = None) -> int:
                      + (" (reused from cache)" if vector_store["reused"] else " (built now)"))
     support.show_row("graph", "nodes " + str(len(nodes)) + ", edges " + str(len(edges))
                      if has_graph else "no graph file")
+    answers = []
     for row in select_questions(args):
         print("")
         print("Question " + row["id"] + ": " + row["question"])
-        for path in (graph_path(row["question"], context, k, answerer),
-                     vector_path(row["question"], context, k, answerer)):
-            print_answer(path, args.show_evidence)
+        graph_result = graph_path(row["question"], context, k, answerer)
+        vector_result = vector_path(row["question"], context, k, answerer)
+        for result in (graph_result, vector_result):
+            print_answer(result, args.show_evidence)
+        answers.append({"id": row["id"], "question": row["question"],
+                        "graph": report_result(graph_result),
+                        "vector": report_result(vector_result)})
+    report = {"stage": "09_ask", "built_at": datetime.now(timezone.utc).isoformat(),
+              "settings": settings, "answers": answers}
+    support.write_json(ASK_REPORT_PATH, report)
+    support.show_row("run report", support.repo_path(ASK_REPORT_PATH))
     return 0
 
 

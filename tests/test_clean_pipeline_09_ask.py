@@ -27,7 +27,14 @@ def point_at_fixture(monkeypatch, tmp_path) -> dict:
     return paths
 
 
-def context_for(stage_paths: dict, k: int = 5) -> dict:
+def settings_for(temperature: float = 0.0) -> dict:
+    """The answer settings both paths report, so a result carries the model and temperature."""
+    return {"provider": "gemini", "model": "fake-model", "temperature": temperature,
+            "k": 5, "embedder": "test:fake", "vectors": 3, "chunks": 3, "nodes": 4,
+            "edges": 2, "graph": "built"}
+
+
+def context_for(stage_paths: dict, k: int = 5, temperature: float = 0.0) -> dict:
     """The per-run context both paths read, built from the fixture files."""
     chunks = support.read_jsonl(stage_paths["chunks"])
     records = support.read_jsonl(stage_paths["records"])
@@ -37,7 +44,8 @@ def context_for(stage_paths: dict, k: int = 5) -> dict:
             "edges": support.read_json(stage_paths["edges"]),
             "records": stage.records_by_chunk(records), "has_graph": True,
             "chunks": chunks, "vectors": vector_store["vectors"],
-            "embedder": fixture.fake_embedder, "embedder_name": "test:fake"}
+            "embedder": fixture.fake_embedder, "embedder_name": "test:fake",
+            "settings": settings_for(temperature)}
 
 
 def answerer_citing(answer: str, evidence_id: str):
@@ -237,6 +245,50 @@ def test_vector_path_answers_from_the_closest_chunk(monkeypatch, tmp_path):
     assert result["status"] == "answered"
     assert result["evidence"][0]["chunk_id"] == "chunk-1"
     assert result["cited_ids"] == ["chunk-1#chunk"]
+
+
+def test_the_client_puts_the_temperature_in_the_request():
+    from app.extraction.providers import JSONProvider
+    gemini = JSONProvider("gemini", "fake-model", 100, temperature=0)
+    groq = JSONProvider("groq", "vendor/model:free", 100, temperature=0)
+    assert gemini.body("prompt", {})["generationConfig"]["temperature"] == 0
+    assert groq.body("prompt", {})["temperature"] == 0
+    assert "temperature" not in JSONProvider("gemini", "fake-model", 100).body("prompt", {})[
+        "generationConfig"]
+
+
+def test_both_paths_carry_the_same_temperature(monkeypatch, tmp_path):
+    paths = point_at_fixture(monkeypatch, tmp_path)
+    context = context_for(paths, temperature=0.0)
+    graph = stage.graph_path(QUESTION, context, 5, answerer_citing("NVIDIA", "chunk-1#E0"))
+    vector = stage.vector_path(QUESTION, context, 5, answerer_citing("NVIDIA", "chunk-1#chunk"))
+    assert graph["temperature"] == vector["temperature"] == 0.0
+    assert graph["model"] == vector["model"] == "fake-model"
+    assert graph["temperature_status"] == vector["temperature_status"] == "accepted without error"
+
+
+def test_a_provider_that_rejects_the_temperature_is_recorded(monkeypatch, tmp_path):
+    paths = point_at_fixture(monkeypatch, tmp_path)
+    context = context_for(paths)
+
+    def refusing(prompt: str) -> dict:
+        raise stage.CallFailure("http_failure", 400, message="temperature is not supported")
+
+    result = stage.graph_path(QUESTION, context, 5, refusing)
+    assert result["status"] == "error"
+    assert result["temperature_status"].startswith("rejected")
+    assert "temperature is not supported" in result["temperature_status"]
+
+
+def test_a_failed_call_does_not_claim_the_temperature_was_honoured(monkeypatch, tmp_path):
+    paths = point_at_fixture(monkeypatch, tmp_path)
+    context = context_for(paths)
+
+    def broken(prompt: str) -> dict:
+        raise ValueError("provider key missing; no request sent")
+
+    result = stage.graph_path(QUESTION, context, 5, broken)
+    assert result["temperature_status"].startswith("not confirmed")
 
 
 def test_the_fallback_embedder_needs_a_model_id_from_configuration(monkeypatch):

@@ -148,7 +148,8 @@ class JSONProvider:
                  timeout: float = 120, opener: Optional[Any] = None,
                  max_prompt_price_per_million: Optional[float] = None,
                  max_completion_price_per_million: Optional[float] = None,
-                 fallback_models: Optional[list] = None) -> None:
+                 fallback_models: Optional[list] = None,
+                 temperature: Optional[float] = None) -> None:
         # OpenRouter and Groq model ids look like "vendor/name:free", so they keep / and :.
         pattern = r'[A-Za-z0-9._/:~-]+' if provider in ('openrouter', 'groq') else r'[A-Za-z0-9._-]+'
         if provider not in ('gemini', 'openai', 'openrouter', 'groq') or not re.fullmatch(pattern, model):
@@ -168,6 +169,12 @@ class JSONProvider:
         self.fallback_models = list(fallback_models or [])
         if provider != 'openrouter' and self.fallback_models:
             raise ValueError('fallback models only apply to openrouter')
+        if temperature is not None and (isinstance(temperature, bool)
+                                        or not isinstance(temperature, (int, float))
+                                        or not math.isfinite(temperature)
+                                        or temperature < 0 or temperature > 2):
+            raise ValueError('temperature between 0 and 2 required')
+        self.temperature = temperature
         self.max_prompt_price_per_million = prices[0]
         self.max_completion_price_per_million = prices[1]
         self.timeout = timeout
@@ -292,6 +299,8 @@ class JSONProvider:
                                                         'schema': schema}},
                     # Route only to endpoints that can enforce the schema.
                     'provider': routing}
+            if self.temperature is not None:
+                body['temperature'] = self.temperature
             if self.fallback_models:
                 # Ordered models list replaces the single model field.
                 del body['model']
@@ -300,27 +309,36 @@ class JSONProvider:
         if self.provider == 'groq':
             # OpenAI-compatible chat envelope; reasoning off so thinking
             # tokens cannot eat the output cap (Groq docs: reasoning_effort).
-            return {'model': self.model,
+            body = {'model': self.model,
                     'messages': [{'role': 'user', 'content': prompt}],
                     'max_tokens': self.max_output_tokens,
                     'reasoning_effort': 'none',
                     'response_format': {'type': 'json_schema',
                                         'json_schema': {'name': 'extraction', 'strict': True,
                                                         'schema': schema}}}
-        return {'model': self.model, 'input': prompt, 'store': False,
+            if self.temperature is not None:
+                body['temperature'] = self.temperature
+            return body
+        body = {'model': self.model, 'input': prompt, 'store': False,
                 'max_output_tokens': self.max_output_tokens,
                 'text': {'format': {'type': 'json_schema', 'name': 'extraction',
                                     'strict': True, 'schema': schema}}}
+        if self.temperature is not None:
+            body['temperature'] = self.temperature
+        return body
 
     def _gemini_body(self, prompt: str, schema: dict) -> dict:
         # Documented generationConfig fields: responseMimeType takes the MIME
         # string, and thinkingLevel takes an enum name whose lowest level on
         # Gemini 4 is LOW (MINIMAL is not supported there).
+        generation = {'maxOutputTokens': self.max_output_tokens,
+                      'responseMimeType': 'application/json',
+                      'responseSchema': schema,
+                      'thinkingConfig': {'thinkingLevel': 'LOW'}}
+        if self.temperature is not None:
+            generation['temperature'] = self.temperature
         return {'contents': [{'role': 'user', 'parts': [{'text': prompt}]}],
-                'generationConfig': {'maxOutputTokens': self.max_output_tokens,
-                                     'responseMimeType': 'application/json',
-                                     'responseSchema': schema,
-                                     'thinkingConfig': {'thinkingLevel': 'LOW'}}}
+                'generationConfig': generation}
 
     def _gemini_texts(self, data: dict) -> list:
         # Only one finished answer is usable; a limit or a block is a failure.

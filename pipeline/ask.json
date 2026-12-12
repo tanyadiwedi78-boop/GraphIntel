@@ -4,7 +4,9 @@
     "provider_config": "configs/backend.yaml",
     "provider_note": "The answer model is the first provider in configs/backend.yaml, so one configured id serves both paths and no model id is invented here.",
     "k": 5,
-    "max_output_tokens": 700
+    "max_output_tokens": 700,
+    "temperature": 0,
+    "temperature_note": "Sent explicitly on both paths so a re-run cannot differ for a reason that has nothing to do with the graph. A provider that rejects it is reported, never retried without it."
   },
   "embedding": {
     "local_model": "sentence-transformers/all-MiniLM-L6-v2",

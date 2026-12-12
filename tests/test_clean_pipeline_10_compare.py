@@ -104,9 +104,9 @@ def test_no_graph_file_is_reported_per_question(monkeypatch, tmp_path):
     result = stage.compare_one(row, context, 5, answerer_citing_first_line("NVIDIA"), ask)
     assert result["graph"]["status"] == "no graph"
     assert result["graph"]["correct"] is False
-    report = stage.build_report([result], {"model": "fake", "k": 5, "embedder": "test:fake",
+    report = stage.build_report([result], {"model": "fake", "model_label": "fake", "k": 5, "embedder": "test:fake",
                                           "vectors": 3, "chunks": 3, "nodes": 4, "edges": 2,
-                                          "graph": "no graph file"})
+                                          "graph": "no graph file", "temperature": 0.0})
     assert report["totals"]["graph_unavailable"] == 1
     assert report["totals"]["vector_correct"] == 1
     assert any("no graph" in note for note in report["not_proven"])
@@ -123,9 +123,9 @@ def test_totals_count_each_winner():
              "vector": path_result("x", [], [])},
             {"id": "e", "scored": False, "winner": "unscored", "graph": path_result("x", [], []),
              "vector": path_result("x", [], [])}]
-    report = stage.build_report(rows, {"model": "fake", "k": 5, "embedder": "test:fake",
+    report = stage.build_report(rows, {"model": "fake", "model_label": "fake", "k": 5, "embedder": "test:fake",
                                        "vectors": 3, "chunks": 3, "nodes": 4, "edges": 2,
-                                       "graph": "built"})
+                                       "graph": "built", "temperature": 0.0})
     totals = report["totals"]
     assert totals["scored"] == 4
     assert totals["placeholders"] == 1
@@ -154,9 +154,9 @@ def test_markdown_report_states_the_rule_and_the_caveats():
              "vector": dict(path_result("NVIDIA", ["chunk-2#E1"], lines()),
                             **stage.score_path(path_result("NVIDIA", ["chunk-2#E1"], lines()), "NVIDIA")),
              "winner": "graph"}]
-    report = stage.build_report(rows, {"model": "fake gemini-x", "k": 5, "embedder": "test:fake",
+    report = stage.build_report(rows, {"model": "gemini-x", "model_label": "fake gemini-x", "k": 5, "embedder": "test:fake",
                                        "vectors": 3, "chunks": 3, "nodes": 4, "edges": 2,
-                                       "graph": "built"})
+                                       "graph": "built", "temperature": 0.0})
     markdown = stage.markdown_report(report, 10)
     assert "an answer is correct only when the expected answer appears" in markdown
     assert "| q01 | correct | wrong citation | graph |" in markdown
@@ -166,8 +166,8 @@ def test_markdown_report_states_the_rule_and_the_caveats():
 
 def ask_config(path=None) -> dict:
     """Stage settings with no model and no key, for the end-to-end run."""
-    return {"k": 5, "max_output_tokens": 100, "local_model": "", "local_dimensions": 0,
-            "gemini_fallback_model": "", "batch_size": 20}
+    return {"k": 5, "max_output_tokens": 100, "temperature": 0.0, "local_model": "",
+            "local_dimensions": 0, "gemini_fallback_model": "", "batch_size": 20}
 
 
 def fake_model(path=None) -> dict:
@@ -175,7 +175,7 @@ def fake_model(path=None) -> dict:
     return {"provider": "gemini", "model": "fake-model", "max_output_tokens": 100}
 
 
-def fake_answerer(provider: str, model: str, limit: int):
+def fake_answerer(provider: str, model: str, limit: int, temperature: float):
     """An answerer that cites the first evidence line it was shown."""
     return answerer_citing_first_line("NVIDIA")
 
@@ -183,6 +183,57 @@ def fake_answerer(provider: str, model: str, limit: int):
 def fake_resolve_embedder(choice: str, config: dict):
     """An embedder that needs no model download."""
     return fixture.fake_embedder, "test:fake"
+
+
+def test_temperature_is_recorded_in_both_reports(monkeypatch, tmp_path):
+    paths = point_at_fixture(monkeypatch, tmp_path)
+    question_file = tmp_path / "questions.json"
+    support.write_json(question_file, {"questions": [
+        {"id": "q01", "question": QUESTION, "expected_answer": "NVIDIA",
+         "entities": ["Microsoft"], "hops": 1}]})
+    monkeypatch.setattr(ask, "ASK_REPORT_PATH", tmp_path / "ask_report.json")
+    monkeypatch.setattr(stage, "REPORT_JSON", tmp_path / "compare_report.json")
+    monkeypatch.setattr(stage, "REPORT_MARKDOWN", tmp_path / "compare_report.md")
+    monkeypatch.setattr(ask, "load_ask_config", ask_config)
+    monkeypatch.setattr(ask, "answer_model", fake_model)
+    monkeypatch.setattr(ask, "provider_answerer", fake_answerer)
+    monkeypatch.setattr(embed, "resolve_embedder", fake_resolve_embedder)
+    assert ask.main(["--questions", str(question_file)]) == 0
+    assert stage.main(["--questions", str(question_file)]) == 0
+    run_report = support.read_json(tmp_path / "ask_report.json")
+    compare_report = support.read_json(tmp_path / "compare_report.json")
+    assert run_report["settings"]["temperature"] == 0.0
+    assert compare_report["settings"]["temperature"] == 0.0
+    for path in ("graph", "vector"):
+        assert run_report["answers"][0][path]["temperature"] == 0.0
+    assert compare_report["temperature"]["sent"] == 0.0
+    assert "accepted it on 2 call(s)" in compare_report["temperature"]["honoured"]
+    markdown = (tmp_path / "compare_report.md").read_text()
+    assert "Temperature: 0.0 on both paths" in markdown
+    assert "no provider here reports the temperature it actually applied" in markdown
+
+
+def test_a_rejected_temperature_is_named_in_the_report():
+    result = path_result("NVIDIA", ["chunk-1#E0"], lines())
+    scored = dict(result, **stage.score_path(result, "NVIDIA"),
+                  temperature_status="rejected: temperature is not supported")
+    rows = [{"id": "q01", "question": QUESTION, "expected_answer": "NVIDIA", "declared_hops": 1,
+             "scored": True, "graph": scored, "vector": scored, "winner": "both"}]
+    report = stage.build_report(rows, {"model": "gemini-x", "model_label": "fake gemini-x", "k": 5, "embedder": "test:fake",
+                                       "vectors": 3, "chunks": 3, "nodes": 4, "edges": 2,
+                                       "graph": "built", "temperature": 0.0})
+    assert report["temperature"]["by_model"][0]["rejected"] == 2
+    assert "rejected it on 2 call(s)" in report["temperature"]["honoured"]
+    markdown = stage.markdown_report(report, 10)
+    assert "rejected it on 2 call(s)" in markdown
+
+
+def test_no_answer_call_claims_nothing_about_temperature():
+    report = stage.build_report([], {"model": "fake", "model_label": "fake", "k": 5, "embedder": "test:fake",
+                                     "vectors": 0, "chunks": 0, "nodes": 0, "edges": 0,
+                                     "graph": "no graph file", "temperature": 0.0})
+    assert report["temperature"]["by_model"] == []
+    assert "nothing is claimed" in report["temperature"]["honoured"]
 
 
 def test_the_question_file_shape_is_enforced(tmp_path):
