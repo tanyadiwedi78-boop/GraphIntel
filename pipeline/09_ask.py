@@ -141,15 +141,23 @@ def name_in_question(name: str, question: str) -> bool:
     return name_pattern(name).search(question) is not None
 
 
+def names_in_question(names: List[str], question: str) -> bool:
+    """True when any of these names appears in the question as a whole word."""
+    for name in names:
+        if name_in_question(name, question):
+            return True
+    return False
+
+
 def matched_nodes(question: str, nodes: List[dict]) -> List[dict]:
     """Every node the question names, by its name or one of its aliases."""
     matched = []
     for node in nodes:
-        names = [str(node.get("name") or "")] + [str(alias) for alias in node.get("aliases") or []]
-        for name in names:
-            if name_in_question(name, question):
-                matched.append(node)
-                break
+        names = [str(node.get("name") or "")]
+        for alias in node.get("aliases") or []:
+            names.append(str(alias))
+        if names_in_question(names, question):
+            matched.append(node)
     return matched
 
 

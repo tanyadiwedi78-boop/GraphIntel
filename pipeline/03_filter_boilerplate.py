@@ -66,6 +66,7 @@ def text_lines(text: str) -> List[str]:
 
 
 def word_count(text: str) -> int:
+    """Words in the text, which is how a furniture share is measured."""
     return len(text.split())
 
 
@@ -188,19 +189,15 @@ def page_furniture(chunk: Dict[str, Any]) -> str:
     return "page furniture or heading only"
 
 
-def rules() -> List[Tuple[str, Callable[[Dict[str, Any]], str]]]:
+def rules() -> List[Callable[[Dict[str, Any]], str]]:
     """Every rule, in the order they are tried; the first match is the recorded reason."""
-    return [("table of contents", table_of_contents),
-            ("exhibit index", exhibit_index),
-            ("signature page", signature_page),
-            ("forward-looking statements", forward_looking_paragraph),
-            ("cover page", cover_page),
-            ("page furniture", page_furniture)]
+    return [table_of_contents, exhibit_index, signature_page, forward_looking_paragraph,
+            cover_page, page_furniture]
 
 
 def drop_reason(chunk: Dict[str, Any]) -> str:
     """The first rule that matches, or an empty string when the chunk is kept."""
-    for name, rule in rules():
+    for rule in rules():
         reason = rule(chunk)
         if reason:
             return reason
@@ -235,7 +232,8 @@ def build_report(chunks: List[dict], kept: List[dict], dropped: List[dict]) -> D
         reason = row["reason"]
         entry = by_reason.setdefault(reason, {"chunks": 0, "tokens": 0})
         entry["chunks"] = entry["chunks"] + 1
-        entry["tokens"] = entry["tokens"] + token_of(row)
+        tokens = row.get("est_tokens")
+        entry["tokens"] = entry["tokens"] + (tokens if isinstance(tokens, int) else 0)
     rows = []
     for reason in sorted(by_reason):
         rows.append({"reason": reason, "chunks": by_reason[reason]["chunks"],
@@ -265,13 +263,6 @@ def sum_tokens(chunks: List[dict]) -> int:
         if isinstance(value, int):
             total = total + value
     return total
-
-
-def token_of(row: Dict[str, Any]) -> int:
-    value = row.get("est_tokens")
-    if isinstance(value, int):
-        return value
-    return 0
 
 
 def print_report(report: Dict[str, Any], show: int) -> None:

@@ -231,7 +231,6 @@ def problem_counts(failures: List[dict], chunks_by_id: Dict[str, dict],
     The saved raw answer is the evidence; re-checking it costs no request.
     """
     counts: Dict[str, int] = {}
-    chunk_counts: Dict[str, int] = {}
     affected = set()
     unreadable = 0
     wrong_chunk_id = 0
@@ -244,7 +243,6 @@ def problem_counts(failures: List[dict], chunks_by_id: Dict[str, dict],
         affected.add(failure["chunk_id"])
         for problem in problems:
             counts[problem] = counts.get(problem, 0) + 1
-            chunk_counts[problem] = chunk_counts.get(problem, 0) + 1
             if "wrong source chunk ID" in problem:
                 wrong_chunk_id = wrong_chunk_id + 1
             if problem.startswith("raw response failed") or problem.startswith("the answer could not be read"):
@@ -252,7 +250,7 @@ def problem_counts(failures: List[dict], chunks_by_id: Dict[str, dict],
     rows = []
     for problem in counts:
         rows.append({"problem": problem, "count": counts[problem],
-                     "chunks": chunk_counts[problem]})
+                     "chunks": counts[problem]})
     rows.sort(key=problem_order)
     return {"by_problem": rows, "chunks_affected": len(affected),
             "unreadable_answers": unreadable, "wrong_chunk_id_answers": wrong_chunk_id}
@@ -305,6 +303,17 @@ def schema_findings(folder: Path, events: List[dict], results: List[dict], recor
     return findings
 
 
+# Each stage and whether it can spend tokens, so the table has no silent gap.
+STAGE_NOTES = [("01_fetch_filings", "no model calls"),
+               ("02_chunk_filings", "no model calls"),
+               ("03_filter_boilerplate", "no model calls"),
+               ("04_extract", "the only stage that calls a model"),
+               ("05_verify_extraction", "no model calls"),
+               ("06_resolve_entities", "no model calls"),
+               ("07_build_graph", "no model calls"),
+               ("08_evaluate", "no model calls")]
+
+
 def token_findings(summary: Dict[str, Any], results: List[dict]) -> Dict[str, Any]:
     """Input and output tokens per provider, and the per-chunk average a bigger run is priced from."""
     by_provider = []
@@ -327,7 +336,7 @@ def token_findings(summary: Dict[str, Any], results: List[dict]) -> Dict[str, An
                             "output_tokens_per_call": per_call(output_tokens, calls)})
     accounting = summary.get("token_accounting") or {}
     by_stage = []
-    for name, note in stage_notes():
+    for name, note in STAGE_NOTES:
         row = {"stage": name, "note": note, "model_calls": 0,
                "input_tokens": 0, "output_tokens": 0}
         if name == "04_extract":
@@ -347,18 +356,6 @@ def token_findings(summary: Dict[str, Any], results: List[dict]) -> Dict[str, An
                      "reports the whole corpus rather than one sitting; per_chunk_average comes from "
                      "this run's results.jsonl and excludes cache hits; the prompt/chunk split is an "
                      "estimate at four characters per token"}
-
-
-def stage_notes() -> List[Tuple[str, str]]:
-    """Each stage and whether it can spend tokens, so the table has no silent gap."""
-    return [("01_fetch_filings", "no model calls"),
-            ("02_chunk_filings", "no model calls"),
-            ("03_filter_boilerplate", "no model calls"),
-            ("04_extract", "the only stage that calls a model"),
-            ("05_verify_extraction", "no model calls"),
-            ("06_resolve_entities", "no model calls"),
-            ("07_build_graph", "no model calls"),
-            ("08_evaluate", "no model calls")]
 
 
 def per_call(tokens: Optional[int], calls: int) -> Optional[float]:

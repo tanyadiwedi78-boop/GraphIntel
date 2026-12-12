@@ -217,11 +217,6 @@ def save_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
             "names_other_companies": entry["names_other_companies"]}
 
 
-def annual_reason(company: Dict[str, Any], form: str) -> str:
-    """Why a filing is in the corpus: it is that company's latest annual report."""
-    return "latest " + form + " for " + company["name"]
-
-
 def event_reason(entry: Dict[str, Any], item: str) -> str:
     """Why an 8-K is in the corpus, said in terms of the rule that picked it."""
     named = entry["names_other_companies"]
@@ -273,8 +268,8 @@ def main() -> int:
             if annual_row is None:
                 raise SystemExit("No " + annual_form + " for " + company["name"]
                                  + " in the recent submissions window.")
-            annual_entries.append(download_entry(client, annual_row, company,
-                                                 annual_reason(company, annual_form), companies))
+            reason = "latest " + annual_form + " for " + company["name"]
+            annual_entries.append(download_entry(client, annual_row, company, reason, companies))
             candidates = pick_event_candidates(rows, event_form, item,
                                                config["event_candidates_per_company"],
                                                earliest_event_date(config["event_max_age_years"]))

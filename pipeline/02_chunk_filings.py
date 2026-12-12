@@ -68,11 +68,11 @@ def chunk_one_filing(path: Path, meta: Any, rules: Any, chunk_version: str,
     return chunks, filing_row
 
 
-def manifest_accessions(manifest: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
-    """The accessions the corpus chose, keyed so saved files outside the manifest are skipped."""
-    wanted = {}
+def manifest_accessions(manifest: Dict[str, Any]) -> set:
+    """The accessions the corpus chose, so a saved file outside the manifest is skipped."""
+    wanted = set()
     for record in manifest["filings"]:
-        wanted[record["accession"]] = record
+        wanted.add(record["accession"])
     return wanted
 
 
