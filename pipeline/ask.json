@@ -1,0 +1,16 @@
+{
+  "purpose": "Settings for stages 09 and 10, the graph-versus-vector comparison.",
+  "answer": {
+    "provider_config": "configs/backend.yaml",
+    "provider_note": "The answer model is the first provider in configs/backend.yaml, so one configured id serves both paths and no model id is invented here.",
+    "k": 5,
+    "max_output_tokens": 700
+  },
+  "embedding": {
+    "local_model": "sentence-transformers/all-MiniLM-L6-v2",
+    "local_dimensions": 384,
+    "gemini_fallback_model": "",
+    "gemini_fallback_note": "Fill this with the embedding model id from your AI Studio models page before the fallback is used. It is read from here and never guessed; stage 09 stops with a clear message while it is empty.",
+    "batch_size": 20
+  }
+}

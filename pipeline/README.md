@@ -1,8 +1,9 @@
 # The clean numbered pipeline
 
 One readable top-to-bottom sequence: pick the corpus, chunk it, drop the
-boilerplate, extract, verify, resolve entities, build the graph, score it. Each
-stage is one numbered file in this folder and runs on its own.
+boilerplate, extract, verify, resolve entities, build the graph, score it, then
+answer a question two ways and compare. Each stage is one numbered file in this
+folder and runs on its own.
 
 This folder is new code beside the existing pipeline. Nothing in `app/`,
 `scripts/` or `configs/` was changed, and no stage reads an older run's results,
@@ -23,7 +24,15 @@ python pipeline/05_verify_extraction.py
 python pipeline/06_resolve_entities.py
 python pipeline/07_build_graph.py
 python pipeline/08_evaluate.py
+python pipeline/09_ask.py                      # both paths, every question
+python pipeline/09_ask.py --question "Which companies does NVIDIA name as competitors?"
+python pipeline/10_compare.py                  # the scored comparison and its report
 ```
+
+Stages 09 and 10 need one more thing than the earlier stages: a model key for
+the answer call (the same provider chain as stage 04, first provider) and either
+the local embedding model or a filled `embedding.gemini_fallback_model` in
+`pipeline/ask.json`. They do not need Redis.
 
 Before stage 01, put `EDGAR_USER_AGENT=Your Name your@email` in `.env`; SEC asks
 every client to identify itself.
@@ -58,9 +67,13 @@ Stages 05 to 08 need no Redis and no key: they read the files stage 04 wrote.
 | `06_resolve_entities.py` | verified records | `graph/entities.json` | `app/graph/construction.py` (`resolve`) |
 | `07_build_graph.py` | entities, verified records | `graph/nodes.json`, `edges.json`, and `neo4j_plan.json` from a review file | `app/graph/construction.py` (`graph_plan`) |
 | `08_evaluate.py` | kept chunks, verified records, the run reports | `reports/clean_pipeline/eval_report.json` and `.md` | `app/evaluation/extraction_benchmark.py` |
+| `09_ask.py` | the question file, kept chunks, verified records, the graph | printed answers with evidence ids, `data/clean_pipeline/embeddings/` | `app/extraction/providers.py` for the answer call, `pipeline/embed.py` for vectors |
+| `10_compare.py` | the question file, both paths | `reports/clean_pipeline/compare_report.json` and `.md` | `09_ask.py`, `pipeline/embed.py` |
 
-`pipeline/support.py` holds the paths and the JSON helpers the stages share, and
-`pipeline/cache.py` holds the cache key and the local store.
+`pipeline/support.py` holds the paths and the JSON helpers the stages share,
+`pipeline/cache.py` holds the cache key and the local store, and
+`pipeline/embed.py` holds the embedder, the vector cache and the similarity
+ranking. `pipeline/ask.json` holds the settings for stages 09 and 10.
 
 ## The corpus, and why it is this corpus
 
@@ -302,41 +315,95 @@ data/clean_pipeline/extraction/verified.jsonl records with the verification bloc
 data/clean_pipeline/extraction/run_report.json
 data/clean_pipeline/extraction/smoke_report.json    the smoke run's verdict
 data/clean_pipeline/graph/                    entities, nodes, edges, plan
+data/clean_pipeline/embeddings/               vectors.jsonl and vectors_meta.json
 reports/clean_pipeline/extraction/backend-<id>/  the runner's own run folder
 reports/clean_pipeline/eval_report.json|.md
+reports/clean_pipeline/compare_report.json|.md
 ```
 
 `data/` and `reports/*/` are already in `.gitignore`.
 
-## Next: the graph-versus-vector comparison (designed, not built yet)
+## The graph-versus-vector comparison
 
-Two stages are agreed and not written yet. They answer the same question twice
-over the same corpus with the same model, changing only the retrieval:
+Two stages answer the same question twice over the same corpus with the same
+model, changing only the retrieval. Stage 09 answers one question both ways and
+prints each answer with the evidence lines it used; stage 10 runs the question
+file through both and scores the result.
 
-- `09_ask.py` — the graph path finds the question's entities, walks up to two
-  hops, and answers from the sentences the records cite; the vector path embeds
-  the chunks, takes the top k, and answers from those. Same prompt, same model,
-  same k, same temperature. Each answer prints with the evidence it used.
-- `10_compare.py` — runs a question file through both paths and reports per
-  question and in total whether the answer matched, which path got it, how many
-  hops it needed, and tokens and latency per path.
+**The graph path.** It matches the question's words against node names and
+aliases as whole words, so "AMD" does not match inside another word. From the
+matched nodes it walks the edges breadth-first for at most two hops, keeping the
+hop each edge was found at. The evidence it may answer from is the cited
+sentence of each matched entity and of each walked edge, taken from the records
+that carry the citation; nothing is generated. Those sentences are numbered
+`<chunk id>#E<n>` and handed to the model, which must answer from them and name
+the ids it used. If no node name appears in the question, the path says so; if
+`nodes.json` or `edges.json` is missing it says it has no graph and prints the
+command that builds one. It never returns a silent empty answer.
 
-`pipeline/questions.json` already holds the format and ten example questions,
-every expected answer marked REPLACE: they are placeholders, not checked facts,
-and a wrong expected answer would corrupt the whole comparison.
+**The vector path.** It embeds the kept chunks once and caches the vectors in
+`data/clean_pipeline/embeddings/`, beside the chunk text hash and the embedder
+name. A second run reuses them; an edited chunk is embedded again. The question
+is embedded with the same model, the top k chunks come back by cosine
+similarity, and each whole chunk is one numbered evidence line
+(`<chunk id>#chunk`).
 
-One rule is fixed before any code: an answer is never scored correct unless the
-evidence it cites contains the expected answer. That check is the point of the
-experiment.
+**What is held equal.** One prompt template, one configured model, one k, one
+temperature. `k` caps how many evidence lines each path may hand the model, and
+the graph path stops at the same number. A graph line is one cited sentence and
+a vector line is one whole chunk, so the paths get the same number of lines, not
+the same amount of text; the report says so rather than implying the two are
+equal.
 
-The embedding choice, decided here so it does not get invented later: a small
-local sentence-transformers model (all-MiniLM-L6-v2, about 90 MB, CPU only,
-384 dimensions) because it needs no quota, no key and no network, and fits well
-inside 4 GB. It is the same family the naive RAG baseline used. The fallback, if
-the package or the model is missing on her machine, is Gemini's free embedding
-endpoint; the exact model id has to be read from her AI Studio page at build
-time rather than guessed. Either way the model name and the vector count go into
-the report, so a comparison is never run on an unnamed embedder.
+**The rule the experiment rests on.** An answer counts as correct only when the
+expected answer appears in the text of the evidence lines it cites, and the
+answer itself matches. A right answer with the wrong citation scores zero. A
+citation id that was never offered to the model is reported as an unknown
+citation. This is enforced in `score_path()` in stage 10 and tested directly,
+including the case that matters most: the right answer cited to a sentence that
+does not contain it.
+
+**Placeholders are not scored.** Every expected answer in `pipeline/questions.json`
+still starts with REPLACE. A question like that is counted, printed and marked
+`unscored`, so an unchecked answer can never look like a win. Replace them with
+answers you checked against the filing before reading any total.
+
+**What stage 10 reports.** Per question: which path was correct, or "wrong
+citation", "no evidence", "no graph" or "error"; the winner; the hops asked and
+used; and tokens and latency per path. In total: questions, scored, placeholders,
+graph correct, vector correct, both, graph only, vector only, neither, mean hops,
+tokens and seconds per path. `compare_report.json` holds the numbers,
+`compare_report.md` the table for the README. The embedder name, its vector count
+and the answer model are in both, so no comparison runs on an unnamed embedder.
+
+**The embedding choice.** A small local sentence-transformers model
+(`sentence-transformers/all-MiniLM-L6-v2`, about 90 MB, CPU only, 384
+dimensions) because it needs no quota, no key and no network, and fits inside
+4 GB. It is the same family the naive RAG baseline used. The fallback, when the
+package or the model is missing, is Gemini's free embedding endpoint; its model
+id lives in `pipeline/ask.json` under `embedding.gemini_fallback_model` and is
+read from there, never guessed. While that field is empty and the local model is
+unavailable, stage 09 stops and says exactly which line to fill.
+
+**The answer model** is the first provider in `configs/backend.yaml`, so one
+configured id serves both paths and no id is invented here. The call goes
+through `app/extraction/providers.py`, the tested transport the extraction
+already uses, with a small JSON schema asking for `answer`, `evidence_ids` and
+`insufficient_evidence`. That provider class does not expose a temperature, so
+the provider default applies and applies identically to both paths; the report
+records that rather than claiming a temperature it did not set.
+
+**What a graph win on ten examples proves, and does not.** A win shows the
+wiring: that entity matching, the two-hop walk and the citation collection find
+evidence for those questions, and that the answer built from those sentences is
+the expected one. It does not show the graph is better than vectors in general.
+The question set is ten hand-written examples, each scored on one expected
+answer, and the corpus is three companies. A graph-only win on questions that
+name two companies is close to what the graph was built to do, which is the
+point of the test but also why it is not a benchmark. What would make it one:
+more questions, several expected answers per question, questions written by
+someone who has not seen the graph, and the same run repeated on a second
+corpus.
 
 ## What is proven, and what is not
 
@@ -344,8 +411,16 @@ Proven here on 2026-12-13: stage 01 and stage 02 ran against live SEC EDGAR and
 produced the 15-filing, 472-chunk corpus described above; stage 03 was run on
 those chunks and its drops were read one by one; stages 04 to 08 are covered by
 offline tests with fake providers and an in-memory cache, including one
-end-to-end test that runs 03 to 08 in sequence; the whole repository suite
-passes.
+end-to-end test that runs 03 to 08 in sequence; stages 09 and 10 are covered by
+offline tests over a three-chunk fixture graph with a fake embedder and a fake
+answerer, including the citation rule, the vector cache, the placeholder case
+and the missing-graph case; the whole repository suite passes (744 passed, 1
+skipped).
+
+Not proven for 09 and 10: no live answer call and no live embedding call was
+made from here, so her provider key, the free-tier limits on an answer call, the
+Gemini embedding endpoint and the real vectors are all unverified. The local
+embedding model is not installed here, so only its absence path was exercised.
 
 Not proven here, and to check on the laptop: Redis or Memurai actually running;
 her real provider keys and free-tier limits; whether a free model returns a valid
