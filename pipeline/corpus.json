@@ -1,0 +1,52 @@
+{
+  "purpose": "Corpus for the clean numbered pipeline: three semiconductor and platform companies, so the graph can hold real cross-company edges as well as structure.",
+  "cik_source": "SEC company_tickers.json; CIKs checked against data.sec.gov on 2026-12-13",
+  "companies": [
+    {
+      "name": "Microsoft",
+      "ticker": "MSFT",
+      "cik": "0000789019",
+      "aliases": [
+        "Microsoft Corporation",
+        "Microsoft Corp."
+      ]
+    },
+    {
+      "name": "NVIDIA",
+      "ticker": "NVDA",
+      "cik": "0001045810",
+      "aliases": [
+        "NVIDIA Corporation",
+        "NVIDIA Corp."
+      ]
+    },
+    {
+      "name": "Advanced Micro Devices",
+      "ticker": "AMD",
+      "cik": "0000002488",
+      "aliases": [
+        "Advanced Micro Devices, Inc.",
+        "AMD"
+      ]
+    }
+  ],
+  "annual_form": "10-K",
+  "event_form": "8-K",
+  "material_agreement_item": "1.01",
+  "event_max_age_years": 3,
+  "event_candidates_per_company": 6,
+  "event_limit_per_company": 4,
+  "event_limit_total": 12,
+  "event_minimum_total": 8,
+  "extraction": {
+    "key_prefix": "cleanpipe",
+    "chunk_count": 1500,
+    "section_aware": true
+  },
+  "notes": [
+    "Why this mix: a 10-K Item 1 Business section names segments, products and customers, which gives structure; an 8-K Item 1.01 material agreement is where a counterparty is actually named, which gives cross-company edges.",
+    "Item 101(C)(1)(vii) customer disclosure is conditional: a filer only names a customer when it is material, and many filers anonymise customers on purpose. Company-to-company edges will therefore be sparse, and a small graph is the expected result, not a bug.",
+    "Only each filing's primary document is downloaded, not its exhibits. A material agreement itself usually sits in an exhibit, so a counterparty reaches the corpus only when the 8-K body names it.",
+    "Microsoft had no 8-K with Item 1.01 inside the recent submissions window when this corpus was planned, so its 8-Ks fall back to the most recent ones of any item type. Stage 01 records which rule chose each filing."
+  ]
+}

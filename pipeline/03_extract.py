@@ -1,0 +1,533 @@
+"""Stage 03: extract entities and relationships from every chunk.
+
+Reuses the tested extraction backend unchanged: the provider chain with
+fallback, per-provider pacing and daily caps, the circuit breaker, one repair
+attempt after a schema failure, the Redis result cache and the dead-letter
+queue. This stage adds what a run needs to be judged: a run report that counts
+schema errors by reason, tokens per provider, rate-limit waiting and every
+defined edge case, and it writes every saved result to records.jsonl so the
+later stages need no Redis.
+
+The cache prefix is the pipeline's own, so nothing here reads an older run's
+results, dead letters or labels.
+
+Run:  python pipeline/03_extract.py
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import sys
+import time
+from dataclasses import replace
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import redis.asyncio as aioredis
+
+from app.evaluation.extraction_benchmark import identity
+from app.extraction import idempotency
+from app.extraction.backend_config import (BackendConfigError, BackendPlan,
+                                           check_chunk_count, check_key_prefix,
+                                           load_backend_config)
+from app.extraction.backend_runner import BackendRunner
+from app.extraction.pacer import Pacer
+from app.extraction.pipeline import PROMPT_VERSION, validated_record
+from app.graph.ontology import Ontology, OntologyError, load_ontology
+from pipeline import support
+
+CONFIG_PATH = support.REPO_ROOT / "configs" / "backend.yaml"
+ONTOLOGY_PATH = support.REPO_ROOT / "configs" / "ontology.json"
+CHUNKS_PATH = support.DATA_DIR / "chunks" / "chunks.jsonl"
+RECORDS_PATH = support.DATA_DIR / "extraction" / "records.jsonl"
+RUN_REPORT_PATH = support.DATA_DIR / "extraction" / "run_report.json"
+REPORTS_ROOT = support.REPORTS_DIR / "extraction"
+PROMPT_SOURCE = "app/extraction/pipeline.py, build_prompt(), prompt version " + PROMPT_VERSION
+MIN_RECORDED_WAIT_SECONDS = 0.05
+RAW_TEXT_LIMIT = 20000
+
+
+class WaitedPacer:
+    """Times one provider's pacing wait so the run can report time spent waiting.
+
+    The tested runner builds and owns its pacers; wrapping the instance keeps
+    that file untouched and still lets this stage total the waiting.
+    """
+
+    def __init__(self, pacer: Pacer) -> None:
+        self.pacer = pacer
+        self.waits: List[float] = []
+
+    async def acquire(self, reserved_tokens: int) -> None:
+        """Wait inside the provider's own window, and keep how long that took."""
+        started = time.monotonic()
+        await self.pacer.acquire(reserved_tokens)
+        waited = time.monotonic() - started
+        if waited >= MIN_RECORDED_WAIT_SECONDS:
+            self.waits.append(round(waited, 3))
+
+
+def parse_args(argv: List[str] = None) -> argparse.Namespace:
+    """Two flags: how many chunks to send, and how many chunks per request."""
+    parser = argparse.ArgumentParser(description="Extract entities and relationships from the chunks.")
+    parser.add_argument("--limit", type=int, default=0,
+                        help="send at most this many chunks (0 means every chunk in chunks.jsonl)")
+    parser.add_argument("--batch-size", type=int, default=1,
+                        help="chunks per request; 1 is one chunk per request")
+    return parser.parse_args(argv)
+
+
+def read_chunks(limit: int) -> List[dict]:
+    """The chunks stage 02 wrote, in file order, optionally capped."""
+    chunks = support.read_jsonl(CHUNKS_PATH)
+    if limit > 0:
+        return chunks[:limit]
+    return chunks
+
+
+def plan_for_run(config: Dict[str, Any]) -> Tuple[BackendPlan, Dict[str, Any]]:
+    """The backend config with this pipeline's own cache prefix, chunk count and no labels."""
+    plan = load_backend_config(CONFIG_PATH)
+    settings = config["extraction"]
+    key_prefix = check_key_prefix(settings["key_prefix"])
+    chunk_count = check_chunk_count(settings["chunk_count"])
+    changes = {"key_prefix": key_prefix, "chunk_count": chunk_count,
+               "section_aware": bool(settings["section_aware"]), "labels_path": None}
+    overrides = {"key_prefix": key_prefix, "chunk_count": chunk_count,
+                 "section_aware": changes["section_aware"],
+                 "labels_path": "none: this pipeline never reads an older run's labels"}
+    return replace(plan, **changes), overrides
+
+
+def attach_wait_recorders(runner: BackendRunner) -> Dict[str, WaitedPacer]:
+    """Replace each provider's pacer with a timing wrapper around the same pacer."""
+    recorders: Dict[str, WaitedPacer] = {}
+    for name in list(runner.pacers.keys()):
+        recorder = WaitedPacer(runner.pacers[name])
+        runner.pacers[name] = recorder
+        recorders[name] = recorder
+    return recorders
+
+
+async def collect_records(store: Any, chunks: List[dict], ontology: Ontology,
+                          key_prefix: str) -> List[dict]:
+    """Every saved result for these chunks, read back from the cache the runner wrote.
+
+    A chunk with no stored result was dead-lettered or never started, so it is
+    absent here on purpose instead of appearing as an empty success.
+    """
+    version = ontology.fingerprint()
+    rows: List[dict] = []
+    for chunk in chunks:
+        key = idempotency.result_key(version, chunk, key_prefix)
+        record = await idempotency.read_result(store, key)
+        if record is None:
+            continue
+        rows.append({"chunk_id": chunk["chunk_id"], "source_hash": identity(chunk["text"]),
+                     "ticker": chunk.get("ticker"), "form": chunk.get("form"),
+                     "accession": chunk.get("accession"), "item_id": chunk.get("item_id"),
+                     "accepted": bool(record.get("accepted")),
+                     "empty": bool(record.get("empty")),
+                     "entities": record.get("entities") or [],
+                     "relationships": record.get("relationships") or [],
+                     "held_relationships": record.get("held_relationships") or [],
+                     "provider": record.get("provider"), "model": record.get("model"),
+                     "served_model": record.get("served_model"),
+                     "latency_seconds": record.get("latency_seconds"),
+                     "raw_text": record.get("raw_text"),
+                     "problems": record.get("problems") or []})
+    return rows
+
+
+def read_run_file(folder: Path, name: str) -> List[dict]:
+    """One of the runner's own JSON-lines files, or no rows when it never wrote one."""
+    return support.read_jsonl(folder / name)
+
+
+def attempts_in(results: List[dict]) -> int:
+    """Stored answers this run produced, cache hits excluded; one per successful request."""
+    total = 0
+    for row in results:
+        if row.get("cache_hit"):
+            continue
+        total = total + 1
+    return total
+
+
+def attempt_counts(events: List[dict], results: List[dict]) -> Tuple[int, int]:
+    """Total attempts and failed attempts, so the schema error rate has a real denominator.
+
+    The runner logs every failed attempt and writes one row for every stored
+    answer, so a request either failed (logged) or produced a row. Counting both
+    keeps dead-lettered chunks in the denominator instead of losing them.
+    """
+    failed = 0
+    for event in events:
+        if event.get("event") == "attempt_failed":
+            failed = failed + 1
+    return failed + attempts_in(results), failed
+
+
+def problem_counts(failures: List[dict], chunks_by_id: Dict[str, dict],
+                   ontology: Ontology) -> Dict[str, Any]:
+    """Re-read each rejected answer offline and count why validation refused it.
+
+    The saved raw answer is the evidence; re-checking it costs no request.
+    """
+    counts: Dict[str, int] = {}
+    chunk_counts: Dict[str, int] = {}
+    affected = set()
+    unreadable = 0
+    wrong_chunk_id = 0
+    for failure in failures:
+        chunk = chunks_by_id.get(failure.get("chunk_id"))
+        if chunk is None:
+            continue
+        record = validated_record(failure.get("raw_text"), chunk, ontology)
+        problems = record.get("problems") or ["no problem text recorded"]
+        affected.add(failure["chunk_id"])
+        for problem in problems:
+            counts[problem] = counts.get(problem, 0) + 1
+            chunk_counts[problem] = chunk_counts.get(problem, 0) + 1
+            if "wrong source chunk ID" in problem:
+                wrong_chunk_id = wrong_chunk_id + 1
+            if problem.startswith("raw response failed") or problem.startswith("the answer could not be read"):
+                unreadable = unreadable + 1
+    rows = []
+    for problem in counts:
+        rows.append({"problem": problem, "count": counts[problem],
+                     "chunks": chunk_counts[problem]})
+    rows.sort(key=problem_order)
+    return {"by_problem": rows, "chunks_affected": len(affected),
+            "unreadable_answers": unreadable, "wrong_chunk_id_answers": wrong_chunk_id}
+
+
+def problem_order(row: Dict[str, Any]) -> Tuple[int, str]:
+    """Most frequent first, then alphabetical, so the table is stable between runs."""
+    return (-row["count"], row["problem"])
+
+
+def schema_findings(folder: Path, events: List[dict], results: List[dict], records: List[dict],
+                    chunks_by_id: Dict[str, dict], ontology: Ontology) -> Dict[str, Any]:
+    """Schema error rate, why each one failed, and how many were fixed by the repair attempt."""
+    failures = read_run_file(folder, "raw-failures.jsonl")
+    schema_failures = []
+    for failure in failures:
+        if failure.get("category") == "schema_error":
+            schema_failures.append(failure)
+    findings = problem_counts(schema_failures, chunks_by_id, ontology)
+    attempts, failed_attempts = attempt_counts(events, results)
+    schema_attempts = 0
+    for event in events:
+        if event.get("event") == "attempt_failed" and event.get("category") == "schema_error":
+            schema_attempts = schema_attempts + 1
+    schema_chunks = set()
+    for failure in schema_failures:
+        schema_chunks.add(failure.get("chunk_id"))
+    accepted_chunks = set()
+    for record in records:
+        if record["accepted"]:
+            accepted_chunks.add(record["chunk_id"])
+    repaired = len(schema_chunks & accepted_chunks)
+    rate = None
+    if attempts > 0:
+        rate = round(schema_attempts / attempts, 4)
+    repair_rate = None
+    if schema_chunks:
+        repair_rate = round(repaired / len(schema_chunks), 4)
+    findings.update({"attempts": attempts, "failed_attempts": failed_attempts,
+                     "schema_error_attempts": schema_attempts,
+                     "schema_error_rate": rate, "chunks_with_a_schema_error": len(schema_chunks),
+                     "chunks_repaired_after_one_retry": repaired,
+                     "repair_rate": repair_rate,
+                     "raw_text_kept_up_to_characters": RAW_TEXT_LIMIT,
+                     "basis": "every attempt is either a logged failure in events.jsonl or a "
+                              "stored answer in results.jsonl; reasons are re-checked offline "
+                              "from the raw answer saved in raw-failures.jsonl"})
+    return findings
+
+
+def token_findings(summary: Dict[str, Any], results: List[dict]) -> Dict[str, Any]:
+    """Input and output tokens per provider, and the per-chunk average a bigger run is priced from."""
+    by_provider = []
+    total_calls = 0
+    total_input = 0
+    total_output = 0
+    for provider in summary["providers"]:
+        calls = provider.get("calls") or 0
+        input_tokens = provider.get("input_tokens")
+        output_tokens = provider.get("output_tokens")
+        total_calls = total_calls + calls
+        if isinstance(input_tokens, int):
+            total_input = total_input + input_tokens
+        if isinstance(output_tokens, int):
+            total_output = total_output + output_tokens
+        by_provider.append({"provider": provider["provider"], "model": provider["model"],
+                            "calls": calls, "accepted": provider.get("accepted"),
+                            "input_tokens": input_tokens, "output_tokens": output_tokens,
+                            "input_tokens_per_call": per_call(input_tokens, calls),
+                            "output_tokens_per_call": per_call(output_tokens, calls)})
+    accounting = summary.get("token_accounting") or {}
+    by_stage = []
+    for name, note in stage_notes():
+        row = {"stage": name, "note": note, "model_calls": 0,
+               "input_tokens": 0, "output_tokens": 0}
+        if name == "03_extract":
+            row.update(model_calls=total_calls, input_tokens=total_input,
+                       output_tokens=total_output)
+        by_stage.append(row)
+    cached_chunks = 0
+    for row in results:
+        if row.get("cache_hit"):
+            cached_chunks = cached_chunks + 1
+    return {"by_stage": by_stage, "by_provider": by_provider,
+            "per_chunk_average": accounting.get("per_chunk"),
+            "per_chunk_average_status": accounting.get("status"),
+            "this_run": {"requests": attempts_in(results),
+                         "chunks_reused_from_cache": cached_chunks},
+            "basis": "by_provider counts every call made under this cache prefix, so a resumed run "
+                     "reports the whole corpus rather than one sitting; per_chunk_average comes from "
+                     "this run's results.jsonl and excludes cache hits; the prompt/chunk split is an "
+                     "estimate at four characters per token"}
+
+
+def stage_notes() -> List[Tuple[str, str]]:
+    """Each stage and whether it can spend tokens, so the table has no silent gap."""
+    return [("01_fetch_filings", "no model calls"),
+            ("02_chunk_filings", "no model calls"),
+            ("03_extract", "the only stage that calls a model"),
+            ("04_resolve_entities", "no model calls"),
+            ("05_build_graph", "no model calls"),
+            ("06_evaluate", "no model calls")]
+
+
+def per_call(tokens: Optional[int], calls: int) -> Optional[float]:
+    """Average tokens per call, or nothing when the provider never reported usage."""
+    if not isinstance(tokens, int) or calls <= 0:
+        return None
+    return round(tokens / calls, 1)
+
+
+def rate_limit_findings(waits: Dict[str, WaitedPacer], summary: Dict[str, Any],
+                        events: List[dict]) -> Dict[str, Any]:
+    """Waiting per provider, plus a daily cap reported as a stop with a reason."""
+    rows = []
+    total_wait = 0.0
+    for name in sorted(waits):
+        recorder = waits[name]
+        seconds = round(sum(recorder.waits), 2)
+        total_wait = total_wait + seconds
+        longest = 0.0
+        if recorder.waits:
+            longest = max(recorder.waits)
+        rows.append({"provider": name, "waits": len(recorder.waits),
+                     "total_seconds": seconds, "longest_seconds": longest})
+    cap_events = []
+    for event in events:
+        if event.get("event") == "daily_cap":
+            cap_events.append({"chunk_id": event.get("chunk_id"), "cap": event.get("cap")})
+    stopped = summary.get("stopped_early")
+    return {"by_provider": rows, "total_wait_seconds": round(total_wait, 2),
+            "daily_cap_hits": cap_events,
+            "stopped_early": stopped,
+            "basis": "a pacing wait is time spent inside the provider's own RPM or TPM window; "
+                     "a daily cap stops the run with a reason instead of failing the chunk"}
+
+
+def disabled_providers(events: List[dict]) -> List[Dict[str, Any]]:
+    """Providers dropped for the rest of the run, with the reason they gave."""
+    rows = []
+    for event in events:
+        if event.get("event") == "provider_disabled":
+            rows.append({"provider": event.get("provider"),
+                         "reason": event.get("what_happened")})
+    return rows
+
+
+def edge_case_findings(summary: Dict[str, Any], events: List[dict],
+                       schema: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Every defined edge case with its outcome and the count this run produced."""
+    outcomes = summary["outcomes"]
+    disabled = disabled_providers(events)
+    model_rejections = 0
+    for row in disabled:
+        reason = str(row.get("reason") or "")
+        if "model" in reason:
+            model_rejections = model_rejections + 1
+    rows = [
+        {"case": "a chunk that produces valid but empty output",
+         "outcome": "stored as empty, counted separately, never dead-lettered",
+         "count": outcomes.get("empty", 0)},
+        {"case": "a duplicate result for the same chunk",
+         "outcome": "a cache lock lets one writer through; the second is skipped as locked",
+         "count": outcomes.get("locked", 0)},
+        {"case": "a result whose chunk id is not in the request",
+         "outcome": "refused by the source_chunk_id check and counted as a schema error",
+         "count": schema["wrong_chunk_id_answers"]},
+        {"case": "a provider returning 200 with unparseable JSON",
+         "outcome": "schema error, one repair attempt with the validation message, then the next provider",
+         "count": schema["unreadable_answers"]},
+        {"case": "a provider that rejects the model id",
+         "outcome": "that provider is dropped for the rest of the run and the reason is reported",
+         "count": model_rejections},
+        {"case": "a daily cap reached mid-run",
+         "outcome": "stop with a reason, finished chunks saved, unstarted chunks wait for the next run",
+         "count": outcomes.get("remaining", 0)},
+        {"case": "a partial batch",
+         "outcome": "the batch fills what it can; every unfilled chunk goes through the single-chunk path",
+         "count": outcomes.get("batched", 0)},
+        {"case": "a cache hit, or a resumed run",
+         "outcome": "a chunk with a stored result is reused and never sent again",
+         "count": outcomes.get("cached", 0)},
+    ]
+    return rows
+
+
+def build_report(summary: Dict[str, Any], folder: Path, plan: BackendPlan, chunks: List[dict],
+                 records: List[dict], waits: Dict[str, WaitedPacer],
+                 ontology: Ontology) -> Dict[str, Any]:
+    """One report per run: outcomes, schema errors, tokens, waiting and edge cases."""
+    events = read_run_file(folder, "events.jsonl")
+    results = read_run_file(folder, "results.jsonl")
+    chunks_by_id: Dict[str, dict] = {}
+    for chunk in chunks:
+        chunks_by_id[chunk["chunk_id"]] = chunk
+    schema = schema_findings(folder, events, results, records, chunks_by_id, ontology)
+    return {"stage": "03_extract", "run_id": summary["run_id"],
+            "run_folder": support.repo_path(folder),
+            "key_prefix": plan.key_prefix,
+            "prompt": {"version": PROMPT_VERSION, "source": PROMPT_SOURCE},
+            "chunks": {"selected": len(chunks), "with_a_stored_result": len(records),
+                       "accepted": count_accepted(records),
+                       "without_a_result": len(chunks) - len(records)},
+            "outcomes": summary["outcomes"],
+            "schema_errors": schema,
+            "tokens": token_findings(summary, results),
+            "rate_limits": rate_limit_findings(waits, summary, events),
+            "providers": summary["providers"],
+            "disabled_providers": disabled_providers(events),
+            "edge_cases": edge_case_findings(summary, events, schema),
+            "stopped_early": summary.get("stopped_early"),
+            "wall_seconds": summary.get("wall_seconds"),
+            "measured": "calls, tokens, waiting, outcomes and schema errors are measured from this run",
+            "not_measured": "spend is not measured here, and accuracy needs stage 06 and reviewed labels"}
+
+
+def count_accepted(records: List[dict]) -> int:
+    """How many chunks hold an accepted extraction."""
+    accepted = 0
+    for record in records:
+        if record["accepted"]:
+            accepted = accepted + 1
+    return accepted
+
+
+async def run_stage(plan: BackendPlan, ontology: Ontology, chunks: List[dict], store: Any,
+                    batch_size: int = 1, providers: Optional[list] = None,
+                    reports_root: Optional[Path] = None) -> Tuple[Dict[str, Any], List[dict]]:
+    """Run the tested backend over these chunks, then build this stage's report."""
+    root = reports_root or REPORTS_ROOT
+    runner = BackendRunner(plan, ontology, store, root, providers=providers,
+                           batch_size=batch_size)
+    waits = attach_wait_recorders(runner)
+    summary = await runner.run(chunks)
+    folder = Path(summary["reports_folder"])
+    records = await collect_records(store, chunks, ontology, plan.key_prefix)
+    report = build_report(summary, folder, plan, chunks, records, waits, ontology)
+    return report, records
+
+
+def print_report(report: Dict[str, Any]) -> None:
+    """The same numbers the report holds, in the order a reader asks for them."""
+    support.show_step("03", "extraction")
+    support.show_row("run folder", report["run_folder"])
+    support.show_row("prompt", report["prompt"]["source"])
+    support.show_row("chunks selected", report["chunks"]["selected"])
+    support.show_row("chunks with a stored result", report["chunks"]["with_a_stored_result"])
+    support.show_row("outcomes", report["outcomes"])
+    schema = report["schema_errors"]
+    shown_rate = "not measured"
+    if isinstance(schema["schema_error_rate"], float):
+        shown_rate = str(round(schema["schema_error_rate"] * 100, 1)) + "%"
+    support.show_row("schema errors", str(schema["schema_error_attempts"]) + " of "
+                     + str(schema["attempts"]) + " attempts (" + shown_rate + ")")
+    support.show_row("chunks repaired after one retry", str(schema["chunks_repaired_after_one_retry"])
+                     + " of " + str(schema["chunks_with_a_schema_error"]))
+    for row in schema["by_problem"][:6]:
+        print("    " + str(row["count"]).rjust(4) + "  " + row["problem"])
+    print("  tokens:")
+    for row in report["tokens"]["by_provider"]:
+        print("    " + row["provider"].ljust(12) + str(row["calls"]).rjust(4) + " calls  in "
+              + str(row["input_tokens"]).rjust(9) + "  out " + str(row["output_tokens"]).rjust(8))
+    average = report["tokens"]["per_chunk_average"]
+    if isinstance(average, dict):
+        support.show_row("per chunk, this run", average)
+    limits = report["rate_limits"]
+    support.show_row("rate-limit waiting", str(limits["total_wait_seconds"]) + " seconds in total")
+    for row in limits["by_provider"]:
+        print("    " + row["provider"].ljust(12) + str(row["waits"]).rjust(4) + " waits  "
+              + str(row["total_seconds"]) + " s")
+    stopped = limits["stopped_early"]
+    if stopped is not None:
+        support.show_row("stopped early", stopped["what_happened"] + " (" + stopped["category"] + ")")
+    print("  edge cases:")
+    for row in report["edge_cases"]:
+        print("    " + str(row["count"]).rjust(4) + "  " + row["case"])
+    support.show_row("report", support.repo_path(RUN_REPORT_PATH))
+    support.show_row("records for the next stage", support.repo_path(RECORDS_PATH))
+
+
+async def amain(plan: BackendPlan, ontology: Ontology, chunks: List[dict],
+                batch_size: int) -> int:
+    """Open the cache, run the stage, and write its two outputs."""
+    store = aioredis.from_url(plan.redis_url, decode_responses=True)
+    try:
+        await store.ping()
+    except Exception:
+        print("Cannot reach Redis at " + plan.redis_url + ".")
+        print("The cache and the per-provider counters live there. Start it first:")
+        print("  Windows: Memurai, or Redis inside WSL (sudo apt install redis-server)")
+        print("  then run this stage again.")
+        return 1
+    try:
+        report, records = await run_stage(plan, ontology, chunks, store, batch_size)
+        support.write_jsonl(RECORDS_PATH, records)
+        support.write_json(RUN_REPORT_PATH, report)
+        print_report(report)
+    finally:
+        await store.aclose()
+    return 0
+
+
+def main(argv: List[str] = None) -> int:
+    args = parse_args(argv)
+    support.require_file(CHUNKS_PATH, "python pipeline/02_chunk_filings.py")
+    config = support.read_json(support.CORPUS_CONFIG)
+    try:
+        plan, overrides = plan_for_run(config)
+        ontology = load_ontology(ONTOLOGY_PATH)
+    except (BackendConfigError, OntologyError) as error:
+        print("Config problem: " + str(error))
+        return 1
+    if not plan.live_authorized:
+        print("configs/backend.yaml has live_authorized: false.")
+        print("Set it to true on run day, then run this stage again. No request is sent before that.")
+        return 2
+    chunks = read_chunks(args.limit)
+    if len(chunks) > plan.chunk_count:
+        print("Capping this run at chunk_count " + str(plan.chunk_count) + " of "
+              + str(len(chunks)) + " chunks; the next run continues from the rest.")
+        chunks = chunks[:plan.chunk_count]
+    if not chunks:
+        print("No chunks to send. Run python pipeline/02_chunk_filings.py first.")
+        return 1
+    print("Sending " + str(len(chunks)) + " chunks, cache prefix '" + plan.key_prefix
+          + "', providers: " + " then ".join(item.provider for item in plan.providers))
+    print("Overrides for this pipeline: " + str(overrides))
+    return asyncio.run(amain(plan, ontology, chunks, args.batch_size))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
