@@ -308,6 +308,36 @@ reports/clean_pipeline/eval_report.json|.md
 
 `data/` and `reports/*/` are already in `.gitignore`.
 
+## Next: the graph-versus-vector comparison (designed, not built yet)
+
+Two stages are agreed and not written yet. They answer the same question twice
+over the same corpus with the same model, changing only the retrieval:
+
+- `09_ask.py` — the graph path finds the question's entities, walks up to two
+  hops, and answers from the sentences the records cite; the vector path embeds
+  the chunks, takes the top k, and answers from those. Same prompt, same model,
+  same k, same temperature. Each answer prints with the evidence it used.
+- `10_compare.py` — runs a question file through both paths and reports per
+  question and in total whether the answer matched, which path got it, how many
+  hops it needed, and tokens and latency per path.
+
+`pipeline/questions.json` already holds the format and ten example questions,
+every expected answer marked REPLACE: they are placeholders, not checked facts,
+and a wrong expected answer would corrupt the whole comparison.
+
+One rule is fixed before any code: an answer is never scored correct unless the
+evidence it cites contains the expected answer. That check is the point of the
+experiment.
+
+The embedding choice, decided here so it does not get invented later: a small
+local sentence-transformers model (all-MiniLM-L6-v2, about 90 MB, CPU only,
+384 dimensions) because it needs no quota, no key and no network, and fits well
+inside 4 GB. It is the same family the naive RAG baseline used. The fallback, if
+the package or the model is missing on her machine, is Gemini's free embedding
+endpoint; the exact model id has to be read from her AI Studio page at build
+time rather than guessed. Either way the model name and the vector count go into
+the report, so a comparison is never run on an unnamed embedder.
+
 ## What is proven, and what is not
 
 Proven here on 2026-12-13: stage 01 and stage 02 ran against live SEC EDGAR and

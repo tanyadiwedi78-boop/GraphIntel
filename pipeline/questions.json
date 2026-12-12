@@ -1,0 +1,94 @@
+{
+  "purpose": "Question set for the graph-versus-vector comparison (stages 09 and 10).",
+  "warning": "Every entry here is an EXAMPLE that shows the shape of a question. The expected answers are placeholders: they have not been checked against the filings. Replace all ten with your own questions and check each expected answer against the filing before you score anything, because a wrong expected answer corrupts the whole comparison.",
+  "fields": {
+    "id": "short stable id, used in both reports",
+    "question": "the question, in plain words",
+    "expected_answer": "the answer you checked against the filing",
+    "entities": "the entity names the question is about, spelled as they appear in the corpus",
+    "hops": "how many graph hops the question needs: 1 for a fact on one entity, 2 for a fact that needs one link, 0 when you are not sure",
+    "note": "why this question is in the set, and what it is meant to show"
+  },
+  "questions": [
+    {
+      "id": "q01",
+      "question": "What does Microsoft say its main business segments are?",
+      "expected_answer": "REPLACE: copy the segment names from Microsoft's 10-K Item 1.",
+      "entities": ["Microsoft"],
+      "hops": 1,
+      "note": "A single-hop fact that sits in one section. Both paths should find it; it checks that retrieval is not the only problem."
+    },
+    {
+      "id": "q02",
+      "question": "Which competitors does NVIDIA name in its annual report?",
+      "expected_answer": "REPLACE: list the companies NVIDIA names as competitors.",
+      "entities": ["NVIDIA"],
+      "hops": 1,
+      "note": "Names on one node. The graph path can answer it from COMPETES_WITH edges if the extraction found them."
+    },
+    {
+      "id": "q03",
+      "question": "Which company named in AMD's annual report also appears in Microsoft's?",
+      "expected_answer": "REPLACE: name the company that both filings mention.",
+      "entities": ["Advanced Micro Devices", "Microsoft"],
+      "hops": 2,
+      "note": "Two hops across two filings. This is the shape the graph path is supposed to win."
+    },
+    {
+      "id": "q04",
+      "question": "What risks does AMD tie to its manufacturing suppliers?",
+      "expected_answer": "REPLACE: quote the risk from AMD's Item 1A.",
+      "entities": ["Advanced Micro Devices"],
+      "hops": 1,
+      "note": "A risk statement in dense prose, where the vector path usually does well."
+    },
+    {
+      "id": "q05",
+      "question": "Which products does Microsoft report under its cloud business?",
+      "expected_answer": "REPLACE: list the products from Microsoft's Item 1.",
+      "entities": ["Microsoft"],
+      "hops": 1,
+      "note": "A product list, to check whether the extraction kept products as nodes."
+    },
+    {
+      "id": "q06",
+      "question": "Did NVIDIA enter any material agreement in the period covered, and with whom?",
+      "expected_answer": "REPLACE: name the counterparty from NVIDIA's 8-K Item 1.01.",
+      "entities": ["NVIDIA"],
+      "hops": 2,
+      "note": "The 8-K case the corpus was chosen for. If no counterparty is named in the body, the honest expected answer is that the filing does not name one."
+    },
+    {
+      "id": "q07",
+      "question": "Which of the three companies names the other two in its annual report?",
+      "expected_answer": "REPLACE: name the filing and the two companies.",
+      "entities": ["Microsoft", "NVIDIA", "Advanced Micro Devices"],
+      "hops": 2,
+      "note": "A cross-company question that needs more than one document."
+    },
+    {
+      "id": "q08",
+      "question": "What did Microsoft report as revenue, and in which section?",
+      "expected_answer": "REPLACE: the figure and the Item it appears in.",
+      "entities": ["Microsoft"],
+      "hops": 1,
+      "note": "A number question. It tests whether the answer can be traced to one sentence, which is the citation check."
+    },
+    {
+      "id": "q09",
+      "question": "Which technology does AMD say it develops that NVIDIA also develops?",
+      "expected_answer": "REPLACE: name the technology and both filings.",
+      "entities": ["Advanced Micro Devices", "NVIDIA"],
+      "hops": 2,
+      "note": "A shared-technology question, the kind a knowledge graph should answer and a flat index usually cannot."
+    },
+    {
+      "id": "q10",
+      "question": "Does any filing in the corpus mention a company that is not one of the three?",
+      "expected_answer": "REPLACE: name one such company and the filing that mentions it.",
+      "entities": ["Microsoft", "NVIDIA", "Advanced Micro Devices"],
+      "hops": 1,
+      "note": "A question whose honest answer may be no. It checks that both paths can say they do not have enough evidence instead of inventing one."
+    }
+  ]
+}
