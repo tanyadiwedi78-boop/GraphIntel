@@ -33,7 +33,7 @@ from app.extraction.backend_config import (BackendConfigError, BackendPlan,
                                            load_backend_config)
 from app.extraction.backend_runner import BackendRunner
 from app.extraction.pacer import Pacer
-from app.extraction.pipeline import PROMPT_VERSION, validated_record
+from app.extraction.pipeline import PROMPT_VERSION, common_schema, validated_record
 from app.graph.ontology import Ontology, OntologyError, load_ontology
 from pipeline import cache, support
 
@@ -42,6 +42,7 @@ ONTOLOGY_PATH = support.REPO_ROOT / "configs" / "ontology.json"
 CHUNKS_PATH = support.DATA_DIR / "chunks" / "chunks_kept.jsonl"
 RECORDS_PATH = support.DATA_DIR / "extraction" / "records.jsonl"
 RUN_REPORT_PATH = support.DATA_DIR / "extraction" / "run_report.json"
+SMOKE_REPORT_PATH = support.DATA_DIR / "extraction" / "smoke_report.json"
 LOCAL_CACHE_PATH = support.DATA_DIR / "cache" / "local-cache.jsonl"
 REPORTS_ROOT = support.REPORTS_DIR / "extraction"
 PROMPT_SOURCE = "app/extraction/pipeline.py, build_prompt(), prompt version " + PROMPT_VERSION
@@ -73,8 +74,9 @@ class WaitedPacer:
 def parse_args(argv: List[str] = None) -> argparse.Namespace:
     """Three flags: how many chunks, chunks per request, and the cache backend."""
     parser = argparse.ArgumentParser(description="Extract entities and relationships from the chunks.")
-    parser.add_argument("--limit", type=int, default=0,
-                        help="send at most this many chunks (0 means every kept chunk)")
+    parser.add_argument("--chunks", type=int, default=0,
+                        help="send at most this many chunks (0 means every kept chunk); "
+                             "--chunks 20 is the documented smoke run")
     parser.add_argument("--batch-size", type=int, default=1,
                         help="chunks per request; 1 is one chunk per request")
     parser.add_argument("--local-cache", action="store_true",
@@ -456,6 +458,58 @@ def cache_findings(results: List[dict], plan: BackendPlan, backend: str) -> Dict
             "local_cache_file": support.repo_path(LOCAL_CACHE_PATH)}
 
 
+def type_closure(ontology: Ontology, schema: Dict[str, Any],
+                 schema_findings: Dict[str, Any]) -> Dict[str, Any]:
+    """Proof that the schema the model answers into allows only the ontology's own types."""
+    definitions = schema.get("$defs") or {}
+    entity_properties = definitions.get("EntityExtraction", {}).get("properties", {})
+    relation_properties = definitions.get("RelationshipExtraction", {}).get("properties", {})
+    entity_enum = entity_properties.get("entity_type", {}).get("enum") or []
+    relation_enum = relation_properties.get("relationship_type", {}).get("enum") or []
+    closed = (set(entity_enum) == set(ontology.entity_types)
+              and set(relation_enum) == set(ontology.relations))
+    out_of_set = 0
+    for row in schema_findings.get("by_problem") or []:
+        if "outside the fixed ontology" in row["problem"]:
+            out_of_set = out_of_set + row["count"]
+    return {"closed": closed,
+            "entity_types": list(entity_enum),
+            "relationship_types": list(relation_enum),
+            "enforced_by": "the JSON schema sent with every request and the local Pydantic "
+                           "contract, both built from configs/ontology.json",
+            "rejected_out_of_set_attempts": out_of_set,
+            "note": "an invented type fails validation and never becomes a node; stage 05 also "
+                    "maps near misses onto these labels and records every mapping"}
+
+
+def smoke_verdict(report: Dict[str, Any]) -> Dict[str, Any]:
+    """Whether the chunks that came back were clean enough to spend quota on the whole corpus."""
+    sent = report["chunks"]["selected"]
+    valid = report["chunks"]["accepted"]
+    schema_rate = report["schema_errors"]["schema_error_rate"]
+    tokens_in = 0
+    tokens_out = 0
+    for row in report["tokens"]["by_provider"]:
+        if isinstance(row["input_tokens"], int):
+            tokens_in = tokens_in + row["input_tokens"]
+        if isinstance(row["output_tokens"], int):
+            tokens_out = tokens_out + row["output_tokens"]
+    reasons = []
+    if valid < sent:
+        reasons.append(str(sent - valid) + " of " + str(sent) + " chunks produced no valid record")
+    if schema_rate != 0:
+        reasons.append("the schema error rate is " + str(schema_rate) + ", not zero")
+    if report["disabled_providers"]:
+        reasons.append("a provider was dropped during the run")
+    return {"chunks_sent": sent, "valid_records": valid,
+            "schema_error_rate": schema_rate,
+            "input_tokens": tokens_in, "output_tokens": tokens_out,
+            "tokens_total": tokens_in + tokens_out,
+            "safe_to_proceed": not reasons, "reasons_to_wait": reasons,
+            "basis": "measured from this smoke run only; a clean twenty says the schema holds, "
+                     "not that the extraction is accurate"}
+
+
 def provider_findings(plan: BackendPlan) -> Dict[str, Any]:
     """The chain in the order it is tried, and whether it can spend money."""
     rows = []
@@ -490,6 +544,7 @@ def build_report(summary: Dict[str, Any], folder: Path, plan: BackendPlan, chunk
                        "without_a_result": len(chunks) - len(records)},
             "outcomes": summary["outcomes"],
             "schema_errors": schema,
+            "type_closure": type_closure(ontology, common_schema(ontology), schema),
             "tokens": token_findings(summary, results),
             "rate_limits": rate_limit_findings(waits, summary, events),
             "providers": summary["providers"],
@@ -569,12 +624,33 @@ def print_report(report: Dict[str, Any]) -> None:
     print("  edge cases:")
     for row in report["edge_cases"]:
         print("    " + str(row["count"]).rjust(4) + "  " + row["case"])
+    closure = report["type_closure"]
+    support.show_row("closed entity types", str(closure["closed"]) + ": "
+                     + ", ".join(closure["entity_types"]))
+    support.show_row("out-of-set attempts rejected", closure["rejected_out_of_set_attempts"])
     support.show_row("report", support.repo_path(RUN_REPORT_PATH))
     support.show_row("records for the next stage", support.repo_path(RECORDS_PATH))
 
 
+def print_smoke(verdict: Dict[str, Any]) -> None:
+    """The smoke run's own answer: did the chunks come back clean, and may she proceed."""
+    support.show_step("04", "smoke run verdict")
+    support.show_row("chunks sent", verdict["chunks_sent"])
+    support.show_row("valid records", verdict["valid_records"])
+    support.show_row("schema error rate", verdict["schema_error_rate"])
+    support.show_row("tokens, input plus output", str(verdict["input_tokens"]) + " + "
+                     + str(verdict["output_tokens"]) + " = " + str(verdict["tokens_total"]))
+    if verdict["safe_to_proceed"]:
+        support.show_row("verdict", "clean: every chunk came back valid, proceed to the full corpus")
+        return
+    support.show_row("verdict", "do not spend the corpus yet")
+    for reason in verdict["reasons_to_wait"]:
+        print("    " + reason)
+
+
 async def amain(plan: BackendPlan, ontology: Ontology, chunks: List[dict], batch_size: int,
-                force_local: bool, companies: List[dict]) -> int:
+                force_local: bool, companies: List[dict],
+                smoke_requested: bool = False) -> int:
     """Open the cache, run the stage, and write its two outputs."""
     if force_local:
         store = cache.FileStore(LOCAL_CACHE_PATH)
@@ -595,6 +671,10 @@ async def amain(plan: BackendPlan, ontology: Ontology, chunks: List[dict], batch
         support.write_jsonl(RECORDS_PATH, records)
         support.write_json(RUN_REPORT_PATH, report)
         print_report(report)
+        if smoke_requested:
+            verdict = smoke_verdict(report)
+            support.write_json(SMOKE_REPORT_PATH, verdict)
+            print_smoke(verdict)
     finally:
         await store.aclose()
     return 0
@@ -614,7 +694,7 @@ def main(argv: List[str] = None) -> int:
         print("configs/backend.yaml has live_authorized: false.")
         print("Set it to true on run day, then run this stage again. No request is sent before that.")
         return 2
-    chunks = read_chunks(args.limit)
+    chunks = read_chunks(args.chunks)
     if len(chunks) > plan.chunk_count:
         print("Capping this run at chunk_count " + str(plan.chunk_count) + " of "
               + str(len(chunks)) + " chunks; the next run continues from the rest.")
@@ -626,7 +706,7 @@ def main(argv: List[str] = None) -> int:
           + "', providers: " + " then ".join(item.provider for item in plan.providers))
     print("Overrides for this pipeline: " + str(overrides))
     return asyncio.run(amain(plan, ontology, chunks, args.batch_size, args.local_cache,
-                             config["companies"]))
+                             config["companies"], args.chunks > 0))
 
 
 if __name__ == "__main__":

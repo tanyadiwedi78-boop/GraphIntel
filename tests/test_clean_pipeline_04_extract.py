@@ -125,6 +125,9 @@ def test_run_reports_outcomes_tokens_and_every_edge_case(tmp_path):
     for row in cases.values():
         assert row["outcome"]
     assert report["prompt"]["source"].startswith("app/extraction/pipeline.py")
+    assert report["type_closure"]["closed"] is True
+    assert "Company" in report["type_closure"]["entity_types"]
+    assert "COMPETES_WITH" in report["type_closure"]["relationship_types"]
     assert report["providers_configured"]["order"] == ["openrouter"]
     assert report["cache"]["backend"] == "redis"
     assert report["cache"]["hits"] == 0
@@ -207,6 +210,26 @@ def test_a_second_run_reuses_the_cache_and_sends_nothing(tmp_path):
     assert len(second_records) == 1
     assert second["tokens"]["this_run"]["requests"] == 0
     assert second["tokens"]["this_run"]["chunks_reused_from_cache"] == 1
+    asyncio.run(cache.aclose())
+
+
+def test_a_smoke_run_writes_its_own_verdict(tmp_path):
+    report, records, provider, cache = run_once(tmp_path)
+    verdict = stage.smoke_verdict(report)
+    assert verdict["chunks_sent"] == 1
+    assert verdict["valid_records"] == 1
+    assert verdict["schema_error_rate"] == 0
+    assert verdict["safe_to_proceed"] is True
+    assert verdict["tokens_total"] == 150
+    asyncio.run(cache.aclose())
+
+
+def test_a_smoke_run_with_a_failure_says_wait(tmp_path):
+    report, records, provider, cache = run_once(tmp_path, steps=[payload("chunk-1", empty=True)])
+    verdict = stage.smoke_verdict(report)
+    assert verdict["valid_records"] == 0
+    assert verdict["safe_to_proceed"] is False
+    assert verdict["reasons_to_wait"]
     asyncio.run(cache.aclose())
 
 

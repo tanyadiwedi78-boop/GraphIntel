@@ -10,11 +10,15 @@ cache, dead letters or labels.
 
 ## Run order
 
+Step one is the smoke run, so no quota is spent on the corpus before the schema
+is proven on twenty chunks:
+
 ```
 python pipeline/01_fetch_filings.py
 python pipeline/02_chunk_filings.py
 python pipeline/03_filter_boilerplate.py
-python pipeline/04_extract.py
+python pipeline/04_extract.py --chunks 20     # the smoke run
+python pipeline/04_extract.py                 # only if the smoke run says clean
 python pipeline/05_verify_extraction.py
 python pipeline/06_resolve_entities.py
 python pipeline/07_build_graph.py
@@ -33,6 +37,13 @@ Before stage 04, three things:
 - `live_authorized: true` in `configs/backend.yaml`. The pipeline never flips that
   flag itself; stage 04 refuses to send anything while it is false.
 
+The smoke run writes `extraction/smoke_report.json` and prints a verdict: how
+many chunks came back with a valid record, the schema error rate, the tokens it
+cost, and whether it is safe to proceed. It refuses to call a run clean if any
+chunk produced no record, the schema error rate is above zero, or a provider was
+dropped. Twenty valid records prove the schema holds; they do not prove the
+extraction is accurate, which is stage 08's job.
+
 Stages 05 to 08 need no Redis and no key: they read the files stage 04 wrote.
 
 ## What each stage does
@@ -42,7 +53,7 @@ Stages 05 to 08 need no Redis and no key: they read the files stage 04 wrote.
 | `01_fetch_filings.py` | `pipeline/corpus.json` | `data/clean_pipeline/corpus_manifest.json`, the filings | `app/corpus/edgar.py` |
 | `02_chunk_filings.py` | the manifest, the filings | `data/clean_pipeline/chunks/chunks.jsonl` | `app/corpus/filling_parser.py`, `app/corpus/chunking.py` |
 | `03_filter_boilerplate.py` | the chunks | `chunks_kept.jsonl`, `chunks_dropped.jsonl`, `filter_report.json` | nothing: new rules, one per furniture kind |
-| `04_extract.py` | the kept chunks, `configs/backend.yaml` | `extraction/records.jsonl`, `run_report.json`, the run folder | `app/extraction/backend_runner.py` and everything it already uses |
+| `04_extract.py` | the kept chunks, `configs/backend.yaml` | `extraction/records.jsonl`, `run_report.json`, `smoke_report.json` with `--chunks`, the run folder | `app/extraction/backend_runner.py` and everything it already uses |
 | `05_verify_extraction.py` | records, kept chunks | `extraction/verified.jsonl`, `verification_report.json` | `app/extraction/contracts.py` (squashing) |
 | `06_resolve_entities.py` | verified records | `graph/entities.json` | `app/graph/construction.py` (`resolve`) |
 | `07_build_graph.py` | entities, verified records | `graph/nodes.json`, `edges.json`, and `neo4j_plan.json` from a review file | `app/graph/construction.py` (`graph_plan`) |
@@ -106,6 +117,22 @@ page number is never dropped. On the 2026-12-13 corpus the filter dropped 77 of
 472 chunks and about 40,000 of 285,000 estimated tokens, mostly the exhibits
 section. `filter_report.json` lists every dropped chunk with its reason, and the
 empty rate in stage 08 shows what the filter missed.
+
+## Closed entity and relationship types
+
+The model cannot invent a type. `entity_type` and `relationship_type` are Literal
+enums in the JSON schema sent with every request and in the local Pydantic
+contract, both built from `configs/ontology.json`, so an answer carrying "Firm"
+or "SUPPLIES" fails validation instead of becoming a node. The run report proves
+it in `type_closure`: the closed set it actually sent, whether it matches the
+ontology, and how many attempts were rejected for a type outside it.
+
+`pipeline/types_closed.py` is the second line of defence, applied in stage 05: a
+near-miss label ("firm", "organisation", "sector", "competes with") is mapped onto
+the canonical label, every mapping is recorded with its chunk, and a label with
+no canonical match ("person", "individual") is refused so the record is held back
+from the graph. `verification_report.json` reports the mapping count per run and
+lists each mapping it made.
 
 ## Extraction, and the metadata on every record
 
@@ -273,6 +300,7 @@ data/clean_pipeline/cache/local-cache.jsonl   used only when Redis is absent
 data/clean_pipeline/extraction/records.jsonl  every saved result, accepted or empty
 data/clean_pipeline/extraction/verified.jsonl records with the verification block
 data/clean_pipeline/extraction/run_report.json
+data/clean_pipeline/extraction/smoke_report.json    the smoke run's verdict
 data/clean_pipeline/graph/                    entities, nodes, edges, plan
 reports/clean_pipeline/extraction/backend-<id>/  the runner's own run folder
 reports/clean_pipeline/eval_report.json|.md

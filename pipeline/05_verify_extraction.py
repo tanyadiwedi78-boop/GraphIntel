@@ -27,8 +27,10 @@ from typing import Any, Dict, List, Tuple
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app.extraction.contracts import squash_spaces
-from pipeline import support
+from app.graph.ontology import OntologyError, load_ontology
+from pipeline import support, types_closed
 
+ONTOLOGY_PATH = support.REPO_ROOT / "configs" / "ontology.json"
 CHUNKS_PATH = support.DATA_DIR / "chunks" / "chunks_kept.jsonl"
 RECORDS_PATH = support.DATA_DIR / "extraction" / "records.jsonl"
 VERIFIED_PATH = support.DATA_DIR / "extraction" / "verified.jsonl"
@@ -44,6 +46,7 @@ REASON_ENDPOINT = "relationship endpoint is not in this chunk's entity list"
 REASON_EMPTY = "a required string is empty"
 REASON_CONFIDENCE = "confidence is outside 0 to 1"
 REASON_CHUNK_ID = "source chunk id does not match the chunk"
+REASON_TYPE = "a type has no canonical match in the closed set"
 
 
 def parse_args(argv: List[str] = None) -> argparse.Namespace:
@@ -130,25 +133,31 @@ def check_relationships(record: Dict[str, Any], source: str) -> List[str]:
     return problems
 
 
-def verify_record(record: Dict[str, Any], chunk_text: str) -> Dict[str, Any]:
+def verify_record(record: Dict[str, Any], chunk_text: str, ontology: Any) -> Dict[str, Any]:
     """The verification block for one record: whether it passed, and every reason it did not."""
     source = squash_spaces(chunk_text)
     problems = check_entities(record, source) + check_relationships(record, source)
+    types = types_closed.normalize_record_types(record, ontology)
+    if not types["passed"]:
+        problems.append(REASON_TYPE)
     return {"passed": not problems, "problems": problems,
+            "type_mappings": types["mappings"],
             "checks": ["verbatim quote", "name in evidence", "endpoint in entity list",
-                       "no empty required string", "confidence in range", "chunk id matches"]}
+                       "no empty required string", "confidence in range", "chunk id matches",
+                       "type is in the closed set"]}
 
 
-def verify_all(records: List[dict], chunks_by_id: Dict[str, dict]) -> List[dict]:
+def verify_all(records: List[dict], chunks_by_id: Dict[str, dict], ontology: Any) -> List[dict]:
     """Every record with its verification block; a record whose chunk is missing cannot pass."""
     verified: List[dict] = []
     for record in records:
         chunk = chunks_by_id.get(record["chunk_id"])
         if chunk is None:
-            block = {"passed": False, "problems": ["the chunk this record came from is not in the corpus"],
+            block = {"passed": False, "type_mappings": [],
+                     "problems": ["the chunk this record came from is not in the corpus"],
                      "checks": []}
         else:
-            block = verify_record(record, chunk["text"])
+            block = verify_record(record, chunk["text"], ontology)
         row = dict(record)
         row["verification"] = block
         verified.append(row)
@@ -159,8 +168,14 @@ def build_report(verified: List[dict], chunks: List[dict]) -> Dict[str, Any]:
     """How many records passed, how many failed, and the count per reason."""
     counts: Dict[str, int] = {}
     failed_chunks: List[str] = []
+    mappings: Dict[str, int] = {}
+    mapping_rows: List[Dict[str, Any]] = []
     passed = 0
     for row in verified:
+        for mapping in row["verification"].get("type_mappings") or []:
+            key = str(mapping["from"]) + " -> " + str(mapping["to"])
+            mappings[key] = mappings.get(key, 0) + 1
+            mapping_rows.append(dict(mapping, chunk_id=row["chunk_id"]))
         if row["verification"]["passed"]:
             passed = passed + 1
             continue
@@ -178,6 +193,10 @@ def build_report(verified: List[dict], chunks: List[dict]) -> Dict[str, Any]:
             "chunks_without_a_record": len(chunks) - len(verified),
             "failed_chunk_ids": failed_chunks,
             "by_reason": rows,
+            "type_mappings": {"count": len(mapping_rows),
+                              "by_mapping": [{"mapping": key, "count": mappings[key]}
+                                             for key in sorted(mappings)],
+                              "detail": mapping_rows},
             "policy": "a failing record stays in the file with its reasons and is not passed to "
                       "the graph stages; nothing is deleted and no request is sent",
             "note": "four of the six checks are also enforced by the tested contract during "
@@ -200,6 +219,9 @@ def print_report(report: Dict[str, Any], show: int) -> None:
     support.show_row("chunks with no record at all", report["chunks_without_a_record"])
     for row in report["by_reason"]:
         print("    " + str(row["count"]).rjust(4) + "  " + row["reason"])
+    support.show_row("type mappings applied", report["type_mappings"]["count"])
+    for row in report["type_mappings"]["by_mapping"]:
+        print("    " + str(row["count"]).rjust(4) + "  " + row["mapping"])
     if report["failed_chunk_ids"]:
         print("  failing chunks, first " + str(show) + ":")
         for chunk_id in report["failed_chunk_ids"][:show]:
@@ -214,10 +236,15 @@ def main(argv: List[str] = None) -> int:
     support.require_file(CHUNKS_PATH, "python pipeline/03_filter_boilerplate.py")
     records = support.read_jsonl(RECORDS_PATH)
     chunks = support.read_jsonl(CHUNKS_PATH)
+    try:
+        ontology = load_ontology(ONTOLOGY_PATH)
+    except OntologyError as error:
+        print("Ontology problem: " + str(error))
+        return 1
     chunks_by_id: Dict[str, dict] = {}
     for chunk in chunks:
         chunks_by_id[chunk["chunk_id"]] = chunk
-    verified = verify_all(records, chunks_by_id)
+    verified = verify_all(records, chunks_by_id, ontology)
     report = build_report(verified, chunks)
     support.write_jsonl(VERIFIED_PATH, verified)
     support.write_json(REPORT_PATH, report)
