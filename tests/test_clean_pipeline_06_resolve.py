@@ -1,11 +1,11 @@
-"""Offline tests for stage 04: grouping mentions into proposed entities."""
+"""Offline tests for stage 06: grouping mentions into proposed entities."""
 from __future__ import annotations
 
 from app.evaluation.extraction_benchmark import identity
 from pipeline import support
 from tests.pipeline_stage_loader import load_stage
 
-stage = load_stage("04_resolve_entities.py")
+stage = load_stage("06_resolve_entities.py")
 
 
 def entity(name: str, entity_type: str = "Company", aliases: list = None) -> dict:
@@ -17,7 +17,8 @@ def entity(name: str, entity_type: str = "Company", aliases: list = None) -> dic
 def record(chunk_id: str, entities: list, relationships: list = None) -> dict:
     return {"chunk_id": chunk_id, "source_hash": identity("text of " + chunk_id),
             "accepted": True, "empty": False, "entities": entities,
-            "relationships": relationships or []}
+            "relationships": relationships or [],
+            "verification": {"passed": True, "problems": []}}
 
 
 def test_one_node_for_the_same_name_and_type_in_two_chunks():
@@ -45,7 +46,7 @@ def test_a_rejected_record_contributes_no_mention():
     rejected["accepted"] = False
     output = stage.build_output([rejected])
     assert output["counts"]["mentions"] == 0
-    assert output["counts"]["records_accepted"] == 0
+    assert output["counts"]["records_usable"] == 0
 
 
 def test_aliases_and_descriptions_are_kept_on_the_node():
@@ -71,6 +72,14 @@ def test_top_nodes_lists_the_most_mentioned_first():
     output = stage.build_output(records)
     top = stage.top_nodes(output["nodes"], 2)
     assert top[0]["name"] == "Acme Corp"
+
+
+def test_a_record_that_failed_verification_contributes_no_mention():
+    failed = record("chunk-1", [entity("Acme Corp")])
+    failed["verification"] = {"passed": False, "problems": ["evidence is not a verbatim quote"]}
+    output = stage.build_output([failed])
+    assert output["counts"]["mentions"] == 0
+    assert output["counts"]["records_excluded_by_verification"] == 1
 
 
 def test_main_writes_the_entities_file(tmp_path, monkeypatch):

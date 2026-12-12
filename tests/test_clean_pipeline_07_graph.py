@@ -1,4 +1,4 @@
-"""Offline tests for stage 05: the graph document and the reviewed Neo4j plan."""
+"""Offline tests for stage 07: the graph document and the reviewed Neo4j plan."""
 from __future__ import annotations
 
 import json
@@ -7,8 +7,8 @@ from app.evaluation.extraction_benchmark import identity
 from pipeline import support
 from tests.pipeline_stage_loader import load_stage
 
-stage = load_stage("05_build_graph.py")
-resolve_stage = load_stage("04_resolve_entities.py")
+stage = load_stage("07_build_graph.py")
+resolve_stage = load_stage("06_resolve_entities.py")
 
 COMPANIES = [{"name": "Microsoft", "ticker": "MSFT", "aliases": ["Microsoft Corporation"]},
              {"name": "NVIDIA", "ticker": "NVDA", "aliases": []},
@@ -29,8 +29,9 @@ def edge(source: str, target: str, chunk_id: str, relation: str = "COMPETES_WITH
 def record(chunk_id: str, entities: list, relationships: list) -> dict:
     return {"chunk_id": chunk_id, "source_hash": identity("text of " + chunk_id),
             "accepted": True, "empty": False, "entities": entities,
-            "relationships": relationships, "ticker": "MSFT", "form": "10-K",
-            "accession": "0000000001-26-000001", "filed": "2026-01-02"}
+            "relationships": relationships, "company": "MSFT", "form": "10-K",
+            "accession": "0000000001-26-000001", "filed": "2026-01-02",
+            "verification": {"passed": True, "problems": []}}
 
 
 def two_chunk_records() -> list:
@@ -55,7 +56,7 @@ def test_edges_keep_their_citation_and_filing():
     first = edges[0]
     assert first["source_chunk_id"] == "chunk-1"
     assert first["evidence"] == "quoted text"
-    assert first["ticker"] == "MSFT"
+    assert first["company"] == "MSFT"
     assert first["relationship_type"] == "COMPETES_WITH"
     assert first["source_id"] != first["target_id"]
 

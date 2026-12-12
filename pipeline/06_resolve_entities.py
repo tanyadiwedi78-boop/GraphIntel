@@ -1,4 +1,4 @@
-"""Stage 04: resolve source-local mentions into the entities the graph will hold.
+"""Stage 06: resolve source-local mentions into the entities the graph will hold.
 
 Reuses the tested resolution code in app/graph/construction.py: every mention
 stays bound to its chunk and hash, and nothing is merged by similarity. This
@@ -6,7 +6,10 @@ stage adds the step a small corpus needs to be readable: mentions that share a
 normalized name and an entity type become one proposed node, and every group
 keeps the mention list it was built from, so a reader can check the grouping.
 
-Run:  python pipeline/04_resolve_entities.py
+Only records that passed stage 05 are resolved: an extraction whose quote or
+name could not be found in its own source never becomes a node.
+
+Run:  python pipeline/06_resolve_entities.py
 """
 from __future__ import annotations
 
@@ -21,7 +24,7 @@ from app.evaluation.extraction_benchmark import identity
 from app.graph.construction import normalized, resolve
 from pipeline import support
 
-RECORDS_PATH = support.DATA_DIR / "extraction" / "records.jsonl"
+RECORDS_PATH = support.DATA_DIR / "extraction" / "verified.jsonl"
 ENTITIES_PATH = support.DATA_DIR / "graph" / "entities.json"
 
 RESOLUTION_POLICY = ("mentions are grouped into one proposed node when the normalized name and the "
@@ -39,13 +42,17 @@ def parse_args(argv: List[str] = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def accepted_records(records: List[dict]) -> List[dict]:
-    """Only records the contract accepted; a rejected answer contributes no mention."""
-    accepted = []
+def usable_records(records: List[dict]) -> List[dict]:
+    """Records that were accepted and passed verification; anything else contributes no mention."""
+    usable = []
     for record in records:
-        if record["accepted"]:
-            accepted.append(record)
-    return accepted
+        if not record["accepted"]:
+            continue
+        verification = record.get("verification") or {}
+        if verification.get("passed") is not True:
+            continue
+        usable.append(record)
+    return usable
 
 
 def mention_chunks(records: List[dict]) -> Dict[str, str]:
@@ -119,20 +126,21 @@ def node_order(node: Dict[str, Any]) -> Tuple[int, str]:
 
 def build_output(records: List[dict]) -> Dict[str, Any]:
     """The resolution result for one corpus: mentions, proposed nodes and the candidates."""
-    accepted = accepted_records(records)
-    resolved = resolve(accepted)
-    chunks_of = mention_chunks(accepted)
+    usable = usable_records(records)
+    resolved = resolve(usable)
+    chunks_of = mention_chunks(usable)
     mentions = []
     for mention in resolved["mentions"]:
         mentions.append(dict(mention, chunk_id=chunks_of.get(mention["mention_id"])))
     nodes = proposed_nodes(mentions)
-    counts = {"records_with_a_result": len(records), "records_accepted": len(accepted),
+    counts = {"records_with_a_result": len(records), "records_usable": len(usable),
+              "records_excluded_by_verification": len(records) - len(usable),
               "mentions": len(mentions), "proposed_nodes": len(nodes),
               "mentions_grouped_into_a_node": len(mentions) - len(nodes),
               "resolution_candidates": len(resolved["resolution_candidates"]),
               "resolved_edges": len(resolved["relationships"]),
               "nodes_by_type": type_counts(nodes)}
-    return {"stage": "04_resolve_entities", "policy": RESOLUTION_POLICY,
+    return {"stage": "06_resolve_entities", "policy": RESOLUTION_POLICY,
             "embedding_step": EMBEDDING_NOTE, "counts": counts, "nodes": nodes,
             "mentions": mentions,
             "resolution_candidates": resolved["resolution_candidates"]}
@@ -140,10 +148,11 @@ def build_output(records: List[dict]) -> Dict[str, Any]:
 
 def print_output(output: Dict[str, Any], top: int) -> None:
     """The counts, then the nodes that hold the most mentions."""
-    support.show_step("04", "entity resolution")
+    support.show_step("06", "entity resolution")
     counts = output["counts"]
-    support.show_row("records accepted", str(counts["records_accepted"]) + " of "
+    support.show_row("records usable", str(counts["records_usable"]) + " of "
                      + str(counts["records_with_a_result"]))
+    support.show_row("records excluded by verification", counts["records_excluded_by_verification"])
     support.show_row("mentions", counts["mentions"])
     support.show_row("proposed nodes", counts["proposed_nodes"])
     support.show_row("mentions grouped into a node", counts["mentions_grouped_into_a_node"])
@@ -158,11 +167,11 @@ def print_output(output: Dict[str, Any], top: int) -> None:
 
 def main(argv: List[str] = None) -> int:
     args = parse_args(argv)
-    support.require_file(RECORDS_PATH, "python pipeline/03_extract.py")
+    support.require_file(RECORDS_PATH, "python pipeline/05_verify_extraction.py")
     records = support.read_jsonl(RECORDS_PATH)
     if not records:
-        print("records.jsonl holds no saved result, so there is nothing to resolve.")
-        print("Run python pipeline/03_extract.py first.")
+        print("verified.jsonl holds no record, so there is nothing to resolve.")
+        print("Run python pipeline/04_extract.py, then python pipeline/05_verify_extraction.py.")
         return 1
     output = build_output(records)
     support.write_json(ENTITIES_PATH, output)

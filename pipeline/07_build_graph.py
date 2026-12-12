@@ -1,17 +1,17 @@
-"""Stage 05: build the graph: nodes, edges with their citation, and the Neo4j plan.
+"""Stage 07: build the graph: nodes, edges with their citation, and the Neo4j plan.
 
 The graph document is written every run, because it is what a reader can check:
 one node per proposed entity, one edge per extracted relationship, each edge
-carrying its chunk id, its verbatim evidence and the filing it came from.
+carrying its chunk id, its verbatim evidence, the filing it came from and the
+run that produced it, so any node can be traced back to its sentence.
 
-The Neo4j plan is written only from a review file. app/graph/construction.py
-refuses to build write statements for an entity or an edge that no person has
-marked as supported by its source, and that refusal is kept here rather than
-worked around: an unreviewed graph write is exactly the mistake the check exists
-to stop.
+Only records that passed stage 05 are used. The Neo4j plan is written only from
+a review file: app/graph/construction.py refuses to build write statements for
+an entity or an edge that no person has marked as supported by its source, and
+that refusal is kept here rather than worked around.
 
-Run:  python pipeline/05_build_graph.py
-      python pipeline/05_build_graph.py --evidence-reviews reviews/graph-reviews.json
+Run:  python pipeline/07_build_graph.py
+      python pipeline/07_build_graph.py --evidence-reviews reviews/graph-reviews.json
 """
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ from app.evaluation.extraction_benchmark import identity
 from app.graph.construction import graph_plan
 from pipeline import support
 
-RECORDS_PATH = support.DATA_DIR / "extraction" / "records.jsonl"
+RECORDS_PATH = support.DATA_DIR / "extraction" / "verified.jsonl"
 ENTITIES_PATH = support.DATA_DIR / "graph" / "entities.json"
 NODES_PATH = support.DATA_DIR / "graph" / "nodes.json"
 EDGES_PATH = support.DATA_DIR / "graph" / "edges.json"
@@ -45,8 +45,21 @@ def parse_args(argv: List[str] = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def usable_records(records: List[dict]) -> List[dict]:
+    """Records that were accepted and passed verification."""
+    usable = []
+    for record in records:
+        if not record["accepted"]:
+            continue
+        verification = record.get("verification") or {}
+        if verification.get("passed") is not True:
+            continue
+        usable.append(record)
+    return usable
+
+
 def node_by_mention(nodes: List[dict]) -> Dict[str, str]:
-    """mention id -> node id, from the grouping stage 04 wrote."""
+    """mention id -> node id, from the grouping stage 06 wrote."""
     lookup: Dict[str, str] = {}
     for node in nodes:
         for mention_id in node["mention_ids"]:
@@ -82,8 +95,13 @@ def build_edges(records: List[dict], endpoints: Dict[Tuple[str, str], str]) -> L
                           "source_chunk_id": record["chunk_id"],
                           "evidence": edge["evidence"],
                           "confidence": edge.get("confidence"),
-                          "ticker": record.get("ticker"), "form": record.get("form"),
-                          "accession": record.get("accession"), "filed": record.get("filed")})
+                          "company": record.get("company"), "form": record.get("form"),
+                          "period": record.get("period"), "section": record.get("section"),
+                          "accession": record.get("accession"), "filed": record.get("filed"),
+                          "provider": record.get("provider"),
+                          "served_model": record.get("served_model"),
+                          "run_id": record.get("run_id"),
+                          "extracted_at": record.get("extracted_at")})
     return edges
 
 
@@ -180,7 +198,7 @@ def write_plan(records: List[dict], review_path: str) -> Dict[str, Any]:
 
 def print_output(counts: Dict[str, Any], plan: Dict[str, Any]) -> None:
     """Graph size, edge types and the cross-company edges, then the plan status."""
-    support.show_step("05", "graph")
+    support.show_step("07", "graph")
     support.show_row("nodes", counts["nodes"])
     support.show_row("edges", counts["edges"])
     support.show_row("edges by type", counts["edges_by_type"])
@@ -197,10 +215,10 @@ def print_output(counts: Dict[str, Any], plan: Dict[str, Any]) -> None:
 
 def main(argv: List[str] = None) -> int:
     args = parse_args(argv)
-    support.require_file(ENTITIES_PATH, "python pipeline/04_resolve_entities.py")
-    support.require_file(RECORDS_PATH, "python pipeline/03_extract.py")
+    support.require_file(ENTITIES_PATH, "python pipeline/06_resolve_entities.py")
+    support.require_file(RECORDS_PATH, "python pipeline/05_verify_extraction.py")
     entities = support.read_json(ENTITIES_PATH)
-    records = support.read_jsonl(RECORDS_PATH)
+    records = usable_records(support.read_jsonl(RECORDS_PATH))
     config = support.read_json(support.CORPUS_CONFIG)
     nodes = entities["nodes"]
     endpoints = node_of_name(entities["mentions"], node_by_mention(nodes))

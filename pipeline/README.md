@@ -1,8 +1,8 @@
 # The clean numbered pipeline
 
-One readable top-to-bottom sequence: pick the corpus, chunk it, extract, resolve
-entities, build the graph, score it. Each stage is one numbered file in this
-folder and runs on its own.
+One readable top-to-bottom sequence: pick the corpus, chunk it, drop the
+boilerplate, extract, verify, resolve entities, build the graph, score it. Each
+stage is one numbered file in this folder and runs on its own.
 
 This folder is new code beside the existing pipeline. Nothing in `app/`,
 `scripts/` or `configs/` was changed, and no stage reads an older run's results,
@@ -13,23 +13,27 @@ cache, dead letters or labels.
 ```
 python pipeline/01_fetch_filings.py
 python pipeline/02_chunk_filings.py
-python pipeline/03_extract.py
-python pipeline/04_resolve_entities.py
-python pipeline/05_build_graph.py
-python pipeline/06_evaluate.py
+python pipeline/03_filter_boilerplate.py
+python pipeline/04_extract.py
+python pipeline/05_verify_extraction.py
+python pipeline/06_resolve_entities.py
+python pipeline/07_build_graph.py
+python pipeline/08_evaluate.py
 ```
 
 Before stage 01, put `EDGAR_USER_AGENT=Your Name your@email` in `.env`; SEC asks
 every client to identify itself.
 
-Before stage 03, three things:
+Before stage 04, three things:
 
 - `.env` holds the provider keys the branch already uses.
-- Redis is running (Windows: Memurai, or Redis inside WSL).
-- `live_authorized: true` in `configs/backend.yaml`. The pipeline never flips
-  that flag itself; stage 03 refuses to send anything while it is false.
+- Redis is running (Windows: Memurai, or Redis inside WSL). Without it stage 04
+  falls back to `data/clean_pipeline/cache/local-cache.jsonl` and says so; locks,
+  counters and the breaker then live in that one process.
+- `live_authorized: true` in `configs/backend.yaml`. The pipeline never flips that
+  flag itself; stage 04 refuses to send anything while it is false.
 
-Stages 04 to 06 need no Redis and no key: they read the files stage 03 wrote.
+Stages 05 to 08 need no Redis and no key: they read the files stage 04 wrote.
 
 ## What each stage does
 
@@ -37,12 +41,15 @@ Stages 04 to 06 need no Redis and no key: they read the files stage 03 wrote.
 | --- | --- | --- | --- |
 | `01_fetch_filings.py` | `pipeline/corpus.json` | `data/clean_pipeline/corpus_manifest.json`, the filings | `app/corpus/edgar.py` |
 | `02_chunk_filings.py` | the manifest, the filings | `data/clean_pipeline/chunks/chunks.jsonl` | `app/corpus/filling_parser.py`, `app/corpus/chunking.py` |
-| `03_extract.py` | the chunks, `configs/backend.yaml` | `data/clean_pipeline/extraction/records.jsonl`, `run_report.json`, the run folder | `app/extraction/backend_runner.py` and everything it already uses |
-| `04_resolve_entities.py` | records | `data/clean_pipeline/graph/entities.json` | `app/graph/construction.py` (`resolve`) |
-| `05_build_graph.py` | entities, records | `data/clean_pipeline/graph/nodes.json`, `edges.json`, and `neo4j_plan.json` when a review file is given | `app/graph/construction.py` (`graph_plan`) |
-| `06_evaluate.py` | chunks, records, optional labels | `reports/clean_pipeline/eval_report.json` and `eval_report.md` | `app/evaluation/extraction_benchmark.py` |
+| `03_filter_boilerplate.py` | the chunks | `chunks_kept.jsonl`, `chunks_dropped.jsonl`, `filter_report.json` | nothing: new rules, one per furniture kind |
+| `04_extract.py` | the kept chunks, `configs/backend.yaml` | `extraction/records.jsonl`, `run_report.json`, the run folder | `app/extraction/backend_runner.py` and everything it already uses |
+| `05_verify_extraction.py` | records, kept chunks | `extraction/verified.jsonl`, `verification_report.json` | `app/extraction/contracts.py` (squashing) |
+| `06_resolve_entities.py` | verified records | `graph/entities.json` | `app/graph/construction.py` (`resolve`) |
+| `07_build_graph.py` | entities, verified records | `graph/nodes.json`, `edges.json`, and `neo4j_plan.json` from a review file | `app/graph/construction.py` (`graph_plan`) |
+| `08_evaluate.py` | kept chunks, verified records, the run reports | `reports/clean_pipeline/eval_report.json` and `.md` | `app/evaluation/extraction_benchmark.py` |
 
-`pipeline/support.py` holds the paths and the JSON helpers the stages share.
+`pipeline/support.py` holds the paths and the JSON helpers the stages share, and
+`pipeline/cache.py` holds the cache key and the local store.
 
 ## The corpus, and why it is this corpus
 
@@ -65,9 +72,9 @@ Three honest limits, written down because they shape the result:
   agreement itself usually sits in an exhibit, so a counterparty reaches the
   corpus only when the 8-K body names it.
 - **Microsoft filed no 8-K with Item 1.01 inside the recent submissions window**
-  when this corpus was planned (checked 2026-12-13). Its 8-Ks therefore fall
-  back to the most recent filings of any item type, and stage 01 records which
-  rule chose every filing in the manifest.
+  when this corpus was planned (checked 2026-12-13). Its 8-Ks therefore fall back
+  to the most recent filings of any item type, and stage 01 records which rule
+  chose every filing in the manifest.
 
 Selection rules, all in `pipeline/corpus.json`: the latest 10-K per company; 8-K
 candidates whose reported items include 1.01, then the most recent others, filed
@@ -80,9 +87,76 @@ about 285,000 estimated tokens. In that build none of the chosen 8-Ks named
 another company in the set; the three 10-Ks each named the other two, in their
 competitor lists.
 
+## The boilerplate filter
+
+Stage 03 keeps a chunk only when it holds something to extract. Six rules, first
+match wins, each recorded per chunk with its reason:
+
+| rule | what it matches |
+| --- | --- |
+| table of contents | a chunk whose words mostly sit on dotted leaders, page numbers or the words "table of contents" |
+| exhibit index | the Item 15 exhibits and schedules section, or a table of exhibit numbers and descriptions |
+| signature page | a short chunk whose content is the signature block |
+| forward-looking statements | the safe-harbor paragraph, when it states no figures of its own |
+| cover page | the commission's address block or the file number |
+| page furniture | a heading with nothing under it, such as an item marked "Not Applicable" |
+
+The share is measured in words, not lines, so a real paragraph printed beside a
+page number is never dropped. On the 2026-12-13 corpus the filter dropped 77 of
+472 chunks and about 40,000 of 285,000 estimated tokens, mostly the exhibits
+section. `filter_report.json` lists every dropped chunk with its reason, and the
+empty rate in stage 08 shows what the filter missed.
+
+## Extraction, and the metadata on every record
+
+Stage 04 sends the provider chain in the configured order, Gemini then OpenRouter
+then Groq, free-tier ids only (`allow_paid: false` in `configs/backend.yaml`, and
+the runner's preflight rejects a paid OpenRouter model).
+
+Every record in `records.jsonl` carries the trace: company and company name,
+filing type, fiscal period, section, source chunk id, provider, requested model,
+served model, input tokens, output tokens, latency, the run id, the cache key and
+an extraction timestamp. Stage 07 copies the filing and run fields onto every
+edge, so a node or an edge can be traced back to its sentence and its run.
+
+The timestamp is the moment this run's results were read back from the cache, not
+the millisecond of each request: the tested runner does not stamp each call, and
+this pipeline does not edit it. That makes `extracted_at` accurate to the run.
+
+## The cache
+
+The key names three things: the chunk text, the prompt version and the model ids.
+`pipeline/cache.py` computes the SHA-256 of those three, and the prefix the
+runner keys everything under carries the prompt version and a fingerprint of the
+whole provider chain. Change the prompt or the model and the prefix changes, so
+an old answer cannot be read back as if it were current.
+
+Redis is the first choice. When it is unreachable, `FileStore` answers the same
+calls and appends every saved result to `data/clean_pipeline/cache/local-cache.jsonl`,
+so the run finishes and a later run reuses those answers. Hits and misses are
+reported for every run.
+
+## Verification
+
+Stage 05 checks each extraction against its own source, and counts failures by
+reason:
+
+1. the evidence quote appears verbatim in the chunk
+2. every entity name appears in its own evidence
+3. every relationship endpoint exists in that chunk's entity list
+4. no required string is empty
+5. confidence is a number between 0 and 1
+6. the source chunk id matches the chunk
+
+Four of the six are also enforced by the tested contract during extraction, so
+they can trigger the one repair attempt there. The name-in-evidence check runs
+here, after the fact, because wiring it into the runner would mean editing that
+tested file; a record that fails stays in the file with its reasons and is not
+passed to the graph stages.
+
 ## The prompt
 
-Stage 03 sends the prompt the tested backend already sends:
+Stage 04 sends the prompt the tested backend already sends:
 `app/extraction/pipeline.py`, `PROMPT_VERSION = 'expanded-source-v3'`, the
 `PROMPT_RULES_V3` rule block, assembled by `build_prompt()`, with the one-line
 section header when `section_aware` is true. The run report records that source
@@ -97,37 +171,37 @@ a decision to make on purpose rather than by accident:
 - it is wired to the golden-20 evaluation client (`app/extraction/golden_openrouter.py`),
   which has no cache, no fallback and no rate limiting;
 - its framing says 10-K, while this corpus also holds 8-Ks;
-- its worked examples add prompt tokens to every request, which matters on a
-  free tier with a small per-minute token cap.
+- its worked examples add prompt tokens to every request, which matters on a free
+  tier with a small per-minute token cap.
 
-Using it in stage 03 means changing `backend_runner.py` to accept a prompt
+Using it in stage 04 means changing `backend_runner.py` to accept a prompt
 builder. That file is tested and this pipeline was told not to edit it, so the
 choice stays open rather than being made silently.
 
 ## No dependence on older results
 
-- The cache prefix is `cleanpipe`, from `pipeline/corpus.json`. Every Redis key
-  this pipeline owns (cache, locks, counters, daily caps, dead-letter queue) sits
-  under that prefix.
+- The cache prefix is derived from `cleanpipe`, the prompt version and the model
+  chain. Every Redis key this pipeline owns (cache, locks, counters, daily caps,
+  dead-letter queue) sits under that prefix.
 - `labels_path` is forced to `None`, so no older label file is read.
 - Output goes only to `data/clean_pipeline/` and `reports/clean_pipeline/`.
 
 ## What each run reports
 
-Stage 03 writes `run_report.json` next to the run folder. The four things the
-pipeline has to make visible are all in it:
+Stage 04 writes `run_report.json` next to the run folder. The things the pipeline
+has to make visible are all in it:
 
 **Schema errors.** Every rejected answer is counted by reason, with the chunk id
 kept in the run folder's `raw-failures.jsonl`. The reasons are re-derived offline
 from the saved raw answer, so no extra request is spent. The report carries
-`attempts`, `schema_error_attempts`, `schema_error_rate`,
-`chunks_with_a_schema_error`, `chunks_repaired_after_one_retry`, `repair_rate`
-and `by_problem`. The repair attempt is the tested one: the same prompt plus the
-validation message, once per provider.
+`attempts`, `failed_attempts`, `schema_error_attempts`, `schema_error_rate`,
+`chunks_with_a_schema_error`, `chunks_repaired_after_one_retry`, `repair_rate`,
+`chunk_ids` and `by_problem`. The repair attempt is the tested one: the same
+prompt plus the validation message, once per provider.
 
 **Tokens.** `by_provider` gives input and output separately, per provider, with
-the average per call. `by_stage` says which stage spends tokens (only 03 does)
-and that the other five spend none. `per_chunk_average` is the number a bigger
+the average per call. `by_stage` says which stage spends tokens (only 04 does)
+and that the other seven spend none. `per_chunk_average` is the number a bigger
 corpus is priced from. Provider counts are cumulative under the cache prefix, so
 a resumed run reports the whole corpus; `this_run` gives this sitting's requests
 and cache reuse.
@@ -137,10 +211,13 @@ provider spent inside its own RPM or TPM window, and `total_wait_seconds` adds
 them up. A daily cap is a stop with a reason in `stopped_early`, not a failed
 chunk, and `daily_cap_hits` lists where it happened.
 
-**Evals.** Stage 06 writes per-field precision and recall, quote containment, the
-empty rate and coverage to `eval_report.json`, and the same numbers as a markdown
-table in `eval_report.md` for a README. Without a labels file the precision and
-recall stay "Not measured" instead of turning into a made-up number.
+**Cache.** `cache.hits`, `cache.misses`, the prefix and the key basis.
+
+**Evals.** Stage 08 writes per-field precision and recall, quote containment, the
+empty rate, the schema error rate, the verification counts and the filter's
+saving to `eval_report.json`, and the same numbers as a markdown table in
+`eval_report.md` for a README. Without a labels file the precision and recall
+stay "Not measured" instead of turning into a made-up number.
 
 ## Edge cases, each with a defined outcome
 
@@ -159,9 +236,9 @@ recall stay "Not measured" instead of turning into a made-up number.
 
 ## The graph and the Neo4j plan
 
-Stage 05 always writes the graph document: one node per proposed entity, one edge
+Stage 07 always writes the graph document: one node per proposed entity, one edge
 per extracted relationship, each edge keeping its chunk id, its verbatim evidence
-and the filing it came from. That file is what a person reviews.
+and the filing and run it came from. That file is what a person reviews.
 
 The Neo4j plan is written only from a review file, because
 `app/graph/construction.py` refuses to build write statements for an entity or an
@@ -190,7 +267,11 @@ reason is printed.
 data/clean_pipeline/filings/raw/<TICKER>/     downloaded filings and sidecars
 data/clean_pipeline/corpus_manifest.json      what was chosen and why
 data/clean_pipeline/chunks/chunks.jsonl       one chunk per line
+data/clean_pipeline/chunks/chunks_kept.jsonl  what the filter kept
+data/clean_pipeline/chunks/filter_report.json
+data/clean_pipeline/cache/local-cache.jsonl   used only when Redis is absent
 data/clean_pipeline/extraction/records.jsonl  every saved result, accepted or empty
+data/clean_pipeline/extraction/verified.jsonl records with the verification block
 data/clean_pipeline/extraction/run_report.json
 data/clean_pipeline/graph/                    entities, nodes, edges, plan
 reports/clean_pipeline/extraction/backend-<id>/  the runner's own run folder
@@ -202,15 +283,16 @@ reports/clean_pipeline/eval_report.json|.md
 ## What is proven, and what is not
 
 Proven here on 2026-12-13: stage 01 and stage 02 ran against live SEC EDGAR and
-produced the 15-filing, 472-chunk corpus described above; stages 03 to 06 are
-covered by offline tests with fake providers and an in-memory cache, including
-one end-to-end test that runs 03 to 06 in sequence; the whole repository suite
+produced the 15-filing, 472-chunk corpus described above; stage 03 was run on
+those chunks and its drops were read one by one; stages 04 to 08 are covered by
+offline tests with fake providers and an in-memory cache, including one
+end-to-end test that runs 03 to 08 in sequence; the whole repository suite
 passes.
 
 Not proven here, and to check on the laptop: Redis or Memurai actually running;
 her real provider keys and free-tier limits; whether a free model returns a valid
 answer at all (no live call was made from this side); Windows paths; and how long
-a real 472-chunk run takes at her caps.
+a real 395-chunk run takes at her caps.
 
 ## Style
 

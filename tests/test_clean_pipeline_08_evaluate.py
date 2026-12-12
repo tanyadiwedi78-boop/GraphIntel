@@ -1,4 +1,4 @@
-"""Offline tests for stage 06: the evaluation report with and without labels."""
+"""Offline tests for stage 08: the evaluation report with and without labels."""
 from __future__ import annotations
 
 import json
@@ -8,7 +8,7 @@ from app.graph.ontology import load_ontology
 from pipeline import support
 from tests.pipeline_stage_loader import REPO_ROOT, load_stage
 
-stage = load_stage("06_evaluate.py")
+stage = load_stage("08_evaluate.py")
 
 ONTOLOGY = load_ontology(REPO_ROOT / "configs" / "ontology.json")
 TEXT = "Acme Corp develops the Widget Engine."
@@ -26,7 +26,7 @@ def record(entities: list, relationships: list = None) -> dict:
     return {"chunk_id": "chunk-1", "source_hash": identity(TEXT), "accepted": True,
             "empty": False, "entities": entities, "relationships": relationships or [],
             "raw_text": raw, "latency_seconds": 1.5, "provider": "fake",
-            "model": "fake:free"}
+            "model": "fake:free", "verification": {"passed": True, "problems": []}}
 
 
 def chunks() -> list:
@@ -34,8 +34,12 @@ def chunks() -> list:
 
 
 def without_graph(monkeypatch, tmp_path) -> None:
+    """Point every file this stage reads beside the run at a folder with nothing in it."""
     monkeypatch.setattr(stage, "NODES_PATH", tmp_path / "nodes.json")
     monkeypatch.setattr(stage, "EDGES_PATH", tmp_path / "edges.json")
+    monkeypatch.setattr(stage, "RUN_REPORT_PATH", tmp_path / "run_report.json")
+    monkeypatch.setattr(stage, "VERIFICATION_PATH", tmp_path / "verification_report.json")
+    monkeypatch.setattr(stage, "FILTER_REPORT_PATH", tmp_path / "filter_report.json")
 
 
 def test_without_labels_precision_and_recall_stay_not_measured(monkeypatch, tmp_path):
@@ -98,9 +102,12 @@ def test_main_writes_both_reports(tmp_path, monkeypatch):
     monkeypatch.setattr(stage, "REPORT_MARKDOWN", tmp_path / "eval_report.md")
     monkeypatch.setattr(stage, "NODES_PATH", tmp_path / "nodes.json")
     monkeypatch.setattr(stage, "EDGES_PATH", tmp_path / "edges.json")
+    monkeypatch.setattr(stage, "RUN_REPORT_PATH", tmp_path / "run_report.json")
+    monkeypatch.setattr(stage, "VERIFICATION_PATH", tmp_path / "verification_report.json")
+    monkeypatch.setattr(stage, "FILTER_REPORT_PATH", tmp_path / "filter_report.json")
     support.write_jsonl(tmp_path / "chunks.jsonl", chunks())
     support.write_jsonl(tmp_path / "records.jsonl", [record([entity("Acme Corp")])])
     assert stage.main([]) == 0
     written = support.read_json(tmp_path / "eval_report.json")
-    assert written["stage"] == "06_evaluate"
+    assert written["stage"] == "08_evaluate"
     assert "| metric | value |" in (tmp_path / "eval_report.md").read_text(encoding="utf-8")

@@ -1,13 +1,17 @@
-"""Stage 06: score the extraction and write one report to paste into the README.
+"""Stage 08: score the extraction and write one report to paste into the README.
 
 Reuses the tested benchmark in app/evaluation/extraction_benchmark.py: per-field
 precision and recall against reviewed labels, quote containment, coverage and
-schema pass rate. Without a labels file the precision and recall stay "Not
-measured" instead of becoming a made-up number, and the label-free measures
-still run, so a fresh corpus has an honest report on day one.
+schema pass rate. Beside those it reports the numbers the rest of the pipeline
+measured: the schema error rate from the run, the empty rate, what the boilerplate
+filter saved and how many records verification held back.
 
-Run:  python pipeline/06_evaluate.py
-      python pipeline/06_evaluate.py --labels pipeline/labels/example.json
+Without a labels file the precision and recall stay "Not measured" instead of
+becoming a made-up number, and the label-free measures still run, so a fresh
+corpus has an honest report on day one.
+
+Run:  python pipeline/08_evaluate.py
+      python pipeline/08_evaluate.py --labels pipeline/labels/example.json
 """
 from __future__ import annotations
 
@@ -23,8 +27,11 @@ from app.evaluation.extraction_benchmark import benchmark
 from app.graph.ontology import OntologyError, load_ontology
 from pipeline import support
 
-CHUNKS_PATH = support.DATA_DIR / "chunks" / "chunks.jsonl"
-RECORDS_PATH = support.DATA_DIR / "extraction" / "records.jsonl"
+CHUNKS_PATH = support.DATA_DIR / "chunks" / "chunks_kept.jsonl"
+RECORDS_PATH = support.DATA_DIR / "extraction" / "verified.jsonl"
+RUN_REPORT_PATH = support.DATA_DIR / "extraction" / "run_report.json"
+VERIFICATION_PATH = support.DATA_DIR / "extraction" / "verification_report.json"
+FILTER_REPORT_PATH = support.DATA_DIR / "chunks" / "filter_report.json"
 NODES_PATH = support.DATA_DIR / "graph" / "nodes.json"
 EDGES_PATH = support.DATA_DIR / "graph" / "edges.json"
 ONTOLOGY_PATH = support.REPO_ROOT / "configs" / "ontology.json"
@@ -83,7 +90,7 @@ def empty_findings(records: List[dict]) -> Dict[str, Any]:
     empty_relationships = 0
     stored_empty = 0
     for record in records:
-        if record["empty"]:
+        if record.get("empty"):
             stored_empty = stored_empty + 1
         if not record["accepted"]:
             continue
@@ -100,10 +107,46 @@ def empty_findings(records: List[dict]) -> Dict[str, Any]:
             "answers_stored_as_empty": stored_empty}
 
 
+def schema_rate_findings() -> Dict[str, Any]:
+    """The schema error rate the extraction run measured, carried into the eval report."""
+    if not RUN_REPORT_PATH.exists():
+        return {"status": "no run report; run python pipeline/04_extract.py"}
+    report = support.read_json(RUN_REPORT_PATH)
+    schema = report.get("schema_errors") or {}
+    return {"status": "measured in the extraction run",
+            "schema_error_rate": schema.get("schema_error_rate"),
+            "schema_error_attempts": schema.get("schema_error_attempts"),
+            "attempts": schema.get("attempts"),
+            "repair_rate": schema.get("repair_rate"),
+            "by_problem": schema.get("by_problem")}
+
+
+def verification_findings() -> Dict[str, Any]:
+    """How many records verification held back, and why."""
+    if not VERIFICATION_PATH.exists():
+        return {"status": "no verification report; run python pipeline/05_verify_extraction.py"}
+    report = support.read_json(VERIFICATION_PATH)
+    return {"status": "checked", "records_checked": report["records_checked"],
+            "records_passed": report["records_passed"],
+            "records_failed": report["records_failed"],
+            "by_reason": report["by_reason"]}
+
+
+def filter_findings() -> Dict[str, Any]:
+    """What the boilerplate filter kept out of the model, in chunks and estimated tokens."""
+    if not FILTER_REPORT_PATH.exists():
+        return {"status": "no filter report; run python pipeline/03_filter_boilerplate.py"}
+    report = support.read_json(FILTER_REPORT_PATH)
+    return {"status": "measured", "chunks_dropped": report["chunks_dropped"],
+            "tokens_dropped": report["tokens_dropped"],
+            "token_saving_share": report["token_saving_share"],
+            "by_reason": report["by_reason"]}
+
+
 def graph_findings() -> Dict[str, Any]:
-    """Graph size when stage 05 has run, so one report holds the whole picture."""
+    """Graph size when stage 07 has run, so one report holds the whole picture."""
     if not NODES_PATH.exists() or not EDGES_PATH.exists():
-        return {"status": "not built yet; run python pipeline/05_build_graph.py"}
+        return {"status": "not built yet; run python pipeline/07_build_graph.py"}
     nodes = support.read_json(NODES_PATH)
     edges = support.read_json(EDGES_PATH)
     return {"status": "built", "nodes": len(nodes), "edges": len(edges)}
@@ -111,7 +154,7 @@ def graph_findings() -> Dict[str, Any]:
 
 def build_report(chunks: List[dict], records: List[dict], labels: Dict[str, Any],
                  labels_source: str, ontology: Any) -> Dict[str, Any]:
-    """The benchmark result plus the measures this pipeline reports beside it."""
+    """The benchmark result plus the measures the rest of the pipeline reports beside it."""
     scored = benchmark(chunk_texts(chunks), observations(records), labels=labels,
                        expanded_contract=True, ontology=ontology)
     metrics: Dict[str, Any] = {}
@@ -121,11 +164,13 @@ def build_report(chunks: List[dict], records: List[dict], labels: Dict[str, Any]
             metrics[name] = {"value": metric.get("value"), "status": metric.get("status"),
                              "numerator": metric.get("numerator"),
                              "denominator": metric.get("denominator")}
-    return {"stage": "06_evaluate", "built_at": datetime.now(timezone.utc).isoformat(),
+    return {"stage": "08_evaluate", "built_at": datetime.now(timezone.utc).isoformat(),
             "chunks_planned": len(chunks), "records_with_a_result": len(records),
             "chunks_without_a_result": len(chunks) - len(records),
             "labels": labels_source, "metrics": metrics,
-            "empty": empty_findings(records), "graph": graph_findings(),
+            "empty": empty_findings(records), "schema": schema_rate_findings(),
+            "verification": verification_findings(), "filter": filter_findings(),
+            "graph": graph_findings(),
             "coverage": scored.get("coverage"), "benchmark": scored,
             "not_measured": not_measured_notes(labels, scored)}
 
@@ -165,6 +210,9 @@ def markdown_report(report: Dict[str, Any]) -> str:
     empty = report["empty"]
     lines.append("| empty_entity_rate | " + str(empty["empty_entity_rate"]) + " |")
     lines.append("| empty_relationship_rate | " + str(empty["empty_relationship_rate"]) + " |")
+    schema = report["schema"]
+    lines.append("| schema_error_rate | " + str(schema.get("schema_error_rate")) + " |")
+    lines.append("| repair_rate | " + str(schema.get("repair_rate")) + " |")
     lines.append("")
     lines.append("| coverage | value |")
     lines.append("| --- | --- |")
@@ -175,6 +223,11 @@ def markdown_report(report: Dict[str, Any]) -> str:
     lines.append("| accepted answers | " + str(coverage["accepted"]) + " |")
     lines.append("| predicted relationships | " + str(coverage["predicted_relationships"]) + " |")
     lines.append("| reviewed labels | " + str(coverage["reviewed_labels"]) + " |")
+    verification = report["verification"]
+    lines.append("| records failed verification | " + str(verification.get("records_failed")) + " |")
+    boilerplate = report["filter"]
+    lines.append("| boilerplate chunks dropped | " + str(boilerplate.get("chunks_dropped")) + " |")
+    lines.append("| boilerplate tokens saved | " + str(boilerplate.get("tokens_dropped")) + " |")
     graph = report["graph"]
     if graph.get("status") == "built":
         lines.append("| graph nodes | " + str(graph["nodes"]) + " |")
@@ -188,7 +241,7 @@ def markdown_report(report: Dict[str, Any]) -> str:
 
 def print_report(report: Dict[str, Any]) -> None:
     """The same numbers in the terminal, in the order a reader asks for them."""
-    support.show_step("06", "evaluation")
+    support.show_step("08", "evaluation")
     support.show_row("chunks planned", report["chunks_planned"])
     support.show_row("chunks with a stored result", report["records_with_a_result"])
     support.show_row("labels", report["labels"])
@@ -197,6 +250,10 @@ def print_report(report: Dict[str, Any]) -> None:
     empty = report["empty"]
     support.show_row("empty entity rate", empty["empty_entity_rate"])
     support.show_row("empty relationship rate", empty["empty_relationship_rate"])
+    support.show_row("schema error rate", report["schema"].get("schema_error_rate"))
+    support.show_row("records failed verification",
+                     report["verification"].get("records_failed"))
+    support.show_row("boilerplate tokens saved", report["filter"].get("tokens_dropped"))
     support.show_row("graph", report["graph"])
     support.show_row("report", support.repo_path(REPORT_MARKDOWN))
 
@@ -213,8 +270,8 @@ def load_labels(path: str) -> Dict[str, Any]:
 
 def main(argv: List[str] = None) -> int:
     args = parse_args(argv)
-    support.require_file(CHUNKS_PATH, "python pipeline/02_chunk_filings.py")
-    support.require_file(RECORDS_PATH, "python pipeline/03_extract.py")
+    support.require_file(CHUNKS_PATH, "python pipeline/03_filter_boilerplate.py")
+    support.require_file(RECORDS_PATH, "python pipeline/05_verify_extraction.py")
     chunks = support.read_jsonl(CHUNKS_PATH)
     records = support.read_jsonl(RECORDS_PATH)
     try:

@@ -1,4 +1,4 @@
-"""Offline tests for stage 03: the run report built from a fake provider.
+"""Offline tests for stage 04: the run report built from a fake provider.
 
 Every provider call here is fake and every cache is in memory, so the tests
 prove the reporting and the defined edge cases, not a real model's quality.
@@ -16,7 +16,7 @@ from app.graph.ontology import load_ontology
 from pipeline import support
 from tests.pipeline_stage_loader import REPO_ROOT, load_stage
 
-stage = load_stage("03_extract.py")
+stage = load_stage("04_extract.py")
 
 ONTOLOGY = load_ontology(REPO_ROOT / "configs" / "ontology.json")
 TEXT = "Acme Corp develops the Widget Engine. Acme Corp is based in Paris."
@@ -118,13 +118,21 @@ def test_run_reports_outcomes_tokens_and_every_edge_case(tmp_path):
     assert tokens["output_tokens"] == 50
     assert tokens["input_tokens_per_call"] == 100.0
     stages = {row["stage"]: row for row in report["tokens"]["by_stage"]}
-    assert stages["03_extract"]["model_calls"] == 1
+    assert stages["04_extract"]["model_calls"] == 1
     assert stages["01_fetch_filings"]["model_calls"] == 0
     cases = {row["case"]: row for row in report["edge_cases"]}
     assert len(cases) == 8
     for row in cases.values():
         assert row["outcome"]
     assert report["prompt"]["source"].startswith("app/extraction/pipeline.py")
+    assert report["providers_configured"]["order"] == ["openrouter"]
+    assert report["cache"]["backend"] == "redis"
+    assert report["cache"]["hits"] == 0
+    assert records[0]["company"] == "MSFT"
+    assert records[0]["section"] == "1"
+    assert records[0]["input_tokens"] == 100
+    assert records[0]["extracted_at"]
+    assert records[0]["cache_key"]
     asyncio.run(cache.aclose())
 
 
@@ -139,6 +147,7 @@ def test_schema_error_is_counted_by_reason_and_repaired_once(tmp_path):
     assert schema["repair_rate"] == 1.0
     assert schema["attempts"] == 2
     assert schema["schema_error_rate"] == 0.5
+    assert schema["chunk_ids"] == ["chunk-1"]
     assert schema["by_problem"]
     assert report["outcomes"]["accepted"] == 1
     asyncio.run(cache.aclose())
@@ -222,7 +231,8 @@ def test_waited_pacer_records_a_real_wait_and_ignores_noise():
 def test_plan_for_run_uses_its_own_prefix_and_reads_no_labels():
     config = support.read_json(REPO_ROOT / "pipeline" / "corpus.json")
     plan, overrides = stage.plan_for_run(config)
-    assert plan.key_prefix == config["extraction"]["key_prefix"]
+    assert plan.key_prefix.startswith(config["extraction"]["key_prefix"] + ":")
+    assert "expanded-source-v3" in plan.key_prefix
     assert plan.chunk_count == config["extraction"]["chunk_count"]
     assert plan.labels_path is None
     assert "never reads an older run's labels" in overrides["labels_path"]
