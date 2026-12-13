@@ -146,6 +146,28 @@ def token_of(row: Optional[dict], name: str) -> Optional[int]:
     return None
 
 
+def company_lookup(companies: List[dict]) -> Dict[str, str]:
+    """ticker -> company name, from the corpus config."""
+    names: Dict[str, str] = {}
+    for company in companies:
+        names[company["ticker"]] = company["name"]
+    return names
+
+
+def company_of_chunk(chunk: dict, names: Dict[str, str]) -> Tuple[Optional[str], str]:
+    """The company name for one chunk, and whether it came from the config or from the ticker.
+
+    A corpus selected from an existing chunks file can hold tickers the fetched
+    corpus config never named, so the ticker itself is the honest fallback.
+    """
+    ticker = chunk.get("ticker")
+    if not ticker:
+        return None, "no ticker on the chunk"
+    if ticker in names:
+        return names[ticker], "corpus.json"
+    return str(ticker), "ticker"
+
+
 async def collect_records(store: Any, chunks: List[dict], ontology: Ontology, plan: BackendPlan,
                           folder: Path, companies: List[dict]) -> List[dict]:
     """Every saved result for these chunks, with the metadata that traces it back to its run.
@@ -155,9 +177,7 @@ async def collect_records(store: Any, chunks: List[dict], ontology: Ontology, pl
     """
     version = ontology.fingerprint()
     ids = model_ids(plan)
-    names = {}
-    for company in companies:
-        names[company["ticker"]] = company["name"]
+    names = company_lookup(companies)
     rows_by_chunk = result_rows(folder)
     collected_at = datetime.now(timezone.utc).isoformat()
     rows: List[dict] = []
@@ -167,11 +187,13 @@ async def collect_records(store: Any, chunks: List[dict], ontology: Ontology, pl
         if record is None:
             continue
         measured = rows_by_chunk.get(chunk["chunk_id"])
+        company_name, company_source = company_of_chunk(chunk, names)
         rows.append({"chunk_id": chunk["chunk_id"],
                      "source_hash": identity(chunk["text"]),
                      "cache_key": cache.cache_key(chunk["text"], PROMPT_VERSION, ids),
                      "company": chunk.get("ticker"),
-                     "company_name": names.get(chunk.get("ticker")),
+                     "company_name": company_name,
+                     "company_name_source": company_source,
                      "form": chunk.get("form"),
                      "period": chunk.get("period"),
                      "section": chunk.get("item_id"),
@@ -545,6 +567,7 @@ def build_report(summary: Dict[str, Any], folder: Path, plan: BackendPlan, chunk
             "tokens": token_findings(summary, results),
             "rate_limits": rate_limit_findings(waits, summary, events),
             "providers": summary["providers"],
+            "company_names": company_name_findings(records),
             "disabled_providers": disabled_providers(events),
             "edge_cases": edge_case_findings(summary, events, schema),
             "stopped_early": summary.get("stopped_early"),
@@ -552,6 +575,22 @@ def build_report(summary: Dict[str, Any], folder: Path, plan: BackendPlan, chunk
             "measured": "calls, tokens, waiting, outcomes, cache hits and schema errors are measured "
                         "from this run",
             "not_measured": "spend is not measured here, and accuracy needs stage 08 with reviewed labels"}
+
+
+def company_name_findings(records: List[dict]) -> Dict[str, Any]:
+    """How many records got their company name from the config, and how many from the ticker."""
+    from_config = 0
+    from_ticker = 0
+    for record in records:
+        if record.get("company_name_source") == "corpus.json":
+            from_config = from_config + 1
+        if record.get("company_name_source") == "ticker":
+            from_ticker = from_ticker + 1
+    note = "every ticker in this corpus is named in pipeline/corpus.json"
+    if from_ticker:
+        note = (str(from_ticker) + " record(s) carry a ticker that pipeline/corpus.json does not "
+                "name, so the company name is the ticker itself")
+    return {"from_config": from_config, "from_ticker": from_ticker, "note": note}
 
 
 def count_accepted(records: List[dict]) -> int:
@@ -591,6 +630,11 @@ def print_report(report: Dict[str, Any]) -> None:
                      + str(cache_facts["misses"]) + " misses")
     support.show_row("cache prefix", cache_facts["prefix"])
     support.show_row("chunks selected", report["chunks"]["selected"])
+    names = report["company_names"]
+    support.show_row("company names", str(names["from_config"]) + " from corpus.json, "
+                     + str(names["from_ticker"]) + " from the ticker")
+    if names["from_ticker"]:
+        print("    " + names["note"])
     support.show_row("chunks with a stored result", report["chunks"]["with_a_stored_result"])
     support.show_row("outcomes", report["outcomes"])
     schema = report["schema_errors"]

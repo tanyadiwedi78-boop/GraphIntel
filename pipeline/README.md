@@ -11,12 +11,12 @@ cache, dead letters or labels.
 
 ## Run order
 
-Step one is the smoke run, so no quota is spent on the corpus before the schema
-is proven on twenty chunks:
+There are two ways to get a corpus, and both end at the same file stage 03 reads.
+
+**Select from her existing chunks** (no download, no new chunking):
 
 ```
-python pipeline/01_fetch_filings.py
-python pipeline/02_chunk_filings.py
+python pipeline/01b_select_existing.py          # keep the 10-K and 8-K chunks
 python pipeline/03_filter_boilerplate.py
 python pipeline/04_extract.py --chunks 20     # the smoke run
 python pipeline/04_extract.py                 # only if the smoke run says clean
@@ -28,6 +28,17 @@ python pipeline/09_ask.py                      # both paths, every question
 python pipeline/09_ask.py --question "Which companies does NVIDIA name as competitors?"
 python pipeline/10_compare.py                  # the scored comparison and its report
 ```
+
+**Fetch and chunk a new corpus** (what stages 01 and 02 do):
+
+```
+python pipeline/01_fetch_filings.py
+python pipeline/02_chunk_filings.py
+python pipeline/03_filter_boilerplate.py
+```
+
+From stage 03 on, both paths are identical. Step one is the smoke run, so no
+quota is spent on the corpus before the schema is proven on twenty chunks.
 
 Stages 09 and 10 need one more thing than the earlier stages: a model key for
 the answer call (the same provider chain as stage 04, first provider) and either
@@ -55,10 +66,45 @@ extraction is accurate, which is stage 08's job.
 
 Stages 05 to 08 need no Redis and no key: they read the files stage 04 wrote.
 
+## Two ways in: select, or fetch
+
+**Select (`01b_select_existing.py`)** reads a chunks file that already exists,
+keeps the rows whose `form` is 10-K or 8-K, and writes the pipeline's chunks
+file. Nothing is downloaded and nothing is re-chunked, so the corpus is exactly
+the text her older run produced, chunked the way that run chunked it. Flags:
+
+| flag | meaning |
+| --- | --- |
+| `--chunks PATH` | the file to read (default `data/chunks/chunks.jsonl`) |
+| `--tickers MSFT,NVDA` | keep only these tickers |
+| `--years 2025,2026` | keep only filings filed in these years |
+| `--max-chunks 800` | keep at most this many chunks, applied after the filters |
+
+It prints the count at every step (rows read, kept by form, dropped for another
+form, dropped for no form field, kept after the ticker filter, after the year
+filter, after the cap), writes `selection_manifest.json` with those counts and
+the list of filings kept, and never writes to the source file. A chunk with no
+`form` field is counted and listed as such rather than dropped in silence, and a
+duplicate chunk id stops the run before anything is written, because two
+citations with one id would be ambiguous later.
+
+**Fetch (`01_fetch_filings.py` + `02_chunk_filings.py`)** downloads filings from
+SEC EDGAR, writes a corpus manifest saying why each filing is in the corpus, and
+chunks them with the current chunker.
+
+What the selection path loses, and this is the only thing it loses: the reason a
+filing is in the corpus. Her old corpus was chosen by a different download run,
+so nothing here can say whether a filing was picked as a material agreement, as
+the latest annual report, or for some other reason. `selection_manifest.json`
+records what was read, what each filter removed and which filings survived, and
+says in its own `note` that the reasoning is not available on this path. Stage
+01's `corpus_manifest.json` is that record for the fetched path.
+
 ## What each stage does
 
 | file | reads | writes | reuses |
 | --- | --- | --- | --- |
+| `01b_select_existing.py` | an existing `chunks.jsonl`, by default `data/chunks/chunks.jsonl` | `data/clean_pipeline/chunks/chunks.jsonl`, `selection_manifest.json` | nothing: it reads rows and keeps the 10-K and 8-K ones |
 | `01_fetch_filings.py` | `pipeline/corpus.json` | `data/clean_pipeline/corpus_manifest.json`, the filings | `app/corpus/edgar.py` |
 | `02_chunk_filings.py` | the manifest, the filings | `data/clean_pipeline/chunks/chunks.jsonl` | `app/corpus/filling_parser.py`, `app/corpus/chunking.py` |
 | `03_filter_boilerplate.py` | the chunks | `chunks_kept.jsonl`, `chunks_dropped.jsonl`, `filter_report.json` | nothing: new rules, one per furniture kind |
@@ -305,7 +351,8 @@ reason is printed.
 
 ```
 data/clean_pipeline/filings/raw/<TICKER>/     downloaded filings and sidecars
-data/clean_pipeline/corpus_manifest.json      what was chosen and why
+data/clean_pipeline/corpus_manifest.json      what was chosen and why (fetch path)
+data/clean_pipeline/selection_manifest.json   what was selected and what each filter removed
 data/clean_pipeline/chunks/chunks.jsonl       one chunk per line
 data/clean_pipeline/chunks/chunks_kept.jsonl  what the filter kept
 data/clean_pipeline/chunks/filter_report.json
@@ -424,8 +471,18 @@ offline tests with fake providers and an in-memory cache, including one
 end-to-end test that runs 03 to 08 in sequence; stages 09 and 10 are covered by
 offline tests over a three-chunk fixture graph with a fake embedder and a fake
 answerer, including the citation rule, the vector cache, the placeholder case
-and the missing-graph case; the whole repository suite passes (751 passed, 1
+and the missing-graph case; stage 01b is covered by offline tests over a
+fixture chunks file, including the form filter, a chunk with no form field, the
+ticker and year filters composing, the cap running after them, the source file
+staying untouched, a duplicate id stopping the run, and the written rows holding
+every field stage 03 reads; the whole repository suite passes (769 passed, 1
 skipped).
+
+Stage 01b was run here on a 911-row chunks file written by the fetched corpus,
+which has the same shape as her older file: it kept 911 of 911 for the form
+filter, and with --tickers MSFT,NVDA --years 2026 it kept 276, which stage 03
+then filtered to 224. Her own data/chunks/chunks.jsonl is not in the repository,
+so those runs prove the stage, not her file's contents.
 
 Not proven for 09 and 10: no live answer call and no live embedding call was
 made from here, so her provider key, the free-tier limits on an answer call, the

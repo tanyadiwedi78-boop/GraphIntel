@@ -272,3 +272,25 @@ def test_main_refuses_to_send_while_live_authorized_is_false(tmp_path, monkeypat
     monkeypatch.setattr(stage, "CHUNKS_PATH", chunks_path)
     monkeypatch.setattr(stage, "plan_for_run", closed_plan)
     assert stage.main([]) == 2
+
+
+def test_company_of_chunk_uses_the_config_then_the_ticker():
+    names = stage.company_lookup([{"ticker": "MSFT", "name": "Microsoft"}])
+    assert stage.company_of_chunk({"ticker": "MSFT"}, names) == ("Microsoft", "corpus.json")
+    assert stage.company_of_chunk({"ticker": "INTC"}, names) == ("INTC", "ticker")
+    assert stage.company_of_chunk({}, names) == (None, "no ticker on the chunk")
+
+
+def test_company_name_findings_count_the_ticker_fallback():
+    records = [{"company_name_source": "corpus.json"}, {"company_name_source": "ticker"},
+               {"company_name_source": "ticker"}]
+    findings = stage.company_name_findings(records)
+    assert findings["from_config"] == 1
+    assert findings["from_ticker"] == 2
+    assert "pipeline/corpus.json does not name" in findings["note"]
+
+
+def test_company_name_findings_say_so_when_every_ticker_is_named():
+    findings = stage.company_name_findings([{"company_name_source": "corpus.json"}])
+    assert findings["from_ticker"] == 0
+    assert "every ticker" in findings["note"]
