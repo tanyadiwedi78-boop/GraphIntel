@@ -98,6 +98,8 @@ def parse_args(argv: List[str] = None) -> argparse.Namespace:
     parser.add_argument("--no-probe-formats", dest="probe_formats", action="store_false",
                         help="skip the one probe call per provider and use the schema-first "
                              "ladder instead")
+    parser.add_argument("--no-export-json", dest="export_json", action="store_false",
+                        help="skip writing records.json at the end of the run")
     parser.add_argument("--clean-records", action="store_true",
                         help="remove duplicate lines from the records files, keeping the newest "
                              "line per chunk id, then stop; nothing is extracted")
@@ -413,6 +415,12 @@ def main(argv: List[str] = None) -> int:
             print(spec["provider"] + " stopped: " + run["breaker"]
                   + "; the chunks it did not reach go to the next provider")
     writer.close()
+    if args.export_json:
+        for path in record_files():
+            if path.exists():
+                written_json = export_records_json(path)
+                print("  records json -> " + shown_path(path.with_suffix(".json"))
+                      + "  (" + str(written_json) + " records)")
     if args.dump_raw:
         if settings_base["dumped"]:
             print("Raw answer of chunk " + str(settings_base["dumped"][0])
@@ -484,10 +492,43 @@ def clean_records() -> int:
         print("  " + "lines dropped".ljust(18) + str(dropped))
         print("  " + "written".ljust(18) + str(len(kept))
               + " lines, the newest line kept for each chunk id")
+        exported = export_records_json(path)
+        print("  " + "records json".ljust(18) + shown_path(path.with_suffix(".json"))
+              + "  (" + str(exported) + " records)")
         cleaned = cleaned + 1
     if cleaned == 0:
         print("No records file to clean at " + shown_path(RECORDS_PATH) + ".")
     return 0
+
+
+def export_records_json(path: Path) -> int:
+    """Her records as one JSON array, newest line per chunk id, keys in her order.
+
+    This is a view of the jsonl file, not a second source of truth: it is rewritten
+    from the jsonl every time, so the two can never drift.
+    """
+    newest: Dict[str, Dict[str, Any]] = {}
+    order: List[str] = []
+    if path.exists():
+        with path.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line:
+                    continue
+                row = json.loads(line)
+                chunk_id = str((row.get("metadata") or {}).get("chunk_id") or "")
+                if chunk_id not in newest:
+                    order.append(chunk_id)
+                newest[chunk_id] = row
+    records = []
+    for chunk_id in order:
+        row = newest[chunk_id]
+        records.append({"metadata": row.get("metadata") or {},
+                        "entities": row.get("entities") or [],
+                        "relationships": row.get("relationships") or []})
+    out = path.with_suffix(".json")
+    out.write_text(json.dumps(records, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return len(records)
 
 
 def record_files() -> List[Path]:

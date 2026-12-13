@@ -1349,6 +1349,52 @@ def test_the_cleanup_never_runs_as_part_of_an_extraction(tmp_path, monkeypatch):
     assert len(records_lines(target)) == 2
 
 
+def test_the_json_export_holds_one_element_per_chunk_and_keeps_the_key_order(tmp_path):
+    target = tmp_path / "records.jsonl"
+    old = {"metadata": {"chunk_id": "chunk-1"}, "entities": [{"canonical_name": "Old"}],
+           "relationships": []}
+    new = {"metadata": {"chunk_id": "chunk-1"}, "entities": [{"canonical_name": "New"}],
+           "relationships": []}
+    other = {"metadata": {"chunk_id": "chunk-2"}, "entities": [], "relationships": []}
+    with target.open("w", encoding="utf-8") as handle:
+        for row in (old, other, new):
+            handle.write(json.dumps(row) + "\n")
+    count = extract_step.export_records_json(target)
+    exported = json.loads((tmp_path / "records.json").read_text(encoding="utf-8"))
+    assert count == 2
+    assert isinstance(exported, list)
+    assert len(exported) == 2
+    assert list(exported[0].keys()) == ["metadata", "entities", "relationships"]
+    assert exported[0]["entities"][0]["canonical_name"] == "New"
+    assert exported[1]["metadata"]["chunk_id"] == "chunk-2"
+
+
+def test_the_export_is_written_after_a_run(tmp_path, monkeypatch):
+    target = tmp_path / "records.jsonl"
+    row = {"metadata": {"chunk_id": "chunk-1"}, "entities": [], "relationships": []}
+    target.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    monkeypatch.setattr(extract_step, "RECORDS_PATH", target)
+    monkeypatch.setattr(extract_step, "RECORDS_DIR", tmp_path / "records")
+    assert extract_step.main(["--clean-records"]) == 0
+    exported = json.loads((tmp_path / "records.json").read_text(encoding="utf-8"))
+    assert len(exported) == 1
+    assert exported[0]["metadata"]["chunk_id"] == "chunk-1"
+
+
+def test_the_export_can_be_switched_off(tmp_path, monkeypatch):
+    target = tmp_path / "records.jsonl"
+    row = {"metadata": {"chunk_id": "chunk-1"}, "entities": [], "relationships": []}
+    target.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    monkeypatch.setattr(extract_step, "RECORDS_PATH", target)
+    monkeypatch.setattr(extract_step, "RECORDS_DIR", tmp_path / "records")
+    monkeypatch.setattr(extract_step, "RUN_STATE_PATH", tmp_path / "run_state.json")
+    monkeypatch.setattr(extract_step, "CHUNKS_PATH", tmp_path / "absent.jsonl")
+    args = extract_step.parse_args(["--no-export-json"])
+    assert args.export_json is False
+    assert extract_step.main(["--no-export-json"]) == 2
+    assert not (tmp_path / "records.json").exists()
+
+
 def test_the_report_refuses_without_a_run_state(tmp_path, monkeypatch):
     monkeypatch.setattr(report_step, "RUN_STATE_PATH", tmp_path / "absent.json")
     assert report_step.main([]) == 1
