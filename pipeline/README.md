@@ -88,6 +88,17 @@ difference from stage 04 worth knowing: it retries a transport, rate-limit or
 server failure, but it makes no repair attempt after a schema failure, so a
 schema error here is counted rather than repaired.
 
+The model's JSON carries one field the shared schema does not: `mention_text`,
+the exact words an entity is mentioned by in the chunk, checked verbatim here.
+Evidence and confidence already exist on every entity and every relationship, so
+nothing was added there. Every other field on a record is attached after the
+call and is identical for all three providers: company, form, period, section,
+chunk id, provider, requested and served model, tokens, latency, run id, cache
+key, prompt and schema version, extraction timestamp. Because the prompt and the
+schema changed, these numbers are not comparable with her older 12,000-chunk run
+or with stage 04's report; the three providers are comparable with each other
+because they send identical text.
+
 ## Two ways in: select, or fetch
 
 **Select (`01b_select_existing.py`)** reads a chunks file that already exists,

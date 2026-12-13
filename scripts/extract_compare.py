@@ -21,6 +21,24 @@ Chunks come from pipeline/01b_select_existing.py, imported by path and called
 with the same filters, so this file selects its corpus exactly as that stage
 does rather than with a second, drifting copy of the rules.
 
+Two kinds of metadata, kept apart on purpose:
+
+- Attached by this file, identical for every provider and never asked of the
+  model: company, form, period, section, chunk id, provider, requested model,
+  served model, input and output tokens, latency, run id, cache key, prompt
+  version, schema version and extraction timestamp. None of it changes the JSON.
+- Produced by the model inside the JSON: the existing schema already carries an
+  evidence sentence and a confidence on every entity and every relationship, so
+  nothing was added there. What was genuinely missing is mention_text, the exact
+  words the entity is mentioned by in the chunk. It is added to the schema and
+  to the prompt, and this file checks it appears verbatim in the chunk.
+
+That second change alters the prompt, so these numbers are NOT comparable with
+her older 12,000-chunk run or with stage 04's report. The comparison that
+matters here is Gemini against Groq against OpenRouter on one identical prompt
+and one identical schema, and that stays fair because all three send exactly the
+same text.
+
 Run:  python scripts/extract_compare.py
       python scripts/extract_compare.py --tickers MSFT,NVDA --years 2026 --max-chunks 1200
       python scripts/extract_compare.py --chunks "data/chunks/chunks.jsonl" --providers gemini,groq
@@ -43,6 +61,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app.extraction.backend_config import BackendConfigError, BackendPlan, load_backend_config
 from app.extraction.pacer import Pacer
+from app.extraction.contracts import squash_spaces
 from app.extraction.pipeline import PROMPT_VERSION, build_prompt, common_schema, validated_record
 from app.extraction.providers import CallFailure, JSONProvider
 from app.graph.ontology import Ontology, OntologyError, load_ontology
@@ -65,8 +84,18 @@ CHARS_PER_TOKEN = 4
 MAX_REASON_CHARS = 90
 
 COLUMNS = ("provider", "model", "status", "chunks", "attempted", "cached", "valid",
-           "schema_errors", "empty", "retried", "failed", "unreadable", "input_tokens",
-           "output_tokens", "wall_seconds", "success_rate", "schema_error_rate")
+           "schema_errors", "mention_errors", "empty", "retried", "failed", "unreadable",
+           "input_tokens", "output_tokens", "wall_seconds", "success_rate",
+           "schema_error_rate")
+
+MENTION_FIELD = "mention_text"
+
+MENTION_INSTRUCTIONS = """
+Every entity also needs mention_text: the exact words the entity is mentioned by in the source text,
+copied character for character from the source, not the canonical name and not a paraphrase. Example:
+for the sentence "Acme Corp acquired Widget Labs in 2024." the mention_text of the entity Acme Corp is
+"Acme Corp" and the mention_text of Widget Labs is "Widget Labs". Each entity and each relationship
+keeps its own evidence sentence and its own confidence, exactly as the schema below requires."""
 
 
 def parse_args(argv: List[str] = None) -> argparse.Namespace:
@@ -160,8 +189,22 @@ def provider_specs(plan: BackendPlan, wanted: List[str]) -> List[Dict[str, Any]]
             continue
         specs.append({"provider": found.provider, "model": found.model,
                       "max_output_tokens": found.max_output_tokens, "rpm": found.rpm,
-                      "tpm": found.tpm})
+                      "tpm": found.tpm, "daily_request_cap": found.daily_request_cap})
     return specs
+
+
+def cap_warning(spec: Dict[str, Any], chunk_count: int) -> str:
+    """A warning when the corpus is bigger than the provider's own daily request cap.
+
+    Without it, a cap would show up in the table as provider failures, which would
+    be a wrong reading of the comparison.
+    """
+    cap = spec.get("daily_request_cap")
+    if not isinstance(cap, int) or cap <= 0 or chunk_count <= cap:
+        return ""
+    return (spec["provider"] + " allows " + str(cap) + " requests a day on this config, and "
+            + str(chunk_count) + " chunks were selected: everything past " + str(cap)
+            + " will fail on a 429, so run it over several days or cap the corpus")
 
 
 def build_client(spec: Dict[str, Any]) -> JSONProvider:
@@ -236,6 +279,128 @@ async def call_with_retries(client: JSONProvider, prompt: str, schema: Dict[str,
     return {"result": None, "error": message, "kind": kind, "retries": retries}
 
 
+def extended_schema(ontology: Ontology) -> Dict[str, Any]:
+    """The shared schema with one added entity field: mention_text.
+
+    Everything else is the schema the pipeline sends, untouched: the entity and
+    relationship definitions, their evidence and their confidence all come from
+    common_schema(ontology).
+    """
+    schema = common_schema(ontology)
+    entity = schema.get("$defs", {}).get("EntityExtraction")
+    if entity is None:
+        raise SystemExit("The shared schema has no EntityExtraction definition to extend.")
+    entity.setdefault("properties", {})[MENTION_FIELD] = {
+        "type": "string",
+        "description": "the exact words this entity is mentioned by in the source text"}
+    required = entity.setdefault("required", [])
+    if MENTION_FIELD not in required:
+        required.append(MENTION_FIELD)
+    return schema
+
+
+def extended_prompt(chunk: dict, ontology: Ontology, section_aware: bool) -> str:
+    """The shared prompt builder's text, with the mention_text instruction appended."""
+    return build_prompt(chunk, ontology, section_aware=section_aware) + MENTION_INSTRUCTIONS
+
+
+def parse_payload(raw_text: Any) -> Optional[dict]:
+    """The model's answer as a dictionary, or None when it is not a JSON object."""
+    if not isinstance(raw_text, str):
+        return None
+    try:
+        payload = json.loads(raw_text)
+    except ValueError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    return payload
+
+
+def strip_mentions(payload: dict) -> dict:
+    """The payload without mention_text, which is what the shared strict contract accepts."""
+    cleaned = dict(payload)
+    entities = []
+    for entity in payload.get("entities") or []:
+        if not isinstance(entity, dict):
+            entities.append(entity)
+            continue
+        trimmed = dict(entity)
+        trimmed.pop(MENTION_FIELD, None)
+        entities.append(trimmed)
+    cleaned["entities"] = entities
+    return cleaned
+
+
+def mention_problems(payload: Optional[dict], chunk_text: str) -> List[str]:
+    """Every entity whose mention_text is missing or is not in the chunk, as reasons."""
+    if payload is None:
+        return []
+    source = squash_spaces(chunk_text).casefold()
+    problems = []
+    entities = payload.get("entities") or []
+    for position, entity in enumerate(entities):
+        if not isinstance(entity, dict):
+            problems.append("entity " + str(position) + " is not an object")
+            continue
+        mention = entity.get(MENTION_FIELD)
+        if not isinstance(mention, str) or not mention.strip():
+            problems.append("entity " + str(position) + " has no mention_text")
+            continue
+        if squash_spaces(mention).casefold() not in source:
+            problems.append("entity " + str(position) + " mention_text is not in the chunk")
+    return problems
+
+
+def mention_texts(payload: Optional[dict]) -> List[str]:
+    """The exact mentions the model returned, kept with the record as evidence."""
+    if payload is None:
+        return []
+    found = []
+    for entity in payload.get("entities") or []:
+        if isinstance(entity, dict) and isinstance(entity.get(MENTION_FIELD), str):
+            found.append(entity[MENTION_FIELD])
+    return found
+
+
+def served_model_of(result: Dict[str, Any], requested: str) -> str:
+    """The model the provider says answered, or the one asked for when it does not say."""
+    envelope = result.get("raw_envelope")
+    if not isinstance(envelope, str):
+        return requested
+    try:
+        data = json.loads(envelope)
+    except ValueError:
+        return requested
+    if not isinstance(data, dict):
+        return requested
+    for key in ("model", "modelVersion", "model_version"):
+        value = data.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return requested
+
+
+def company_names() -> Dict[str, str]:
+    """ticker -> company name from pipeline/corpus.json, when it names the ticker."""
+    path = support.REPO_ROOT / "pipeline" / "corpus.json"
+    if not path.exists():
+        return {}
+    config = support.read_json(path)
+    names: Dict[str, str] = {}
+    for company in config.get("companies") or []:
+        names[company["ticker"]] = company["name"]
+    return names
+
+
+def company_of(chunk: dict, names: Dict[str, str]) -> Optional[str]:
+    """The company a chunk belongs to, falling back to its ticker, as stage 04 does."""
+    ticker = chunk.get("ticker")
+    if not ticker:
+        return None
+    return names.get(ticker, str(ticker))
+
+
 def reason_of(problem: str) -> str:
     """A schema problem shortened to one readable reason, so the table stays readable."""
     text = " ".join(str(problem).split())
@@ -253,7 +418,7 @@ def result_key(chunk: dict, model: str) -> str:
 def empty_counters() -> Dict[str, Any]:
     """A fresh set of counters for one provider."""
     return {"chunks": 0, "attempted": 0, "cached": 0, "valid": 0, "schema_errors": 0,
-            "empty": 0, "retried": 0, "failed": 0, "unreadable": 0,
+            "mention_errors": 0, "empty": 0, "retried": 0, "failed": 0, "unreadable": 0,
             "input_tokens": 0, "output_tokens": 0, "by_reason": {}, "by_kind": {},
             "records": [], "status": "ran"}
 
@@ -280,32 +445,70 @@ def add_tokens(counters: Dict[str, Any], usage: Any) -> None:
             counters[name] = counters[name] + value
 
 
+def attached_metadata(spec: Dict[str, Any], chunk: dict, run_id: str, key: str,
+                      settings: Dict[str, Any], names: Dict[str, str]) -> Dict[str, Any]:
+    """The metadata this file attaches to every record, the same for every provider."""
+    return {"company": company_of(chunk, names), "form": chunk.get("form"),
+            "period": chunk.get("period"), "section": chunk.get("item_id"),
+            "chunk_id": chunk.get("chunk_id"), "provider": spec["provider"],
+            "requested_model": spec["model"], "run_id": run_id, "cache_key": key,
+            "prompt_version": PROMPT_VERSION, "schema_version": settings["schema_version"],
+            "extracted_at": datetime.now(timezone.utc).isoformat()}
+
+
+def chunk_record(spec: Dict[str, Any], chunk: dict, run_id: str, key: str,
+                 settings: Dict[str, Any], names: Dict[str, str], from_cache: bool,
+                 accepted: bool, usage: Any, latency: Optional[float],
+                 mentions: List[str], served: str) -> Dict[str, Any]:
+    """One record: the attached metadata, the provider's answer facts and the mentions."""
+    row = attached_metadata(spec, chunk, run_id, key, settings, names)
+    tokens = usage if isinstance(usage, dict) else {}
+    row.update({"served_model": served, "from_cache": from_cache, "accepted": accepted,
+                "input_tokens": tokens.get("promptTokenCount"),
+                "output_tokens": tokens.get("candidatesTokenCount"),
+                "latency_seconds": latency, "mention_texts": mentions})
+    return row
+
+
+def cached_record(spec: Dict[str, Any], chunk: dict, run_id: str, key: str,
+                  settings: Dict[str, Any], names: Dict[str, str],
+                  cached: Dict[str, Any]) -> Dict[str, Any]:
+    """A record served from the cache, which carries the run that produced the answer."""
+    return chunk_record(spec, chunk, run_id, key, settings, names, True,
+                        bool(cached.get("accepted")), None, None,
+                        cached.get("mention_texts") or [],
+                        str(cached.get("served_model") or spec["model"]))
+
+
+def count_cached(counters: Dict[str, Any], cached: Dict[str, Any]) -> None:
+    """Count one cached answer the same way a fresh one is counted."""
+    counters["cached"] = counters["cached"] + 1
+    if cached.get("mention_errors"):
+        counters["mention_errors"] = counters["mention_errors"] + 1
+    if not cached.get("accepted"):
+        counters["schema_errors"] = counters["schema_errors"] + 1
+        for reason in cached.get("reasons") or ["cached schema failure"]:
+            count_reason(counters, reason)
+        return
+    counters["valid"] = counters["valid"] + 1
+    if cached.get("empty"):
+        counters["empty"] = counters["empty"] + 1
+
+
 async def run_chunk(spec: Dict[str, Any], client: JSONProvider, chunk: dict, ontology: Ontology,
                     schema: Dict[str, Any], pacer: Pacer, store: cache.FileStore, run_id: str,
-                    attempts: int, section_aware: bool,
-                    counters: Dict[str, Any]) -> None:
+                    attempts: int, section_aware: bool, counters: Dict[str, Any],
+                    settings: Dict[str, Any], names: Dict[str, str]) -> None:
     """One chunk through one provider: cache, call, validate, count, and keep the trace."""
     key = result_key(chunk, spec["model"])
     stored = await store.get(key)
     if isinstance(stored, str):
-        counters["cached"] = counters["cached"] + 1
         cached = json.loads(stored)
-        if not cached.get("accepted"):
-            counters["schema_errors"] = counters["schema_errors"] + 1
-            for reason in cached.get("reasons") or ["cached schema failure"]:
-                count_reason(counters, reason)
-        elif cached.get("empty"):
-            counters["valid"] = counters["valid"] + 1
-            counters["empty"] = counters["empty"] + 1
-        else:
-            counters["valid"] = counters["valid"] + 1
-        counters["records"].append({"provider": spec["provider"], "model": spec["model"],
-                                    "chunk_id": chunk["chunk_id"], "run_id": run_id,
-                                    "from_cache": True, "input_tokens": None,
-                                    "output_tokens": None, "latency_seconds": None,
-                                    "accepted": bool(cached.get("accepted"))})
+        count_cached(counters, cached)
+        counters["records"].append(cached_record(spec, chunk, run_id, key, settings, names,
+                                                 cached))
         return
-    prompt = build_prompt(chunk, ontology, section_aware=section_aware)
+    prompt = extended_prompt(chunk, ontology, section_aware)
     started = time.monotonic()
     outcome = await call_with_retries(client, prompt, schema, pacer, attempts)
     latency = round(time.monotonic() - started, 3)
@@ -314,62 +517,76 @@ async def run_chunk(spec: Dict[str, Any], client: JSONProvider, chunk: dict, ont
     if outcome["result"] is None:
         counters["failed"] = counters["failed"] + 1
         count_kind(counters, outcome["kind"])
-        counters["records"].append({"provider": spec["provider"], "model": spec["model"],
-                                    "chunk_id": chunk["chunk_id"], "run_id": run_id,
-                                    "from_cache": False, "input_tokens": None,
-                                    "output_tokens": None, "latency_seconds": latency,
-                                    "accepted": False})
+        counters["records"].append(chunk_record(spec, chunk, run_id, key, settings, names, False,
+                                                False, None, latency, [], spec["model"]))
         return
     result = outcome["result"]
     usage = result.get("usage")
     add_tokens(counters, usage)
-    record = validated_record(result.get("raw_text"), chunk, ontology)
-    empty = not record.get("entities") and not record.get("relationships")
-    reasons = []
-    if result.get("raw_text") is None:
+    served = served_model_of(result, spec["model"])
+    raw_text = result.get("raw_text")
+    payload = parse_payload(raw_text)
+    mentions = mention_texts(payload)
+    mention_failures = mention_problems(payload, str(chunk.get("text") or ""))
+    if raw_text is None:
         counters["unreadable"] = counters["unreadable"] + 1
+    checked_text = raw_text
+    if payload is not None:
+        checked_text = json.dumps(strip_mentions(payload))
+    record = validated_record(checked_text, chunk, ontology)
+    empty = not record.get("entities") and not record.get("relationships")
+    reasons: List[str] = []
+    for problem in mention_failures:
+        reasons.append(reason_of(problem))
+    if mention_failures:
+        counters["mention_errors"] = counters["mention_errors"] + 1
+    if raw_text is None:
         reasons.append("no usable response text")
-    if record.get("accepted"):
+    if record.get("accepted") and not mention_failures:
         counters["valid"] = counters["valid"] + 1
         if empty:
             counters["empty"] = counters["empty"] + 1
     else:
         counters["schema_errors"] = counters["schema_errors"] + 1
-        for problem in record.get("problems") or ["schema failure with no reason"]:
+        for problem in record.get("problems") or []:
             reasons.append(reason_of(problem))
+        if not reasons:
+            reasons.append("schema failure with no reason")
     for reason in reasons:
         count_reason(counters, reason)
-    await store.set(key, json.dumps({"accepted": bool(record.get("accepted")), "empty": empty,
-                                     "reasons": reasons, "run_id": run_id}))
-    counters["records"].append({"provider": spec["provider"], "model": spec["model"],
-                                "chunk_id": chunk["chunk_id"], "run_id": run_id,
-                                "from_cache": False,
-                                "input_tokens": usage.get("promptTokenCount")
-                                if isinstance(usage, dict) else None,
-                                "output_tokens": usage.get("candidatesTokenCount")
-                                if isinstance(usage, dict) else None,
-                                "latency_seconds": latency,
-                                "accepted": bool(record.get("accepted"))})
+    accepted = bool(record.get("accepted")) and not mention_failures
+    await store.set(key, json.dumps({"accepted": accepted, "empty": empty, "reasons": reasons,
+                                     "run_id": run_id, "served_model": served,
+                                     "mention_texts": mentions}))
+    counters["records"].append(chunk_record(spec, chunk, run_id, key, settings, names, False,
+                                            accepted, usage, latency, mentions, served))
 
 
 async def run_provider(spec: Dict[str, Any], chunks: List[dict], ontology: Ontology,
                        store: cache.FileStore, run_id: str, attempts: int,
-                       section_aware: bool, client: Optional[JSONProvider] = None) -> Dict[str, Any]:
+                       section_aware: bool, settings: Dict[str, Any],
+                       client: Optional[JSONProvider] = None) -> Dict[str, Any]:
     """Every chunk through one provider, alone, so a failure here cannot reach the others."""
     counters = empty_counters()
     counters["chunks"] = len(chunks)
+    warning = cap_warning(spec, len(chunks))
+    if warning:
+        print("  " + warning)
     client = client or build_client(spec)
     ready, reason = client_ready(client)
     if not ready:
         counters["status"] = "skipped: " + reason
         return counters
-    schema = common_schema(ontology)
+    schema = extended_schema(ontology)
     pacer = Pacer(spec["rpm"], spec["tpm"])
+    names = company_names()
     started = time.monotonic()
     for chunk in chunks:
         await run_chunk(spec, client, chunk, ontology, schema, pacer, store, run_id, attempts,
-                        section_aware, counters)
+                        section_aware, counters, settings, names)
     counters["wall_seconds"] = round(time.monotonic() - started, 2)
+    if warning:
+        counters["status"] = "ran, but " + warning
     return counters
 
 
@@ -385,6 +602,7 @@ def provider_row(spec: Dict[str, Any], counters: Dict[str, Any]) -> Dict[str, An
             "status": counters["status"], "chunks": counters["chunks"],
             "attempted": attempted, "cached": counters["cached"],
             "valid": counters["valid"], "schema_errors": counters["schema_errors"],
+            "mention_errors": counters["mention_errors"],
             "empty": counters["empty"], "retried": counters["retried"],
             "failed": counters["failed"], "unreadable": counters["unreadable"],
             "input_tokens": counters["input_tokens"], "output_tokens": counters["output_tokens"],
@@ -403,9 +621,26 @@ def build_report(rows: List[Dict[str, Any]], selected: Dict[str, Any], run_id: s
                        "counts": selected["counts"], "by_form": selected["by_form"],
                        "by_ticker": selected["by_ticker"]},
             "columns": list(COLUMNS), "providers": rows,
+            "record_fields": {"attached_by_this_file": [
+                "company", "form", "period", "section", "chunk_id", "provider",
+                "requested_model", "served_model", "input_tokens", "output_tokens",
+                "latency_seconds", "run_id", "cache_key", "prompt_version", "schema_version",
+                "extracted_at"],
+                "produced_by_the_model": ["mention_text on every entity, new here",
+                                          "evidence and confidence on every entity and every "
+                                          "relationship, already in the shared schema"],
+                "not_asked_of_the_model": "every field in the first list is attached after the "
+                                          "call, so it cannot differ between providers"},
+            "comparable_with": ("nothing older than this file: the prompt and the schema carry "
+                                "mention_text, so these numbers are not comparable with her "
+                                "12,000-chunk run or with stage 04's report. The three providers "
+                                "here are comparable with each other because they send the same "
+                                "prompt and the same schema"),
             "not_measured": ["no live provider call was made when this file was tested; the "
                              "numbers only exist after a real run",
-                             "cost in money is not measured: every configured model is free tier"]}
+                             "cost in money is not measured: every configured model is free tier",
+                             "whether a provider honours mention_text at all is measured here, "
+                             "not assumed: a missing mention counts as a schema error"]}
 
 
 def cell(value: Any) -> str:
@@ -441,6 +676,8 @@ def markdown_report(report: Dict[str, Any]) -> str:
     lines.append("Method, shared by all three: " + report["method"]["prompt"] + "; "
                  + report["method"]["schema"] + "; " + report["method"]["validation"] + ".")
     lines.append("")
+    lines.append("Comparability: " + report["comparable_with"] + ".")
+    lines.append("")
     lines.append("Not measured:")
     for note in report["not_measured"]:
         lines.append("- " + note)
@@ -471,7 +708,7 @@ def print_report(report: Dict[str, Any]) -> None:
 
 async def run_comparison(specs: List[Dict[str, Any]], chunks: List[dict], ontology: Ontology,
                          store: cache.FileStore, run_id: str, attempts: int,
-                         section_aware: bool,
+                         section_aware: bool, settings: Dict[str, Any],
                          clients: Optional[Dict[str, Any]] = None) -> Tuple[List[Dict[str, Any]],
                                                                              List[Dict[str, Any]]]:
     """Each provider in turn, each one isolated, then one row per provider and every record."""
@@ -483,7 +720,7 @@ async def run_comparison(specs: List[Dict[str, Any]], chunks: List[dict], ontolo
             client = clients.get(spec["provider"])
         try:
             counters = await run_provider(spec, chunks, ontology, store, run_id, attempts,
-                                          section_aware, client)
+                                          section_aware, settings, client)
         except Exception as error:  # one provider's crash must not end the other two
             counters = empty_counters()
             counters["chunks"] = len(chunks)
@@ -520,17 +757,21 @@ def main(argv: List[str] = None) -> int:
         return 1
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     store = cache.FileStore(CACHE_PATH)
-    print("")
-    print("Providers, one at a time: " + ", ".join(spec["provider"] for spec in specs))
-    rows, records = asyncio.run(run_comparison(specs, selected["chunks"], ontology, store, run_id,
-                                               args.attempts, plan.section_aware))
-    settings = {"prompt": "build_prompt() from app/extraction/pipeline.py, version " + PROMPT_VERSION,
-                "schema": "common_schema(ontology) from the same module",
-                "validation": "validated_record() from the same module",
+    settings = {"prompt": "build_prompt() from app/extraction/pipeline.py, version " + PROMPT_VERSION
+                          + ", plus one appended mention_text instruction",
+                "schema": "common_schema(ontology) from the same module, plus one entity field, "
+                          "mention_text",
+                "validation": "validated_record() from the same module, on the answer with "
+                              "mention_text removed, plus a verbatim mention check here",
                 "ontology": "configs/ontology.json through app/graph/ontology.py",
+                "schema_version": ontology.fingerprint(),
                 "temperature": "none: JSONProvider is built without one, as the pipeline builds it",
                 "section_aware": plan.section_aware, "attempts_per_chunk": args.attempts,
                 "cache_key": "SHA-256 over chunk text, prompt version and the model id"}
+    print("")
+    print("Providers, one at a time: " + ", ".join(spec["provider"] for spec in specs))
+    rows, records = asyncio.run(run_comparison(specs, selected["chunks"], ontology, store, run_id,
+                                               args.attempts, plan.section_aware, settings))
     report = build_report(rows, selected, run_id, settings)
     support.write_json(REPORT_JSON, report)
     REPORT_MARKDOWN.parent.mkdir(parents=True, exist_ok=True)

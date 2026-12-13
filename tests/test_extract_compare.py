@@ -49,10 +49,10 @@ def valid_answer(chunk_id: str) -> str:
         "entities": [
             {"canonical_name": "Acme Corp", "entity_type": "Company", "aliases": [],
              "description": "A company.", "source_chunk_id": chunk_id, "confidence": 0.9,
-             "evidence": QUOTE},
+             "evidence": QUOTE, "mention_text": "Acme Corp"},
             {"canonical_name": "Widget Engine", "entity_type": "Technology", "aliases": [],
              "description": "A technology.", "source_chunk_id": chunk_id, "confidence": 0.9,
-             "evidence": QUOTE}],
+             "evidence": QUOTE, "mention_text": "Widget Engine"}],
         "relationships": [
             {"source_entity": "Acme Corp", "target_entity": "Widget Engine",
              "relationship_type": "DEVELOPS", "source_chunk_id": chunk_id,
@@ -97,9 +97,12 @@ def answers(chunk_list: list, prompt_tokens: int = 100) -> list:
     return [good_result(valid_answer(item["chunk_id"]), prompt_tokens) for item in chunk_list]
 
 
+SETTINGS = {"schema_version": "schema-test"}
+
+
 def run(specs, clients, chunk_list, store, attempts: int = 1):
     return asyncio.run(stage.run_comparison(specs, chunk_list, ONTOLOGY, store, "run-1",
-                                            attempts, True, clients))
+                                            attempts, True, SETTINGS, clients))
 
 
 def test_one_provider_failing_leaves_the_other_two_intact(tmp_path):
@@ -283,3 +286,124 @@ def test_the_cache_key_is_a_sha256_over_text_prompt_and_model():
     body = key.replace("extractcompare:result:", "")
     assert len(body) == 64
     assert int(body, 16) >= 0
+
+
+def test_the_schema_sent_adds_only_mention_text_to_the_shared_one():
+    shared = stage.common_schema(ONTOLOGY)
+    extended = stage.extended_schema(ONTOLOGY)
+    shared_fields = set(shared["$defs"]["EntityExtraction"]["properties"])
+    extended_fields = set(extended["$defs"]["EntityExtraction"]["properties"])
+    assert extended_fields - shared_fields == {stage.MENTION_FIELD}
+    assert stage.MENTION_FIELD in extended["$defs"]["EntityExtraction"]["required"]
+    assert shared["$defs"]["RelationshipExtraction"] == \
+        extended["$defs"]["RelationshipExtraction"]
+    assert "evidence" in shared["$defs"]["RelationshipExtraction"]["properties"]
+    assert "confidence" in shared["$defs"]["EntityExtraction"]["properties"]
+
+
+def test_the_prompt_starts_from_the_shared_builder_and_asks_for_mention_text():
+    shared = stage.build_prompt(chunk("chunk-1"), ONTOLOGY, section_aware=True)
+    extended = stage.extended_prompt(chunk("chunk-1"), ONTOLOGY, True)
+    assert extended.startswith(shared)
+    assert stage.MENTION_INSTRUCTIONS.strip() in extended
+
+
+def test_an_answer_without_mention_text_counts_a_mention_error(tmp_path):
+    chunk_list = chunks(1)
+    answer = json.loads(valid_answer("chunk-1"))
+    for entity in answer["entities"]:
+        del entity[stage.MENTION_FIELD]
+    client = FakeClient([good_result(json.dumps(answer))])
+    rows, records = run([spec("gemini")], {"gemini": client}, chunk_list,
+                        cache.FileStore(tmp_path / "cache.jsonl"))
+    assert rows[0]["mention_errors"] == 1
+    assert rows[0]["schema_errors"] == 1
+    assert rows[0]["valid"] == 0
+    assert records[0]["accepted"] is False
+
+
+def test_a_mention_text_that_is_not_in_the_chunk_counts_a_mention_error(tmp_path):
+    chunk_list = chunks(1)
+    answer = json.loads(valid_answer("chunk-1"))
+    answer["entities"][0][stage.MENTION_FIELD] = "Acme Corporation Holdings"
+    client = FakeClient([good_result(json.dumps(answer))])
+    rows, _ = run([spec("gemini")], {"gemini": client}, chunk_list,
+                  cache.FileStore(tmp_path / "cache.jsonl"))
+    assert rows[0]["mention_errors"] == 1
+    assert any("not in the chunk" in reason for reason in rows[0]["schema_errors_by_reason"])
+
+
+def test_every_record_carries_the_attached_metadata(tmp_path):
+    chunk_list = [dict(chunk("chunk-1"), ticker="MSFT", form="10-K", period="2026-06-30",
+                       item_id="1")]
+    client = FakeClient([good_result(valid_answer("chunk-1"))])
+    _, records = run([spec("gemini")], {"gemini": client}, chunk_list,
+                     cache.FileStore(tmp_path / "cache.jsonl"))
+    row = records[0]
+    for field in ("company", "form", "period", "section", "chunk_id", "provider",
+                  "requested_model", "served_model", "input_tokens", "output_tokens",
+                  "latency_seconds", "run_id", "cache_key", "prompt_version", "schema_version",
+                  "extracted_at"):
+        assert field in row
+    assert row["company"] == "Microsoft"
+    assert row["form"] == "10-K"
+    assert row["section"] == "1"
+    assert row["run_id"] == "run-1"
+    assert row["mention_texts"] == ["Acme Corp", "Widget Engine"]
+
+
+def test_the_served_model_comes_from_the_provider_when_it_says_so():
+    gemini = {"raw_envelope": json.dumps({"modelVersion": "gemini-4-hydrogen-001"})}
+    other = {"raw_envelope": json.dumps({"model": "vendor/served:free"})}
+    quiet = {"raw_envelope": "{}"}
+    assert stage.served_model_of(gemini, "asked") == "gemini-4-hydrogen-001"
+    assert stage.served_model_of(other, "asked") == "vendor/served:free"
+    assert stage.served_model_of(quiet, "asked") == "asked"
+    assert stage.served_model_of({"raw_envelope": "not json"}, "asked") == "asked"
+
+
+def test_the_report_says_what_is_attached_and_what_the_model_produces():
+    selected = {"chunks": [], "counts": {"chunks_kept": 0, "rows_read": 0, "kept_by_form": 0,
+                                         "dropped_other_form": 0, "dropped_missing_form": 0,
+                                         "kept_by_ticker": 0, "dropped_by_ticker": 0,
+                                         "kept_by_year": 0, "dropped_by_year": 0,
+                                         "dropped_by_cap": 0},
+                "source": {"path": "p", "bytes": 0, "sha256": "s"},
+                "filters": {"tickers": [], "years": [], "max_chunks": 0},
+                "by_form": {}, "by_ticker": {}, "filings": []}
+    report = stage.build_report([], selected, "run-1", {"prompt": "p", "schema": "s",
+                                                        "validation": "v"})
+    fields = report["record_fields"]
+    assert "served_model" in fields["attached_by_this_file"]
+    assert any("mention_text" in item for item in fields["produced_by_the_model"])
+    assert "not comparable" in report["comparable_with"]
+    assert "12,000-chunk" in report["comparable_with"]
+
+
+def test_all_three_providers_receive_the_identical_prompt_and_schema(tmp_path):
+    chunk_list = chunks(1)
+    seen = {}
+
+    class RecordingClient(FakeClient):
+        """A fake client that keeps the prompt and schema it was given."""
+
+        def __init__(self, name, steps):
+            FakeClient.__init__(self, steps)
+            self.name = name
+
+        def call(self, prompt, schema):
+            seen.setdefault(self.name, []).append((prompt, json.dumps(schema, sort_keys=True)))
+            return FakeClient.call(self, prompt, schema)
+
+    clients = {"gemini": RecordingClient("gemini", answers(chunk_list)),
+               "groq": RecordingClient("groq", answers(chunk_list)),
+               "openrouter": RecordingClient("openrouter", answers(chunk_list))}
+    specs = [spec("gemini"), spec("groq"), spec("openrouter")]
+    run(specs, clients, chunk_list, cache.FileStore(tmp_path / "cache.jsonl"))
+    prompts = {seen[name][0][0] for name in seen}
+    schemas = {seen[name][0][1] for name in seen}
+    assert len(seen) == 3
+    assert len(prompts) == 1
+    assert len(schemas) == 1
+    assert stage.MENTION_INSTRUCTIONS.strip() in prompts.pop()
+    assert stage.MENTION_FIELD in schemas.pop()
