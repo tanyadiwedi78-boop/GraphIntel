@@ -1,20 +1,34 @@
 """Step 03 of the extraction phase: one report for the run step 02 recorded.
 
-It reads data/extraction_phase/run_state.json and writes reports/extraction_phase/
-report.md and report.json. It leads with the numbers the run is read for: chunks
-selected, prepared and recorded, chunks never extracted, the schema error rate,
-rate-limit failures, retries, breaker trips and tokens, then one row per provider
-with latency.
+It reads data/extraction_phase/run_state.json, the records and the trace, and
+writes reports/extraction_phase/report.md and report.json.
 
-Every edge case step 02 can count is listed with the outcome it has, including the
-ones that did not happen, so a reader can tell "zero" from "not measured".
+The report leads with the numbers a run is judged by: latency (p50, p95, average),
+tokens in and out, tokens per second, valid JSON percentage, schema validation
+percentage, entities and relationships per chunk, and requests per 1,000 chunks.
+Valid JSON and schema validation are kept apart on purpose: the first is "it parsed
+as JSON at all", the second is "it parsed and satisfied the structure". Neither
+implies the other.
+
+Money is not printed as a currency figure, because every configured model is free
+tier and a fake rupee number would be worse than none. The real budget figure on a
+free tier is requests per 1,000 chunks, so that is the one reported.
+
+Schema failures are listed with their reason, a count and one truncated example,
+so a line like "entity 1 type COMPANY is not in the vocabulary" can be acted on.
+
+Precision, recall and F1 need gold labels: pass --labels with a JSON file mapping
+chunk id to reviewed entities and relationships. Without it the report says they
+are not measured rather than printing zero.
 
 Run:  python app/extraction/03_report.py
+      python app/extraction/03_report.py --labels data/gold_labels.json
 """
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -32,15 +46,15 @@ REPORTS_DIR = REPO_ROOT / "reports" / "extraction_phase"
 REPORT_JSON = REPORTS_DIR / "report.json"
 REPORT_MARKDOWN = REPORTS_DIR / "report.md"
 
-PROVIDER_COLUMNS = ("provider", "model", "status", "concurrency", "attempted", "valid",
-                    "schema_errors", "empty", "failed", "refusals", "retries",
-                    "waited_seconds", "breaker_trips", "json_object_switches",
-                    "input_tokens", "output_tokens", "latency_p50", "latency_p95",
-                    "latency_mean", "wall_seconds", "success_rate", "schema_error_rate")
+PROVIDER_COLUMNS = ("provider", "model", "format", "status", "attempted", "valid",
+                    "json_parsed", "schema_errors", "empty", "failed", "refusals", "retries",
+                    "breaker_trips", "requests", "input_tokens", "output_tokens",
+                    "latency_p50", "latency_p95", "latency_mean", "tokens_per_second",
+                    "entities_per_chunk", "relationships_per_chunk", "valid_json_percent",
+                    "schema_valid_percent", "wall_seconds")
 
 EDGE_OUTCOMES = {
-    "preflight_short": "dropped before any call: under 35 words",
-    "preflight_low_alpha": "dropped before any call: under 55% letters",
+    "preflight_short": "dropped before any call: under 20 words",
     "boilerplate_empty": "answered with an empty record and no call",
     "checkpoint_skipped": "already recorded by an earlier run, so no task was spawned",
     "cache_hit": "the stored answer was reused and the chunk was not sent again",
@@ -53,7 +67,7 @@ EDGE_OUTCOMES = {
     "chunk_id_fixed": "the answer named another chunk id, replaced with the true one",
     "fiscal_year_fixed": "the answer gave another fiscal year, replaced with the chunk's",
     "extra_field_stripped": "a field outside her structure was removed before writing",
-    "json_object_switch": "the provider refused the strict schema, so json_object was used",
+    "json_object_switch": "the provider refused the strict schema mid-run, json_object used",
     "rate_limit_failed": "refused on every attempt; the chunk was not extracted here",
     "model_rejected": "the provider refused the request outright and was stopped",
     "breaker_trip": "a chunk was skipped because the provider's breaker had tripped",
@@ -62,12 +76,16 @@ EDGE_OUTCOMES = {
     "resumed_run": "a run state already existed, so this run continued rather than started over",
 }
 
+NORMALISER = re.compile(r"[^a-z0-9]+")
+
 
 def parse_args(argv: List[str] = None) -> argparse.Namespace:
-    """Only a switch for how much to print; the paths are fixed by the phase."""
+    """Only a switch for how much to print, and where the gold labels live."""
     parser = argparse.ArgumentParser(description="Report the extraction run.")
     parser.add_argument("--show", type=int, default=12,
                         help="how many schema reasons to print per provider (default: 12)")
+    parser.add_argument("--labels", default="",
+                        help="a JSON file of reviewed labels, for precision, recall and F1")
     return parser.parse_args(argv)
 
 
@@ -97,35 +115,95 @@ def ratio(numerator: int, denominator: int) -> Optional[float]:
     return round(numerator / denominator, 4)
 
 
+def percent(numerator: int, denominator: int) -> Optional[float]:
+    """A percentage with two decimals, or None when there is nothing to divide by."""
+    share = ratio(numerator, denominator)
+    if share is None:
+        return None
+    return round(share * 100, 2)
+
+
+def tokens_per_second(output_tokens: int, generation_seconds: float) -> Optional[float]:
+    """Output tokens over generation time only, so an instant failure cannot inflate it."""
+    if generation_seconds <= 0:
+        return None
+    return round(output_tokens / generation_seconds, 2)
+
+
+def per_thousand(requests: int, chunks: int) -> Optional[float]:
+    """Requests consumed per 1,000 chunks: the budget figure on a free tier."""
+    if chunks <= 0:
+        return None
+    return round(requests / chunks * 1000, 1)
+
+
 def lead_numbers(state: Dict[str, Any]) -> Dict[str, Any]:
     """The numbers the report leads with, summed over every provider."""
     providers = state.get("providers") or []
     attempted = 0
     schema_errors = 0
+    valid = 0
+    json_parsed = 0
     refusals = 0
     retries = 0
     breaker_trips = 0
     tokens_in = 0
     tokens_out = 0
+    generation = 0.0
+    entities = 0
+    relationships = 0
+    requests = 0
     for row in providers:
         attempted = attempted + row["attempted"]
         schema_errors = schema_errors + row["schema_errors"]
+        valid = valid + row["valid"]
+        json_parsed = json_parsed + row.get("json_parsed", 0)
         refusals = refusals + row["refusals"]
         retries = retries + row["retries"]
         breaker_trips = breaker_trips + row["breaker_trips"]
         tokens_in = tokens_in + (row["input_tokens"] or 0)
         tokens_out = tokens_out + (row["output_tokens"] or 0)
+        generation = generation + float(row.get("generation_seconds") or 0.0)
+        entities = entities + row.get("entities_total", 0)
+        relationships = relationships + row.get("relationships_total", 0)
+        requests = requests + row.get("requests", row["attempted"])
     edge = state.get("edge_cases") or {}
     chunks = state.get("chunks") or {}
+    run_size = chunks.get("for_this_run", chunks.get("prepared", 0))
     return {"chunks_selected": chunks.get("selected", 0),
             "chunks_prepared": chunks.get("prepared", 0),
+            "chunks_in_this_run": run_size,
             "chunks_recorded": chunks.get("records_written", 0),
             "chunks_never_extracted": chunks.get("never_extracted", 0),
-            "attempted": attempted, "schema_error_rate": ratio(schema_errors, attempted),
+            "attempted": attempted, "valid": valid,
+            "latency_p50": worst_latency(providers, "latency_p50"),
+            "latency_p95": worst_latency(providers, "latency_p95"),
+            "latency_mean": worst_latency(providers, "latency_mean"),
+            "input_tokens": tokens_in, "output_tokens": tokens_out,
+            "generation_seconds": round(generation, 3),
+            "tokens_per_second": tokens_per_second(tokens_out, generation),
+            "valid_json_percent": percent(json_parsed, attempted),
+            "schema_valid_percent": percent(valid, attempted),
+            "entities_per_chunk": ratio(entities, valid),
+            "relationships_per_chunk": ratio(relationships, valid),
+            "requests": requests,
+            "requests_per_thousand_chunks": per_thousand(requests, run_size),
+            "schema_error_rate": ratio(schema_errors, attempted),
             "rate_limit_failures": refusals,
             "chunks_lost_to_rate_limits": edge.get("rate_limit_failed", 0),
-            "retries": retries, "breaker_trips": breaker_trips,
-            "input_tokens": tokens_in, "output_tokens": tokens_out}
+            "retries": retries, "breaker_trips": breaker_trips}
+
+
+def worst_latency(providers: List[Dict[str, Any]], field: str) -> Optional[float]:
+    """The slowest provider's value, which is what a 2,000-chunk run is planned around."""
+    best = None
+    for row in providers:
+        value = row.get(field)
+        if value is None:
+            continue
+        if best is None or value > best:
+            best = value
+    return best
 
 
 def build_report(state: Dict[str, Any]) -> Dict[str, Any]:
@@ -139,22 +217,168 @@ def build_report(state: Dict[str, Any]) -> Dict[str, Any]:
             "settings": state.get("settings") or {},
             "preflight": [{"rule": name, "count": preflight.get(name, 0),
                            "outcome": EDGE_OUTCOMES.get(name, "")}
-                          for name in ("preflight_short", "preflight_low_alpha",
-                                       "boilerplate_empty", "sliced_text", "sanitised_text",
-                                       "checkpoint_skipped")],
+                          for name in ("preflight_short", "boilerplate_empty", "sliced_text",
+                                       "sanitised_text", "checkpoint_skipped")],
             "selection": state.get("selection") or {},
+            "schema_failures": schema_failure_rows(providers),
             "edge_cases": [{"case": name, "count": edge.get(name, 0),
                             "outcome": EDGE_OUTCOMES.get(name, "counted, no defined outcome")}
                            for name in EDGE_OUTCOMES],
+            "money": ("every configured model is free tier, so money cost is zero; the budget "
+                      "figure that matters is requests per 1,000 chunks"),
             "not_measured": [
                 "no live provider call was made when this phase was built; the numbers only "
                 "exist after a real run",
-                "cost in money is not measured: every configured model is free tier",
                 "accuracy is not measured here: a valid record is a schema pass, not a correct "
                 "extraction",
                 "a provider's latency covers the requests it answered, so a provider that "
                 "tripped its breaker early has a latency over fewer chunks",
             ]}
+
+
+def schema_failure_rows(providers: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Every schema failure reason with its count and one example, so it can be acted on."""
+    rows = []
+    for provider in providers:
+        reasons = provider.get("schema_errors_by_reason") or {}
+        examples = provider.get("examples") or {}
+        for reason in sorted(reasons):
+            rows.append({"provider": provider["provider"], "reason": reason,
+                         "count": reasons[reason], "example": examples.get(reason, "")})
+    return rows
+
+
+def normalise_name(name: str) -> str:
+    """Lower case, punctuation to single spaces, spaces collapsed: the entity match key."""
+    return NORMALISER.sub(" ", str(name).lower()).strip()
+
+
+def record_paths() -> List[Path]:
+    """Every records file this run could have written."""
+    paths = []
+    if RECORDS_PATH.exists():
+        paths.append(RECORDS_PATH)
+    if RECORDS_DIR.exists():
+        for item in sorted(RECORDS_DIR.glob("*.jsonl")):
+            paths.append(item)
+    return paths
+
+
+def load_records() -> List[Dict[str, Any]]:
+    """Every written record, from the single file or the per-provider files."""
+    records = []
+    for path in record_paths():
+        with path.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                line = line.strip()
+                if line:
+                    records.append(json.loads(line))
+    return records
+
+
+def predicted_sets(record: Dict[str, Any]) -> Dict[str, Any]:
+    """The entity names and the relationship triples a record asserts, normalised."""
+    names: Dict[str, str] = {}
+    for entity in record.get("entities") or []:
+        canonical_id = str(entity.get("canonical_id") or "")
+        names[canonical_id] = normalise_name(entity.get("canonical_name") or "")
+    entities = set()
+    for value in names.values():
+        entities.add(value)
+    relationships = set()
+    for row in record.get("relationships") or []:
+        source = names.get(str(row.get("source") or ""), "")
+        target = names.get(str(row.get("target") or ""), "")
+        kind = str(row.get("type") or "")
+        relationships.add((source, target, kind))
+    return {"entities": entities, "relationships": relationships}
+
+
+def gold_sets(label: Dict[str, Any]) -> Dict[str, Any]:
+    """The reviewed entity names and relationship triples, normalised the same way."""
+    entities = set()
+    for name in label.get("entities") or []:
+        entities.add(normalise_name(name))
+    relationships = set()
+    for row in label.get("relationships") or []:
+        relationships.add((normalise_name(row.get("source") or ""),
+                           normalise_name(row.get("target") or ""),
+                           str(row.get("type") or "")))
+    return {"entities": entities, "relationships": relationships}
+
+
+def score(labels: Dict[str, Any], records: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Precision, recall and F1 for entities and relationships over the labelled chunks."""
+    scored = 0
+    found = 0
+    counts = {"entity_true": 0, "entity_false": 0, "entity_missed": 0,
+              "relationship_true": 0, "relationship_false": 0, "relationship_missed": 0}
+    for record in records:
+        chunk_id = str((record.get("metadata") or {}).get("chunk_id") or "")
+        if chunk_id not in labels:
+            continue
+        scored = scored + 1
+        predicted = predicted_sets(record)
+        gold = gold_sets(labels[chunk_id])
+        found = found + 1
+        for name in predicted["entities"]:
+            if name in gold["entities"]:
+                counts["entity_true"] = counts["entity_true"] + 1
+            else:
+                counts["entity_false"] = counts["entity_false"] + 1
+        for name in gold["entities"]:
+            if name not in predicted["entities"]:
+                counts["entity_missed"] = counts["entity_missed"] + 1
+        for triple in predicted["relationships"]:
+            if triple in gold["relationships"]:
+                counts["relationship_true"] = counts["relationship_true"] + 1
+            else:
+                counts["relationship_false"] = counts["relationship_false"] + 1
+        for triple in gold["relationships"]:
+            if triple not in predicted["relationships"]:
+                counts["relationship_missed"] = counts["relationship_missed"] + 1
+    return {"labelled_chunks": len(labels), "chunks_scored": scored,
+            "chunks_with_a_record": found, "counts": counts,
+            "entity": scores_from(counts["entity_true"], counts["entity_false"],
+                                  counts["entity_missed"]),
+            "relationship": scores_from(counts["relationship_true"],
+                                        counts["relationship_false"],
+                                        counts["relationship_missed"])}
+
+
+def scores_from(true: int, false: int, missed: int) -> Dict[str, Optional[float]]:
+    """Precision, recall and F1 from the three counts, None where the denominator is zero."""
+    precision = None
+    if true + false > 0:
+        precision = round(true / (true + false), 4)
+    recall = None
+    if true + missed > 0:
+        recall = round(true / (true + missed), 4)
+    f1 = None
+    if precision is not None and recall is not None and precision + recall > 0:
+        f1 = round(2 * precision * recall / (precision + recall), 4)
+    return {"precision": precision, "recall": recall, "f1": f1,
+            "true": true, "false": false, "missed": missed}
+
+
+def accuracy_block(labels_path: str) -> Dict[str, Any]:
+    """The scored block, or a plain statement that nothing was measured."""
+    if not labels_path:
+        return {"measured": False,
+                "note": "P/R/F1 not measured, no labelled set"}
+    path = Path(labels_path)
+    if not path.exists():
+        return {"measured": False,
+                "note": "P/R/F1 not measured, labelled set not found: " + str(path)}
+    labels = json.loads(path.read_text(encoding="utf-8"))
+    records = load_records()
+    block = score(labels, records)
+    block["measured"] = True
+    block["labels_path"] = str(path)
+    block["normalisation"] = ("canonical names lower cased, every run of characters that is "
+                              "not a-z or 0-9 turned into one space, spaces collapsed and "
+                              "trimmed; no suffix stripping, no fuzzy matching")
+    return block
 
 
 def cell(value: Any) -> str:
@@ -165,7 +389,7 @@ def cell(value: Any) -> str:
 
 
 def markdown_report(report: Dict[str, Any]) -> str:
-    """One page: the lead numbers, the provider table, the pre-flight table, the edge cases."""
+    """The whole report: lead numbers, providers, schema reasons, pre-flight, accuracy."""
     lead = report["lead"]
     lines = ["# Extraction phase: one corpus, mode " + str(report["mode"]), ""]
     lines.append("Run " + str(report["run_id"]) + ", built " + report["built_at"] + ".")
@@ -174,32 +398,79 @@ def markdown_report(report: Dict[str, Any]) -> str:
     lines.append("| --- | --- |")
     lines.append("| chunks selected | " + str(lead["chunks_selected"]) + " |")
     lines.append("| chunks prepared | " + str(lead["chunks_prepared"]) + " |")
+    lines.append("| chunks in this run | " + str(lead["chunks_in_this_run"]) + " |")
     lines.append("| records written | " + str(lead["chunks_recorded"]) + " |")
     lines.append("| chunks never extracted | " + str(lead["chunks_never_extracted"]) + " |")
+    lines.append("| p50 latency (s) | " + cell(lead["latency_p50"]) + " |")
+    lines.append("| p95 latency (s) | " + cell(lead["latency_p95"]) + " |")
+    lines.append("| average latency (s) | " + cell(lead["latency_mean"]) + " |")
+    lines.append("| input tokens | " + str(lead["input_tokens"]) + " |")
+    lines.append("| output tokens | " + str(lead["output_tokens"]) + " |")
+    lines.append("| tokens per second | " + cell(lead["tokens_per_second"]) + " |")
+    lines.append("| valid JSON percentage | " + cell(lead["valid_json_percent"]) + " |")
+    lines.append("| schema validation percentage | " + cell(lead["schema_valid_percent"]) + " |")
+    lines.append("| entities per chunk | " + cell(lead["entities_per_chunk"]) + " |")
+    lines.append("| relationships per chunk | " + cell(lead["relationships_per_chunk"]) + " |")
+    lines.append("| requests per 1,000 chunks | "
+                 + cell(lead["requests_per_thousand_chunks"]) + " |")
     lines.append("| schema error rate | " + cell(lead["schema_error_rate"]) + " |")
     lines.append("| rate-limit failures | " + str(lead["rate_limit_failures"]) + " |")
     lines.append("| chunks lost to rate limits | " + str(lead["chunks_lost_to_rate_limits"]) + " |")
     lines.append("| retries | " + str(lead["retries"]) + " |")
     lines.append("| breaker trips | " + str(lead["breaker_trips"]) + " |")
-    lines.append("| input tokens | " + str(lead["input_tokens"]) + " |")
-    lines.append("| output tokens | " + str(lead["output_tokens"]) + " |")
+    lines.append("")
+    lines.append("Tokens per second is output tokens over generation time only, the time "
+                 "the provider spent answering; a call that failed instantly is not in it.")
+    lines.append("Valid JSON is \"it parsed at all\"; schema validation is \"it parsed and "
+                 "satisfied the structure\". They are separate on purpose.")
+    lines.append("Money cost is zero: every configured model is free tier. The budget figure "
+                 "is requests per 1,000 chunks.")
     lines.append("")
     lines.append("| " + " | ".join(PROVIDER_COLUMNS) + " |")
     lines.append("| " + " | ".join(["---"] * len(PROVIDER_COLUMNS)) + " |")
     for row in report["providers"]:
         lines.append("| " + " | ".join(cell(row.get(name)) for name in PROVIDER_COLUMNS) + " |")
     lines.append("")
-    lines.append("| pre-flight rule | chunks | outcome |")
+    lines.append("## Schema failures, with an example each")
+    lines.append("")
+    if report["schema_failures"]:
+        lines.append("| provider | reason | count | example |")
+        lines.append("| --- | --- | --- | --- |")
+        for row in report["schema_failures"]:
+            lines.append("| " + row["provider"] + " | " + row["reason"] + " | "
+                         + str(row["count"]) + " | " + row["example"] + " |")
+    else:
+        lines.append("No schema failure was recorded.")
+    lines.append("")
+    lines.append("## Pre-flight")
+    lines.append("")
+    lines.append("| rule | chunks | outcome |")
     lines.append("| --- | --- | --- |")
     for row in report["preflight"]:
         lines.append("| " + row["rule"] + " | " + str(row["count"]) + " | " + row["outcome"] + " |")
     lines.append("")
-    lines.append("| provider | schema errors by reason |")
-    lines.append("| --- | --- |")
-    for row in report["providers"]:
-        reasons = ", ".join(name + " x" + str(count)
-                            for name, count in sorted((row.get("schema_errors_by_reason") or {}).items()))
-        lines.append("| " + row["provider"] + " | " + (reasons or "none") + " |")
+    accuracy = report.get("accuracy") or {"measured": False,
+                                          "note": "P/R/F1 not measured, no labelled set"}
+    lines.append("## Accuracy")
+    lines.append("")
+    if accuracy.get("measured"):
+        lines.append("Computed on " + str(accuracy["labelled_chunks"]) + " labelled chunks, "
+                     + str(accuracy["chunks_scored"]) + " of which have a record.")
+        lines.append("Labels: " + str(accuracy.get("labels_path")) + ".")
+        lines.append("Normalisation: " + str(accuracy.get("normalisation")) + ".")
+        lines.append("")
+        lines.append("| kind | precision | recall | F1 | true | false | missed |")
+        lines.append("| --- | --- | --- | --- | --- | --- | --- |")
+        for kind in ("entity", "relationship"):
+            block = accuracy[kind]
+            lines.append("| " + kind + " | " + cell(block["precision"]) + " | "
+                         + cell(block["recall"]) + " | " + cell(block["f1"]) + " | "
+                         + str(block["true"]) + " | " + str(block["false"]) + " | "
+                         + str(block["missed"]) + " |")
+    else:
+        lines.append(accuracy.get("note", "P/R/F1 not measured, no labelled set"))
+    lines.append("")
+    lines.append("## Edge cases")
     lines.append("")
     lines.append("| edge case | count | outcome |")
     lines.append("| --- | --- | --- |")
@@ -213,47 +484,57 @@ def markdown_report(report: Dict[str, Any]) -> str:
 
 
 def print_report(report: Dict[str, Any], show: int) -> None:
-    """The lead numbers, then the provider table, then the reasons and the edge cases."""
+    """The lead numbers, the provider table, the schema reasons and the edge cases."""
     lead = report["lead"]
     print("")
     print("Step 03: extraction report, run " + str(report["run_id"])
           + ", mode " + str(report["mode"]))
-    print("  " + "chunks selected".ljust(30) + str(lead["chunks_selected"]))
-    print("  " + "chunks prepared".ljust(30) + str(lead["chunks_prepared"]))
-    print("  " + "records written".ljust(30) + str(lead["chunks_recorded"]))
-    print("  " + "chunks never extracted".ljust(30) + str(lead["chunks_never_extracted"]))
-    print("  " + "schema error rate".ljust(30) + str(lead["schema_error_rate"]))
-    print("  " + "rate-limit failures".ljust(30) + str(lead["rate_limit_failures"]))
-    print("  " + "chunks lost to rate limits".ljust(30) + str(lead["chunks_lost_to_rate_limits"]))
-    print("  " + "retries".ljust(30) + str(lead["retries"]))
-    print("  " + "breaker trips".ljust(30) + str(lead["breaker_trips"]))
-    print("  " + "tokens in / out".ljust(30) + str(lead["input_tokens"]) + " / "
+    print("  " + "chunks selected".ljust(40) + str(lead["chunks_selected"]))
+    print("  " + "chunks prepared".ljust(40) + str(lead["chunks_prepared"]))
+    print("  " + "chunks in this run".ljust(40) + str(lead["chunks_in_this_run"]))
+    print("  " + "records written".ljust(40) + str(lead["chunks_recorded"]))
+    print("  " + "chunks never extracted".ljust(40) + str(lead["chunks_never_extracted"]))
+    print("  " + "p50 / p95 / average latency".ljust(40) + str(lead["latency_p50"]) + " / "
+          + str(lead["latency_p95"]) + " / " + str(lead["latency_mean"]))
+    print("  " + "input / output tokens".ljust(40) + str(lead["input_tokens"]) + " / "
           + str(lead["output_tokens"]))
+    print("  " + "tokens per second".ljust(40) + str(lead["tokens_per_second"]))
+    print("  " + "valid JSON %".ljust(40) + str(lead["valid_json_percent"]))
+    print("  " + "schema validation %".ljust(40) + str(lead["schema_valid_percent"]))
+    print("  " + "entities / relationships per chunk".ljust(40)
+          + str(lead["entities_per_chunk"]) + " / " + str(lead["relationships_per_chunk"]))
+    print("  " + "requests per 1,000 chunks".ljust(40)
+          + str(lead["requests_per_thousand_chunks"]))
+    print("  " + "rate-limit failures".ljust(40) + str(lead["rate_limit_failures"]))
+    print("  " + "retries".ljust(40) + str(lead["retries"]))
+    print("  " + "breaker trips".ljust(40) + str(lead["breaker_trips"]))
     print("")
-    print("  " + "provider".ljust(12) + "attempted".rjust(10) + "valid".rjust(7)
-          + "schema".rjust(8) + "empty".rjust(7) + "failed".rjust(8) + "retries".rjust(9)
-          + "breaker".rjust(9) + "p50s".rjust(8) + "p95s".rjust(8)
-          + "tokens in/out".rjust(16))
+    print("  " + "provider".ljust(12) + "format".rjust(12) + "attempted".rjust(10)
+          + "valid".rjust(7) + "json".rjust(7) + "schema".rjust(8) + "failed".rjust(8)
+          + "p50s".rjust(8) + "tok/s".rjust(8) + "ent/ch".rjust(8))
     for row in report["providers"]:
-        print("  " + str(row["provider"]).ljust(12) + str(row["attempted"]).rjust(10)
-              + str(row["valid"]).rjust(7) + str(row["schema_errors"]).rjust(8)
-              + str(row["empty"]).rjust(7) + str(row["failed"]).rjust(8)
-              + str(row["retries"]).rjust(9) + str(row["breaker_trips"]).rjust(9)
-              + cell(row["latency_p50"]).rjust(8) + cell(row["latency_p95"]).rjust(8)
-              + (str(row["input_tokens"]) + "/" + str(row["output_tokens"])).rjust(16))
+        print("  " + str(row["provider"]).ljust(12) + str(row.get("format", "")).rjust(12)
+              + str(row["attempted"]).rjust(10) + str(row["valid"]).rjust(7)
+              + str(row.get("json_parsed", 0)).rjust(7) + str(row["schema_errors"]).rjust(8)
+              + str(row["failed"]).rjust(8) + cell(row["latency_p50"]).rjust(8)
+              + cell(row.get("tokens_per_second")).rjust(8)
+              + cell(row.get("entities_per_chunk")).rjust(8))
         if row["status"] != "ran":
             print("    " + row["status"])
     print("")
-    print("  pre-flight:")
-    for row in report["preflight"]:
-        print("    " + str(row["count"]).rjust(6) + "  " + row["rule"])
-    print("  schema errors by reason:")
-    for row in report["providers"]:
-        for name, count in sorted((row.get("schema_errors_by_reason") or {}).items())[:show]:
-            print("    " + row["provider"].ljust(12) + str(count).rjust(5) + " x " + name)
-    print("  edge cases:")
-    for row in report["edge_cases"]:
-        print("    " + str(row["count"]).rjust(6) + "  " + row["case"])
+    print("  schema failures, with an example each:")
+    for row in report["schema_failures"][:show]:
+        print("    " + row["provider"].ljust(11) + str(row["count"]).rjust(4) + " x "
+              + row["reason"])
+        if row["example"]:
+            print("        example: " + row["example"])
+    accuracy = report.get("accuracy") or {}
+    if accuracy.get("measured"):
+        print("  accuracy on " + str(accuracy["labelled_chunks"]) + " labelled chunks: "
+              + "entity F1 " + cell(accuracy["entity"]["f1"]) + ", relationship F1 "
+              + cell(accuracy["relationship"]["f1"]))
+    else:
+        print("  " + accuracy.get("note", "P/R/F1 not measured, no labelled set"))
     print("  report -> " + shown(REPORT_MARKDOWN))
     print("  numbers -> " + shown(REPORT_JSON))
 
@@ -274,6 +555,14 @@ def main(argv: List[str] = None) -> int:
         print("Run python app/extraction/02_extract.py first.")
         return 1
     report = build_report(state)
+    for row in report["providers"]:
+        row["tokens_per_second"] = tokens_per_second(row["output_tokens"] or 0,
+                                                     float(row.get("generation_seconds") or 0))
+        row["entities_per_chunk"] = ratio(row.get("entities_total", 0), row["valid"])
+        row["relationships_per_chunk"] = ratio(row.get("relationships_total", 0), row["valid"])
+        row["valid_json_percent"] = percent(row.get("json_parsed", 0), row["attempted"])
+        row["schema_valid_percent"] = percent(row["valid"], row["attempted"])
+    report["accuracy"] = accuracy_block(args.labels)
     report["files"] = {"records": shown(RECORDS_PATH),
                        "records_by_provider": shown(RECORDS_DIR),
                        "trace_lines": count_lines(TRACE_PATH),

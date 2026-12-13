@@ -42,8 +42,9 @@ from app.extraction import result_cache
 from app.extraction.backend_config import BackendConfigError, load_backend_config
 from app.extraction.extract_answers import empty_edges, is_boilerplate, metadata_block, preflight, sanitise, slice_text
 from app.extraction.extract_prompts import (MAX_ATTEMPTS, MAX_CHUNK_CHARS, MAX_ENTITIES,
-                                            MAX_OUTPUT_TOKENS, MAX_RELATIONSHIPS, TEMPERATURE,
-                                            load_vocabulary, strict_schema, system_prompt)
+                                            MAX_OUTPUT_TOKENS, MAX_RELATIONSHIPS, MIN_WORDS,
+                                            TEMPERATURE, load_vocabulary, strict_schema,
+                                            system_prompt)
 from app.extraction.extract_run import (PROMPT_VERSION, Writer, build_user_message,
                                         provider_row, run_provider)
 
@@ -93,6 +94,9 @@ def parse_args(argv: List[str] = None) -> argparse.Namespace:
                         help="attempts per chunk (default: " + str(MAX_ATTEMPTS) + ")")
     parser.add_argument("--rpm-scale", type=float, default=1.0,
                         help="multiply every provider's configured rpm (default: 1.0)")
+    parser.add_argument("--no-probe-formats", dest="probe_formats", action="store_false",
+                        help="skip the one probe call per provider and use the schema-first "
+                             "ladder instead")
     parser.add_argument("--limit", type=int, default=0,
                         help="extract only the first N prepared chunks (0 means all)")
     return parser.parse_args(argv)
@@ -161,8 +165,13 @@ def prepare_chunk(chunk: dict, counts: Dict[str, int]) -> Optional[Dict[str, Any
 
 
 def prepare_chunks(chunks: List[dict]) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
-    """Prepare every chunk once, so no provider pays the screening twice."""
-    counts = {"preflight_short": 0, "preflight_low_alpha": 0, "sliced_text": 0,
+    """Prepare every chunk once, so no provider pays the screening twice.
+
+    One drop rule, so the arithmetic closes: rows read minus dropped equals
+    prepared. Boilerplate is not a drop, it is a prepared chunk that gets an empty
+    record without a call, and it is counted inside prepared.
+    """
+    counts = {"rows_read": len(chunks), "preflight_short": 0, "sliced_text": 0,
               "sanitised_text": 0, "boilerplate_empty": 0, "kept": 0}
     prepared = []
     for chunk in chunks:
@@ -202,10 +211,16 @@ def checkpoint_pairs(path: Path) -> Tuple[set, set]:
     return chunks_done, pairs
 
 
-def summarise(rows: List[Dict[str, Any]], mode: str, prepared: List[Dict[str, Any]],
-              prep_counts: Dict[str, int], edge: Dict[str, int], done: set,
-              records_written: int, resumed: bool) -> Dict[str, Any]:
-    """Everything step 03 needs, in one document."""
+def summarise(rows: List[Dict[str, Any]], mode: str, prepared_total: int,
+              prep_counts: Dict[str, int], edge: Dict[str, int],
+              prepared: List[Dict[str, Any]], done: set, records_written: int,
+              resumed: bool, limit: int) -> Dict[str, Any]:
+    """Everything step 03 needs, in one document.
+
+    `selected` is the number of rows step 01 wrote, `prepared` is what survived the
+    one drop rule, and `for_this_run` is what the limit left. Keeping the three
+    apart is what makes the printed arithmetic close.
+    """
     by_provider: Dict[str, int] = {}
     for row in rows:
         by_provider[row["provider"]] = row["valid"]
@@ -213,16 +228,19 @@ def summarise(rows: List[Dict[str, Any]], mode: str, prepared: List[Dict[str, An
     for item in prepared:
         if item["chunk_id"] not in done:
             never = never + 1
-    for name in ("preflight_short", "preflight_low_alpha", "boilerplate_empty",
-                 "sliced_text", "sanitised_text"):
+    for name in ("preflight_short", "boilerplate_empty", "sliced_text", "sanitised_text"):
         edge[name] = prep_counts.get(name, 0)
     return {"step": "02_extract", "built_at": datetime.now(timezone.utc).isoformat(),
-            "mode": mode, "chunks": {"selected": len(prepared) + prep_counts["preflight_short"]
-                                     + prep_counts["preflight_low_alpha"],
-                                     "prepared": len(prepared),
-                                     "records_written": records_written,
-                                     "never_extracted": never,
-                                     "by_provider": by_provider},
+            "mode": mode,
+            "chunks": {"selected": prep_counts.get("rows_read", 0),
+                       "prepared": prepared_total,
+                       "for_this_run": len(prepared),
+                       "limit": limit,
+                       "dropped_short": prep_counts.get("preflight_short", 0),
+                       "dropped_other": 0,
+                       "records_written": records_written,
+                       "never_extracted": never,
+                       "by_provider": by_provider},
             "preflight": prep_counts, "providers": rows, "edge_cases": edge,
             "resumed": resumed}
 
@@ -231,14 +249,20 @@ def print_summary(state: Dict[str, Any]) -> None:
     """The numbers a person reads before trusting the run."""
     print("")
     print("Step 02: extract, mode " + state["mode"])
-    print("  " + "chunks selected".ljust(32) + str(state["chunks"]["selected"]))
-    print("  " + "chunks prepared".ljust(32) + str(state["chunks"]["prepared"]))
-    print("  " + "records written".ljust(32) + str(state["chunks"]["records_written"]))
-    print("  " + "chunks never extracted".ljust(32) + str(state["chunks"]["never_extracted"]))
-    print("  " + "dropped, under 35 words".ljust(32) + str(state["preflight"]["preflight_short"]))
-    print("  " + "dropped, under 55% letters".ljust(32)
-          + str(state["preflight"]["preflight_low_alpha"]))
-    print("  " + "boilerplate, no call".ljust(32) + str(state["preflight"]["boilerplate_empty"]))
+    chunks = state["chunks"]
+    print("  " + "chunks selected".ljust(40) + str(chunks["selected"]))
+    print("  " + ("dropped, under " + str(MIN_WORDS) + " words").ljust(40)
+          + str(chunks["dropped_short"]))
+    print("  " + "chunks prepared".ljust(40) + str(chunks["prepared"])
+          + "   (= " + str(chunks["selected"]) + " read - " + str(chunks["dropped_short"])
+          + " dropped)")
+    if chunks["limit"]:
+        print("  " + "limit applied".ljust(40) + str(chunks["limit"])
+              + "   (this run used " + str(chunks["for_this_run"]) + ")")
+    print("  " + "boilerplate, no call".ljust(40) + str(state["preflight"]["boilerplate_empty"])
+          + "   (counted inside prepared)")
+    print("  " + "records written".ljust(40) + str(chunks["records_written"]))
+    print("  " + "chunks never extracted".ljust(40) + str(chunks["never_extracted"]))
     print("")
     print("  " + "provider".ljust(12) + "attempted".rjust(10) + "valid".rjust(8)
           + "schema".rjust(8) + "failed".rjust(8) + "retries".rjust(9)
@@ -284,9 +308,9 @@ def main(argv: List[str] = None) -> int:
         print("None of the providers asked for are configured in configs/backend.yaml.")
         return 1
     prepared, prep_counts = prepare_chunks(chunks)
+    prepared_total = len(prepared)
     if args.limit > 0:
         prepared = prepared[:args.limit]
-        prep_counts["kept"] = len(prepared)
     resumed = RUN_STATE_PATH.exists()
     done, pairs = checkpoint_pairs(TRACE_PATH)
     if args.mode == "compare":
@@ -298,6 +322,7 @@ def main(argv: List[str] = None) -> int:
                      "schema_version": vocabulary.get("schema_version", ""),
                      "response_mode": "schema, json_object on refusal",
                      "user_for": build_user_message,
+                     "probe": args.probe_formats, "ladder": not args.probe_formats,
                      "global_sem": asyncio.Semaphore(max(1, args.concurrency))}
     writer = Writer(TRACE_PATH)
     store = result_cache.FileStore(CACHE_PATH)
@@ -327,7 +352,8 @@ def main(argv: List[str] = None) -> int:
                   + "; the chunks it did not reach go to the next provider")
     writer.close()
     written = accepted_records(TRACE_PATH, run_id)
-    state = summarise(rows, args.mode, prepared, prep_counts, edge, done, written, resumed)
+    state = summarise(rows, args.mode, prepared_total, prep_counts, edge, prepared, done,
+                      written, resumed, args.limit)
     state["run_id"] = run_id
     state["settings"] = {"concurrency": args.concurrency, "attempts": args.attempts,
                          "temperature": TEMPERATURE, "max_output_tokens": MAX_OUTPUT_TOKENS,

@@ -18,11 +18,10 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from app.extraction.contracts import squash_spaces
 from app.extraction.extract_prompts import (MAX_ENTITIES, MAX_RELATIONSHIPS, MAX_CHUNK_CHARS,
-                                            MIN_ALPHA_RATIO, MIN_WORDS, entity_types,
-                                            relationship_types)
+                                            MIN_WORDS, entity_types, relationship_types)
 from app.extraction.providers import CallFailure
 
-EDGE_CASES = ("preflight_short", "preflight_low_alpha", "boilerplate_empty",
+EDGE_CASES = ("preflight_short", "boilerplate_empty",
               "checkpoint_skipped", "cache_hit", "sliced_text", "sanitised_text",
               "schema_failure", "malformed_json", "empty_but_valid", "evidence_not_verbatim",
               "chunk_id_fixed", "fiscal_year_fixed", "extra_field_stripped",
@@ -65,23 +64,14 @@ def word_count(text: str) -> int:
     return len(text.split())
 
 
-def alpha_ratio(text: str) -> float:
-    """The share of characters that are letters, or 0.0 for empty text."""
-    if not text:
-        return 0.0
-    letters = 0
-    for character in text:
-        if character.isalpha():
-            letters = letters + 1
-    return letters / len(text)
-
-
 def preflight(text: str) -> Dict[str, Any]:
-    """Whether a chunk can hold a relationship at all, and why not when it cannot."""
+    """Whether a chunk can hold a relationship at all, and why not when it cannot.
+
+    One rule only, and it counts words rather than letters: a financial table is
+    mostly digits and used to be thrown away by a letter-ratio test.
+    """
     if word_count(text) < MIN_WORDS:
         return {"ok": False, "reason": "preflight_short"}
-    if alpha_ratio(text) < MIN_ALPHA_RATIO:
-        return {"ok": False, "reason": "preflight_low_alpha"}
     return {"ok": True, "reason": ""}
 
 
@@ -420,15 +410,29 @@ def new_run(spec: Dict[str, Any]) -> Dict[str, Any]:
                 "schema_errors": 0, "empty": 0, "retried": 0, "failed": 0, "refusals": 0,
                 "waited_seconds": 0.0, "input_tokens": 0, "output_tokens": 0,
                 "wall_seconds": 0.0, "by_reason": {}, "by_kind": {}, "latencies": [],
-                "breaker_trips": 0, "json_object_switches": 0, "skipped_checkpoint": 0}
+                "breaker_trips": 0, "json_object_switches": 0, "skipped_checkpoint": 0,
+                "json_parsed": 0, "entities_total": 0, "relationships_total": 0,
+                "generation_seconds": 0.0, "probe_requests": 0, "examples": {}}
     return {"spec": spec, "counters": counters, "edge": empty_edges(), "slowdown": 1.0,
-            "breaker": "", "status": "ran", "records": 0, "requests": 0, "latencies": []}
+            "breaker": "", "status": "ran", "records": 0, "requests": 0, "latencies": [],
+            "probe": "not probed"}
 
 
 def count_reason(run: Dict[str, Any], reason: str) -> None:
-    """One more answer with this reason, so the report can group schema errors."""
+    """One more answer with this reason, keeping the first example of it for the report."""
     reasons = run["counters"]["by_reason"]
     reasons[reason] = reasons.get(reason, 0) + 1
+
+
+def remember_example(run: Dict[str, Any], reason: str, example: str) -> None:
+    """The first concrete example behind a reason, truncated, so the report is actionable."""
+    examples = run["counters"]["examples"]
+    if reason in examples:
+        return
+    text = " ".join(str(example).split())
+    if len(text) > 160:
+        text = text[:160] + "..."
+    examples[reason] = text
 
 
 def count_kind(run: Dict[str, Any], kind: str) -> None:

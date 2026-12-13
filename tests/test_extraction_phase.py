@@ -167,8 +167,8 @@ def spec(provider: str = "gemini", model: str = "", concurrency: int = 2,
 def prepared_chunks(count: int = 2, text: str = None) -> list:
     """Chunks already through step 01's screening, as step 02 expects them."""
     items = []
-    counts = {"preflight_short": 0, "preflight_low_alpha": 0, "sliced_text": 0,
-              "sanitised_text": 0, "boilerplate_empty": 0}
+    counts = {"preflight_short": 0, "sliced_text": 0, "sanitised_text": 0,
+              "boilerplate_empty": 0}
     for number in range(1, count + 1):
         record = chunk("chunk-" + str(number), text=text)
         item = extract_step.prepare_chunk(record, counts)
@@ -187,9 +187,10 @@ def make_records_target(tmp_path: Path):
 
 
 def settings_for(tmp_path: Path, chunks: list, attempts: int = 1, provider: str = "gemini",
-                 global_limit: int = 16):
+                 global_limit: int = 16, probe: bool = False):
     """The per-provider settings step 02 builds, pointed at a temporary records file."""
     return {"global_sem": asyncio.Semaphore(global_limit),
+            "probe": probe, "ladder": not probe,
             "system": prompts.system_prompt(VOCABULARY), "vocabulary": VOCABULARY,
             "schema": prompts.strict_schema(VOCABULARY), "attempts": attempts,
             "prompt_version": run_step.PROMPT_VERSION,
@@ -199,7 +200,8 @@ def settings_for(tmp_path: Path, chunks: list, attempts: int = 1, provider: str 
 
 
 def run_once(tmp_path: Path, chunks: list, providers: list, mode: str = "chain",
-             attempts: int = 1, done: set = None, store=None, global_limit: int = 16):
+             attempts: int = 1, done: set = None, store=None, global_limit: int = 16,
+             probe: bool = False):
     """Run one pass per provider against the fake clients and return the runs."""
     original_target = run_step.records_target
     original_client = run_step.Client
@@ -211,7 +213,8 @@ def run_once(tmp_path: Path, chunks: list, providers: list, mode: str = "chain",
     done = done if done is not None else set()
     runs = []
     for row in providers:
-        settings = settings_for(tmp_path, chunks, attempts, row["provider"], global_limit)
+        settings = settings_for(tmp_path, chunks, attempts, row["provider"], global_limit,
+                                probe)
         run = asyncio.run(run_step.run_provider(row, chunks, "run-test", VOCABULARY, store,
                                                 writer, mode, settings, done))
         runs.append(run)
@@ -333,26 +336,28 @@ def stage_args(stage, source: Path, args: list) -> dict:
 # ---------------------------------------------------------------- pre-flight
 
 def test_a_short_chunk_is_dropped_before_any_call():
-    counts = {"preflight_short": 0, "preflight_low_alpha": 0, "sliced_text": 0,
-              "sanitised_text": 0, "boilerplate_empty": 0}
+    counts = {"preflight_short": 0, "sliced_text": 0, "sanitised_text": 0,
+              "boilerplate_empty": 0}
     assert extract_step.prepare_chunk(chunk("c1", text="Too short to hold a relationship."),
                                       counts) is None
     assert counts["preflight_short"] == 1
 
 
-def test_a_chunk_with_too_few_letters_is_dropped():
-    text = ("1234 5678 9012 3456 7890 1234 5678 9012 3456 7890 1234 5678 9012 3456 "
-            "7890 1234 5678 9012 3456 7890 1234 5678 9012 3456 7890 1234 5678 9012 "
-            "3456 7890 1234 5678 9012 3456 7890 1234 ab")
-    counts = {"preflight_short": 0, "preflight_low_alpha": 0, "sliced_text": 0,
-              "sanitised_text": 0, "boilerplate_empty": 0}
-    assert extract_step.prepare_chunk(chunk("c1", text=text), counts) is None
-    assert counts["preflight_low_alpha"] == 1
+def test_a_financial_table_survives_the_pre_flight_rules():
+    text = ("Revenue 12,345 13,456 14,567 15,678 16,789 17,890 18,901 19,012 20,123 "
+            "Cost of revenue 6,789 7,012 7,345 7,678 8,012 8,345 8,678 9,012 9,345 "
+            "Gross margin 5,556 6,444 7,222 8,000 8,777 9,545 10,223 11,000 11,778 "
+            "Operating income 3,456 4,012 4,567 5,123 5,678 6,234 6,789 7,345 7,890")
+    counts = {"preflight_short": 0, "sliced_text": 0, "sanitised_text": 0,
+              "boilerplate_empty": 0}
+    item = extract_step.prepare_chunk(chunk("c1", text=text), counts)
+    assert item is not None
+    assert counts["preflight_short"] == 0
 
 
 def test_a_long_chunk_is_sliced_to_3500_characters():
-    counts = {"preflight_short": 0, "preflight_low_alpha": 0, "sliced_text": 0,
-              "sanitised_text": 0, "boilerplate_empty": 0}
+    counts = {"preflight_short": 0, "sliced_text": 0, "sanitised_text": 0,
+              "boilerplate_empty": 0}
     item = extract_step.prepare_chunk(chunk("c1", text=body_text("x" * 5000)), counts)
     assert item is not None
     assert len(item["text"]) == prompts.MAX_CHUNK_CHARS
@@ -360,8 +365,8 @@ def test_a_long_chunk_is_sliced_to_3500_characters():
 
 
 def test_null_bytes_and_bad_encoding_are_removed_before_the_call():
-    counts = {"preflight_short": 0, "preflight_low_alpha": 0, "sliced_text": 0,
-              "sanitised_text": 0, "boilerplate_empty": 0}
+    counts = {"preflight_short": 0, "sliced_text": 0, "sanitised_text": 0,
+              "boilerplate_empty": 0}
     item = extract_step.prepare_chunk(chunk("c1", text=body_text() + "\x00\x00"), counts)
     assert item is not None
     assert "\x00" not in item["text"]
@@ -370,8 +375,8 @@ def test_null_bytes_and_bad_encoding_are_removed_before_the_call():
 
 def test_boilerplate_is_marked_for_an_empty_record_and_no_call(tmp_path):
     FakeClient.reset()
-    counts = {"preflight_short": 0, "preflight_low_alpha": 0, "sliced_text": 0,
-              "sanitised_text": 0, "boilerplate_empty": 0}
+    counts = {"preflight_short": 0, "sliced_text": 0, "sanitised_text": 0,
+              "boilerplate_empty": 0}
     text = ("Table of Contents. " + "Part " * 40
             + "Exhibit 31.1 signature page follows this page intentionally.")
     item = extract_step.prepare_chunk(chunk("c1", text=text), counts)
@@ -659,7 +664,7 @@ def test_a_provider_without_a_key_never_starts(tmp_path):
 def test_a_schema_refusal_switches_to_json_object_and_still_validates(tmp_path):
     refusal = CallFailure("http_failure", 400, None, message="response_format json_schema unsupported")
     FakeClient.reset({"gemini": [refusal, result(answer("chunk-1"))]})
-    runs, trace = run_once(tmp_path, prepared_chunks(1), [spec()])
+    runs, trace = run_once(tmp_path, prepared_chunks(1), [spec()], probe=False)
     run = runs[0]
     assert run["counters"]["json_object_switches"] == 1
     assert run["counters"]["valid"] == 1
@@ -813,9 +818,10 @@ def test_extract_refuses_to_call_anything_before_live_authorization(tmp_path, mo
 
 def report_state(providers: list, edge: dict = None) -> dict:
     return {"run_id": "run-1", "mode": "chain", "built_at": "now",
-            "chunks": {"selected": 10, "prepared": 8, "records_written": 7,
+            "chunks": {"selected": 10, "prepared": 8, "for_this_run": 8, "limit": 0,
+                       "dropped_short": 2, "dropped_other": 0, "records_written": 7,
                        "never_extracted": 1, "by_provider": {"gemini": 7}},
-            "preflight": {"preflight_short": 1, "preflight_low_alpha": 1, "sliced_text": 0,
+            "preflight": {"preflight_short": 2, "sliced_text": 0,
                           "sanitised_text": 0, "boilerplate_empty": 0},
             "settings": {"concurrency": 4, "attempts": 2}, "providers": providers,
             "edge_cases": edge or {}, "selection": {}}
@@ -823,13 +829,19 @@ def report_state(providers: list, edge: dict = None) -> dict:
 
 def provider_row(name: str = "gemini") -> dict:
     return {"provider": name, "model": name + "-model", "status": "ran", "concurrency": 4,
+            "format": "schema", "probe_requests": 1, "requests": 10,
             "attempted": 7, "reused": 0, "valid": 6, "schema_errors": 1, "empty": 0,
+            "json_parsed": 6, "entities_total": 12, "relationships_total": 6,
+            "generation_seconds": 6.0,
             "failed": 0, "refusals": 2, "retries": 2, "waited_seconds": 3.0,
             "breaker_trips": 0, "breaker_reason": "", "json_object_switches": 0,
             "skipped_checkpoint": 0, "input_tokens": 700, "output_tokens": 300,
             "latency_p50": 1.2, "latency_p95": 2.4, "latency_mean": 1.5, "wall_seconds": 9.0,
             "success_rate": 0.8571, "schema_error_rate": 0.1429,
-            "schema_errors_by_reason": {"no usable response text": 1}, "failed_by_kind": {}}
+            "schema_errors_by_reason": {"entity 1 type COMPANY is not in the vocabulary": 1},
+            "examples": {"entity 1 type COMPANY is not in the vocabulary":
+                         "entity 1 type COMPANY is not in the vocabulary"},
+            "failed_by_kind": {}}
 
 
 def test_the_report_leads_with_the_run_numbers():
@@ -852,8 +864,7 @@ def test_the_report_shows_latency_and_the_preflight_counts():
     report = report_step.build_report(report_state([provider_row()]))
     markdown = report_step.markdown_report(report)
     assert "latency_p50" in markdown
-    assert "| preflight_short | 1 |" in markdown
-    assert "| preflight_low_alpha | 1 |" in markdown
+    assert "| preflight_short | 2 |" in markdown
 
 
 def test_every_edge_case_is_reported_with_an_outcome():
@@ -879,6 +890,151 @@ def test_the_report_writes_both_files(tmp_path, monkeypatch):
     written = json.loads((tmp_path / "reports" / "report.json").read_text(encoding="utf-8"))
     assert len(written["providers"]) == 2
     assert (tmp_path / "reports" / "report.md").exists()
+
+
+def test_the_report_carries_the_eleven_numbers_it_promises():
+    report = report_step.build_report(report_state([provider_row()]))
+    lead = report["lead"]
+    assert lead["latency_p50"] == 1.2
+    assert lead["latency_p95"] == 2.4
+    assert lead["latency_mean"] == 1.5
+    assert lead["input_tokens"] == 700
+    assert lead["output_tokens"] == 300
+    assert lead["tokens_per_second"] == 50.0
+    assert lead["valid_json_percent"] == 85.71
+    assert lead["schema_valid_percent"] == 85.71
+    assert lead["entities_per_chunk"] == 2.0
+    assert lead["relationships_per_chunk"] == 1.0
+    assert lead["requests_per_thousand_chunks"] == 1250.0
+
+
+def test_valid_json_and_schema_validation_are_not_the_same_number():
+    row = provider_row()
+    row["json_parsed"] = 7
+    row["valid"] = 5
+    lead = report_step.build_report(report_state([row]))["lead"]
+    assert lead["valid_json_percent"] == 100.0
+    assert lead["schema_valid_percent"] == 71.43
+
+
+def test_tokens_per_second_uses_generation_time_only():
+    assert report_step.tokens_per_second(300, 6.0) == 50.0
+    assert report_step.tokens_per_second(300, 0.0) is None
+
+
+def test_schema_failures_are_reported_with_a_count_and_an_example():
+    report = report_step.build_report(report_state([provider_row()]))
+    rows = report["schema_failures"]
+    assert rows[0]["reason"] == "entity 1 type COMPANY is not in the vocabulary"
+    assert rows[0]["count"] == 1
+    assert rows[0]["example"]
+    markdown = report_step.markdown_report(report)
+    assert "entity 1 type COMPANY is not in the vocabulary" in markdown
+    assert "## Schema failures, with an example each" in markdown
+
+
+def test_accuracy_says_not_measured_without_labels():
+    block = report_step.accuracy_block("")
+    assert block["measured"] is False
+    assert block["note"] == "P/R/F1 not measured, no labelled set"
+    report = report_step.build_report(report_state([provider_row()]))
+    report["accuracy"] = block
+    assert "P/R/F1 not measured, no labelled set" in report_step.markdown_report(report)
+
+
+def test_accuracy_scores_against_a_labelled_file(tmp_path, monkeypatch):
+    labels = {
+        "chunk-1": {"entities": ["Acme Corp", "Widget Labs"],
+                    "relationships": [{"source": "Acme Corp", "target": "Widget Labs",
+                                       "type": "DEPENDS_ON"}]},
+        "chunk-2": {"entities": ["Acme Corp"], "relationships": []}}
+    record = {"metadata": {"chunk_id": "chunk-1"},
+              "entities": [{"canonical_id": "acme_corp", "canonical_name": "Acme Corp",
+                            "aliases": [], "type": "ORGANIZATION", "description": "x"},
+                           {"canonical_id": "widget_labs", "canonical_name": "Widget Labs",
+                            "aliases": [], "type": "ORGANIZATION", "description": "y"},
+                           {"canonical_id": "acme_inc", "canonical_name": "Acme, Inc.",
+                            "aliases": [], "type": "ORGANIZATION", "description": "z"}],
+              "relationships": [{"source": "acme_corp", "target": "widget_labs",
+                                 "type": "DEPENDS_ON", "evidence": "x", "fiscal_year": 2026,
+                                 "source_chunk_id": "chunk-1"}]}
+    labels_path = tmp_path / "labels.json"
+    labels_path.write_text(json.dumps(labels), encoding="utf-8")
+    records_path = tmp_path / "records.jsonl"
+    records_path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+    monkeypatch.setattr(report_step, "RECORDS_PATH", records_path)
+    monkeypatch.setattr(report_step, "RECORDS_DIR", tmp_path / "records")
+    block = report_step.accuracy_block(str(labels_path))
+    assert block["measured"] is True
+    assert block["labelled_chunks"] == 2
+    assert block["chunks_scored"] == 1
+    assert block["entity"]["true"] == 2
+    assert block["entity"]["false"] == 1
+    assert block["entity"]["missed"] == 0
+    assert block["entity"]["precision"] == 0.6667
+    assert block["entity"]["recall"] == 1.0
+    assert block["relationship"]["f1"] == 1.0
+    assert "not a-z or 0-9" in block["normalisation"]
+
+
+def test_the_pre_flight_arithmetic_closes():
+    rows = []
+    for number in range(10):
+        text = body_text() if number % 2 else "Too short."
+        rows.append(chunk("c" + str(number), text=text))
+    prepared, counts = extract_step.prepare_chunks(rows)
+    assert counts["rows_read"] == 10
+    assert counts["preflight_short"] == 5
+    assert counts["kept"] == 5
+    assert counts["rows_read"] == counts["kept"] + counts["preflight_short"]
+    assert len(prepared) == 5
+
+
+def test_a_limit_does_not_change_the_selected_count(tmp_path):
+    rows = []
+    for number in range(12):
+        rows.append(chunk("c" + str(number)))
+    prepared, counts = extract_step.prepare_chunks(rows)
+    state = extract_step.summarise([], "chain", len(prepared), counts,
+                                   {"preflight_short": 0}, prepared[:3], set(), 3, False, 3)
+    assert state["chunks"]["selected"] == 12
+    assert state["chunks"]["prepared"] == 12
+    assert state["chunks"]["for_this_run"] == 3
+    assert state["chunks"]["limit"] == 3
+
+
+def test_the_probe_decides_the_format_once_for_the_whole_run(tmp_path):
+    FakeClient.reset()
+    runs, trace = run_once(tmp_path, prepared_chunks(2), [spec()], probe=True)
+    run = runs[0]
+    assert run["probe"] == "schema"
+    assert run["counters"]["probe_requests"] == 1
+    assert run["counters"]["json_object_switches"] == 0
+    assert len(FakeClient.calls) == 3
+    assert FakeClient.calls[0]["user"].startswith("chunk_id: format-probe")
+    for call in FakeClient.calls[1:]:
+        assert call["mode"] == "schema"
+
+
+def test_a_probe_refused_the_schema_switches_the_run_to_json_object(tmp_path):
+    refusal = CallFailure("http_failure", 400, None, message="response_format json_schema unsupported")
+    FakeClient.reset({"gemini": [refusal, result(answer("format-probe")),
+                                 result(answer("chunk-1")), result(answer("chunk-2"))]})
+    runs, trace = run_once(tmp_path, prepared_chunks(2), [spec()], probe=True)
+    run = runs[0]
+    assert run["probe"] == "json_object"
+    assert run["counters"]["probe_requests"] == 2
+    assert FakeClient.calls[1]["mode"] == "json_object"
+    assert run["counters"]["valid"] == 2
+
+
+def test_a_probe_that_cannot_settle_it_leaves_the_ladder_on(tmp_path):
+    FakeClient.reset({"gemini": [CallFailure("http_failure", 500, None, message="server error"),
+                                 result(answer("chunk-1")), result(answer("chunk-2"))]})
+    runs, trace = run_once(tmp_path, prepared_chunks(2), [spec()], probe=True)
+    run = runs[0]
+    assert run["probe"].startswith("ladder")
+    assert run["counters"]["valid"] == 2
 
 
 def test_the_report_refuses_without_a_run_state(tmp_path, monkeypatch):

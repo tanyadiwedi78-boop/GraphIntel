@@ -23,8 +23,10 @@ MAX_ENTITIES = 8
 MAX_RELATIONSHIPS = 12
 MAX_OUTPUT_TOKENS = 450
 MAX_CHUNK_CHARS = 3500
-MIN_WORDS = 35
-MIN_ALPHA_RATIO = 0.55
+# A chunk shorter than this is a heading or a stray line, not text that can state a
+# relationship. Digits count as words, so a financial table is never dropped for
+# being numeric: the old 55% letter rule did exactly that and took real tables with it.
+MIN_WORDS = 20
 TEMPERATURE = 0.0
 MAX_ATTEMPTS = 2
 MAX_BACKOFF_SECONDS = 30.0

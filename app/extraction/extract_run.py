@@ -24,8 +24,8 @@ from app.extraction import result_cache
 from app.extraction.extract_answers import (backoff_seconds, breaker_reason, classify_error,
                                             count_kind, count_reason, daily_cap_reached,
                                             fiscal_year_of, judge_answer, new_run,
-                                            reserved_tokens, served_model_of, slow_down,
-                                            token_counts)
+                                            remember_example, reserved_tokens, served_model_of,
+                                            slow_down, token_counts)
 from app.extraction.extract_client import Client, is_quota_message, rejects_strict_schema
 from app.extraction.extract_prompts import TEMPERATURE, user_message
 from app.extraction.pacer import Pacer
@@ -35,6 +35,8 @@ DATA_DIR = Path(__file__).resolve().parents[2] / "data" / "extraction_phase"
 RECORDS_PATH = DATA_DIR / "records.jsonl"
 RECORDS_DIR = DATA_DIR / "records"
 PROMPT_VERSION = "canonical-id-v4"
+PROBE_TEXT = ("Acme Corp depends on Widget Labs for supply. Widget Labs is a supplier to "
+              "Acme Corp, and Acme Corp reports segment revenue in its annual filing.")
 
 
 def records_target(mode: str, provider: str) -> Path:
@@ -140,7 +142,7 @@ async def call_in_provider_slot(run: Dict[str, Any], client: Client,
                                              settings["user_for"](prepared), settings["schema"])
             return {"result": result, "error": None}
         except CallFailure as error:
-            if client.mode == "schema" and rejects_strict_schema(error):
+            if settings.get("ladder") and client.mode == "schema" and rejects_strict_schema(error):
                 client.use_json_object()
                 run["counters"]["json_object_switches"] = \
                     run["counters"]["json_object_switches"] + 1
@@ -150,6 +152,37 @@ async def call_in_provider_slot(run: Dict[str, Any], client: Client,
                                                  settings["schema"])
                 return {"result": result, "error": None}
             return {"result": None, "error": error}
+
+
+async def probe_format(run: Dict[str, Any], client: Client,
+                       settings: Dict[str, Any]) -> str:
+    """One request before the run, so the answer format is decided once, not per chunk.
+
+    Returns "schema" or "json_object" when the provider accepted that format, and
+    "ladder" when the probe could not settle it: then this provider keeps the
+    schema-first, json_object-on-refusal behaviour for its chunks.
+    """
+    user = "chunk_id: format-probe\n\n" + PROBE_TEXT
+    run["requests"] = run["requests"] + 1
+    run["counters"]["probe_requests"] = run["counters"]["probe_requests"] + 1
+    try:
+        await asyncio.to_thread(client.call, settings["system"], user, settings["schema"])
+        run["probe"] = "schema"
+        return "schema"
+    except CallFailure as error:
+        if not rejects_strict_schema(error):
+            run["probe"] = "ladder (probe failed: " + str(error)[:80] + ")"
+            return "ladder"
+    client.use_json_object()
+    run["requests"] = run["requests"] + 1
+    run["counters"]["probe_requests"] = run["counters"]["probe_requests"] + 1
+    try:
+        await asyncio.to_thread(client.call, settings["system"], user, settings["schema"])
+        run["probe"] = "json_object"
+        return "json_object"
+    except CallFailure as error:
+        run["probe"] = "ladder (probe failed: " + str(error)[:80] + ")"
+        return "ladder"
 
 
 async def call_with_retries(run: Dict[str, Any], client: Client, prepared: Dict[str, Any],
@@ -246,6 +279,9 @@ async def run_chunk(run: Dict[str, Any], client: Client, prepared: Dict[str, Any
                   "relationships": list(cached.get("relationships") or [])}
         if judged["accepted"]:
             counters["valid"] = counters["valid"] + 1
+            counters["entities_total"] = counters["entities_total"] + len(judged["entities"])
+            counters["relationships_total"] = counters["relationships_total"] + len(
+                judged["relationships"])
             await settings["writer"].write_record(settings["record_path"],
                                                   record_for(prepared, judged))
         else:
@@ -278,9 +314,13 @@ async def run_chunk(run: Dict[str, Any], client: Client, prepared: Dict[str, Any
     if tokens["output"] is not None:
         counters["output_tokens"] = counters["output_tokens"] + tokens["output"]
     counters["latencies"].append(latency)
+    counters["generation_seconds"] = counters["generation_seconds"] + float(
+        result.get("request_seconds") or 0.0)
     judged = judge_answer(result.get("raw_text"), prepared["chunk"], settings["vocabulary"])
     if judged["malformed"]:
         run["edge"]["malformed_json"] = run["edge"]["malformed_json"] + 1
+    else:
+        counters["json_parsed"] = counters["json_parsed"] + 1
     if judged["accepted"]:
         counters["valid"] = counters["valid"] + 1
         if judged["empty"]:
@@ -288,6 +328,9 @@ async def run_chunk(run: Dict[str, Any], client: Client, prepared: Dict[str, Any
             run["edge"]["empty_but_valid"] = run["edge"]["empty_but_valid"] + 1
         for fix in judged["fixes"]:
             run["edge"][fix] = run["edge"][fix] + 1
+        counters["entities_total"] = counters["entities_total"] + len(judged["entities"])
+        counters["relationships_total"] = counters["relationships_total"] + len(
+            judged["relationships"])
         await settings["writer"].write_record(settings["record_path"],
                                               record_for(prepared, judged))
         await settings["store"].set(key, json.dumps({"accepted": True, "empty": judged["empty"],
@@ -300,8 +343,9 @@ async def run_chunk(run: Dict[str, Any], client: Client, prepared: Dict[str, Any
         for problem in judged["problems"]:
             if "evidence is not in the chunk" in problem:
                 run["edge"]["evidence_not_verbatim"] = run["edge"]["evidence_not_verbatim"] + 1
-        for reason in judged["reasons"]:
+        for position, reason in enumerate(judged["reasons"]):
             count_reason(run, reason)
+            remember_example(run, reason, judged["problems"][position])
         await settings["store"].set(key, json.dumps({"accepted": False, "empty": False,
                                                      "reasons": judged["reasons"],
                                                      "entities": [], "relationships": []}))
@@ -332,6 +376,8 @@ async def run_provider(spec: Dict[str, Any], prepared: List[Dict[str, Any]], run
                      "store": store,
                      "record_path": records_target(mode, spec["provider"]),
                      "accepted": accepted})
+    if settings.get("probe"):
+        await probe_format(run, client, settings)
     started = time.monotonic()
     tasks = []
     for item in prepared:
@@ -352,6 +398,13 @@ def provider_row(run: Dict[str, Any]) -> Dict[str, Any]:
     latencies = sorted(counters["latencies"])
     return {"provider": run["spec"]["provider"], "model": run["spec"]["model"],
             "status": run["status"], "concurrency": run["spec"]["concurrency"],
+            "format": run["probe"], "probe_requests": counters["probe_requests"],
+            "requests": run["requests"],
+            "json_parsed": counters["json_parsed"],
+            "entities_total": counters["entities_total"],
+            "relationships_total": counters["relationships_total"],
+            "generation_seconds": round(counters["generation_seconds"], 3),
+            "examples": dict(counters["examples"]),
             "attempted": attempted, "reused": counters["reused"], "valid": counters["valid"],
             "schema_errors": counters["schema_errors"], "empty": counters["empty"],
             "failed": counters["failed"], "refusals": counters["refusals"],
