@@ -347,6 +347,61 @@ def yield_block(records: List[Dict[str, Any]]) -> Dict[str, Any]:
             "by_ticker": by_ticker, "by_filing": by_filing}
 
 
+def newest_versions() -> Dict[str, str]:
+    """The prompt version behind each chunk's newest accepted answer, from the trace."""
+    versions: Dict[str, str] = {}
+    newest: Dict[str, str] = {}
+    if not TRACE_PATH.exists():
+        return versions
+    with TRACE_PATH.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if row.get("accepted") is False:
+                continue
+            chunk_id = str(row.get("chunk_id") or "")
+            if not chunk_id:
+                continue
+            stamp = str(row.get("extracted_at") or "")
+            if chunk_id in newest and newest[chunk_id] > stamp:
+                continue
+            newest[chunk_id] = stamp
+            versions[chunk_id] = str(row.get("prompt_version") or "unknown")
+    return versions
+
+
+def versions_of_records(records: List[Dict[str, Any]]) -> Dict[str, int]:
+    """How many records in the file each prompt version produced.
+
+    A record line carries no version, so the newest accepted trace row for its chunk
+    id is the evidence. A record with no such row is counted as unknown rather than
+    assumed to be current: the whole-file yield must never look like one version's
+    work when it is not.
+    """
+    versions = newest_versions()
+    counts: Dict[str, int] = {}
+    for record in records:
+        chunk_id = str((record.get("metadata") or {}).get("chunk_id") or "")
+        name = versions.get(chunk_id, "unknown")
+        counts[name] = counts.get(name, 0) + 1
+    return counts
+
+
+def version_line(counts: Dict[str, int]) -> str:
+    """The prompt versions behind a set of records, as one readable line."""
+    parts = []
+    for name in sorted(counts):
+        parts.append(str(name) + " " + str(counts[name]))
+    if not parts:
+        return "no records"
+    return ", ".join(parts)
+
+
 def predicted_sets(record: Dict[str, Any]) -> Dict[str, Any]:
     """The entity names and the relationship triples a record asserts, normalised."""
     names: Dict[str, str] = {}
@@ -535,7 +590,13 @@ def markdown_report(report: Dict[str, Any]) -> str:
     lines.append("")
     yields = report.get("yield") or {}
     if yields:
-        lines.append("## Relationship yield")
+        lines.append("## Relationship yield, every record in the file")
+        lines.append("")
+        lines.append("Prompt versions behind these records, from the trace: "
+                     + version_line(report.get("yield_versions") or {})
+                     + ". A record with no accepted trace row is unknown. This figure "
+                     "averages every record ever written, so it can mix prompt versions; "
+                     "the next section is this run only.")
         lines.append("")
         lines.append("| number | value |")
         lines.append("| --- | --- |")
@@ -555,6 +616,31 @@ def markdown_report(report: Dict[str, Any]) -> str:
                          + " | " + str(bucket["zero"]) + " |")
         for name, bucket in yields["by_filing"].items():
             lines.append("| form " + name + " | " + str(bucket["records"]) + " | "
+                         + str(bucket["relationships"]) + " | " + cell(bucket["per_record"])
+                         + " | " + str(bucket["zero"]) + " |")
+        lines.append("")
+    pilot_yield = report.get("pilot_yield") or {}
+    if pilot_yield:
+        lines.append("## Relationship yield, this run only")
+        lines.append("")
+        lines.append("Prompt " + str(pilot_yield.get("prompt_version")) + ", run "
+                     + str(report.get("run_id")) + ": the records this run wrote, so no "
+                     "earlier record is averaged in.")
+        lines.append("")
+        lines.append("| number | value |")
+        lines.append("| --- | --- |")
+        lines.append("| extraction calls | " + str(pilot_yield.get("extraction_calls")) + " |")
+        lines.append("| format probe calls | " + str(pilot_yield.get("probe_requests")) + " |")
+        lines.append("| records written | " + str(pilot_yield.get("records")) + " |")
+        lines.append("| schema valid | " + str(pilot_yield.get("schema_valid")) + " |")
+        lines.append("| empty but valid | " + str(pilot_yield.get("empty")) + " |")
+        lines.append("| relationships per record | " + cell(pilot_yield.get("per_record"))
+                     + " |")
+        lines.append("")
+        lines.append("| form | records | relationships | per record | zero relationships |")
+        lines.append("| --- | --- | --- | --- | --- |")
+        for name, bucket in (pilot_yield.get("by_form") or {}).items():
+            lines.append("| " + name + " | " + str(bucket["records"]) + " | "
                          + str(bucket["relationships"]) + " | " + cell(bucket["per_record"])
                          + " | " + str(bucket["zero"]) + " |")
         lines.append("")
@@ -653,7 +739,9 @@ def print_report(report: Dict[str, Any], show: int) -> None:
             print("        example: " + row["example"])
     yields = report.get("yield") or {}
     if yields:
-        print("  relationship yield")
+        print("  relationship yield, every record in the file")
+        print("    " + "prompt versions".ljust(32)
+              + version_line(report.get("yield_versions") or {}))
         print("    " + "records".ljust(32) + str(yields["records"]))
         print("    " + "relationships".ljust(32) + str(yields["relationships"]))
         print("    " + "relationships per record".ljust(32) + cell(yields["per_record"]))
@@ -666,6 +754,22 @@ def print_report(report: Dict[str, Any], show: int) -> None:
                   + str(bucket["zero"]) + " zero")
         for name, bucket in yields["by_filing"].items():
             print("    " + ("by filing type " + name).ljust(32) + str(bucket["records"])
+                  + " records, " + str(bucket["relationships"]) + " rel, "
+                  + cell(bucket["per_record"]) + "/record, "
+                  + str(bucket["zero"]) + " zero")
+    pilot_yield = report.get("pilot_yield") or {}
+    if pilot_yield:
+        print("  relationship yield, this run only (prompt "
+              + str(pilot_yield.get("prompt_version")) + ")")
+        print("    " + "extraction calls".ljust(32) + str(pilot_yield.get("extraction_calls"))
+              + "   (+ " + str(pilot_yield.get("probe_requests")) + " format probe)")
+        print("    " + "records written".ljust(32) + str(pilot_yield.get("records")))
+        print("    " + "schema valid".ljust(32) + str(pilot_yield.get("schema_valid")))
+        print("    " + "empty but valid".ljust(32) + str(pilot_yield.get("empty")))
+        print("    " + "relationships per record".ljust(32)
+              + cell(pilot_yield.get("per_record")))
+        for name, bucket in (pilot_yield.get("by_form") or {}).items():
+            print("    " + ("form " + name).ljust(32) + str(bucket["records"])
                   + " records, " + str(bucket["relationships"]) + " rel, "
                   + cell(bucket["per_record"]) + "/record, "
                   + str(bucket["zero"]) + " zero")
@@ -705,7 +809,10 @@ def main(argv: List[str] = None) -> int:
         row["valid_json_percent"] = percent(row.get("json_parsed", 0), row["attempted"])
         row["schema_valid_percent"] = percent(row["valid"], row["attempted"])
     report["accuracy"] = accuracy_block(args.labels)
-    report["yield"] = yield_block(load_records())
+    records = load_records()
+    report["yield"] = yield_block(records)
+    report["yield_versions"] = versions_of_records(records)
+    report["pilot_yield"] = state.get("pilot_yield") or {}
     report["files"] = {"records": shown(RECORDS_PATH),
                        "records_by_provider": shown(RECORDS_DIR),
                        "trace_lines": count_lines(TRACE_PATH),

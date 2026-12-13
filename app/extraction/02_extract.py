@@ -239,6 +239,56 @@ def per_form_sample(prepared: List[Dict[str, Any]], done: set,
             "skipped_recorded": skipped_recorded, "skipped_boilerplate": skipped_boilerplate}
 
 
+def ratio(numerator: int, denominator: int) -> Optional[float]:
+    """A fraction, or None when the denominator is zero rather than a fake zero."""
+    if denominator <= 0:
+        return None
+    return round(numerator / denominator, 3)
+
+
+def shown_ratio(value: Optional[float]) -> str:
+    """A ratio as text, with a dash when there is no denominator to divide by."""
+    if value is None:
+        return "-"
+    return str(value)
+
+
+def pilot_yield_block(by_form: Dict[str, Dict[str, int]],
+                      rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """What this run produced itself, per filing type, with its calls counted apart.
+
+    Step 03's whole-file yield averages every record ever written, so a record an
+    older prompt version produced would sit inside the same number. This block is
+    only this run: the records this run wrote and the calls that made them, with the
+    format probe counted separately from the extraction calls.
+    """
+    records = 0
+    relationships = 0
+    forms: Dict[str, Dict[str, Any]] = {}
+    for form in sorted(by_form):
+        bucket = by_form[form]
+        records = records + bucket["records"]
+        relationships = relationships + bucket["relationships"]
+        forms[form] = {"records": bucket["records"],
+                       "relationships": bucket["relationships"],
+                       "per_record": ratio(bucket["relationships"], bucket["records"]),
+                       "zero": bucket["zero"]}
+    extraction_calls = 0
+    schema_valid = 0
+    empty = 0
+    probe_requests = 0
+    for row in rows:
+        extraction_calls = extraction_calls + int(row.get("attempted") or 0)
+        schema_valid = schema_valid + int(row.get("valid") or 0)
+        empty = empty + int(row.get("empty") or 0)
+        probe_requests = probe_requests + int(row.get("probe_requests") or 0)
+    return {"prompt_version": PROMPT_VERSION, "records": records,
+            "relationships": relationships, "per_record": ratio(relationships, records),
+            "by_form": forms, "extraction_calls": extraction_calls,
+            "schema_valid": schema_valid, "empty": empty,
+            "probe_requests": probe_requests}
+
+
 def checkpoint_pairs(path: Path) -> Tuple[set, set]:
     """Chunk ids already extracted, and the (provider, chunk id) pairs behind them.
 
@@ -351,6 +401,23 @@ def print_summary(state: Dict[str, Any]) -> None:
               + str(pilot.get("skipped_recorded", 0)))
         print("  " + "  skipped, boilerplate".ljust(40)
               + str(pilot.get("skipped_boilerplate", 0)))
+    pilot_yield = state.get("pilot_yield") or {}
+    if pilot_yield:
+        print("  " + "pilot yield, this run only".ljust(40)
+              + str(pilot_yield.get("prompt_version", "")))
+        print("    " + "extraction calls".ljust(32) + str(pilot_yield["extraction_calls"])
+              + "   (+ " + str(pilot_yield["probe_requests"]) + " format probe)")
+        print("    " + "records written".ljust(32) + str(pilot_yield["records"]))
+        print("    " + "schema valid".ljust(32) + str(pilot_yield["schema_valid"]))
+        print("    " + "empty but valid".ljust(32) + str(pilot_yield["empty"]))
+        print("    " + "relationships per record".ljust(32)
+              + shown_ratio(pilot_yield["per_record"]))
+        for form in sorted(pilot_yield["by_form"]):
+            bucket = pilot_yield["by_form"][form]
+            print("    " + ("form " + form).ljust(32) + str(bucket["records"])
+                  + " records, " + str(bucket["relationships"]) + " rel, "
+                  + shown_ratio(bucket["per_record"]) + "/record, "
+                  + str(bucket["zero"]) + " zero")
     print("  " + "boilerplate, no call".ljust(40) + str(state["preflight"]["boilerplate_empty"])
           + "   (counted inside prepared)")
     print("  " + "  cover page rule".ljust(40)
@@ -517,9 +584,11 @@ def main(argv: List[str] = None) -> int:
             print("--dump-raw was set but no answer failed the schema, so nothing was written.")
     written = writer.written
     edge["duplicate_record_skipped"] = writer.duplicates
+    pilot_yield = pilot_yield_block(writer.by_form, rows)
     state = summarise(rows, args.mode, prepared_total, prep_counts, edge, prepared, done,
                       written, resumed, args.limit, skipped_in_run, pilot)
     state["run_id"] = run_id
+    state["pilot_yield"] = pilot_yield
     state["settings"] = {"concurrency": args.concurrency, "attempts": args.attempts,
                          "temperature": TEMPERATURE, "max_output_tokens": MAX_OUTPUT_TOKENS,
                          "max_entities": MAX_ENTITIES, "max_relationships": MAX_RELATIONSHIPS,

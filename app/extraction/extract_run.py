@@ -55,6 +55,7 @@ class Writer:
         self.recorded: Dict[str, set] = {}
         self.written = 0
         self.duplicates = 0
+        self.by_form: Dict[str, Dict[str, int]] = {}
         self.trace_path.parent.mkdir(parents=True, exist_ok=True)
 
     def handle_for(self, path: Path) -> Any:
@@ -92,7 +93,23 @@ class Writer:
             handle.write(json.dumps(record, ensure_ascii=False) + "\n")
             handle.flush()
             self.written = self.written + 1
+            self.count_form(record)
             return True
+
+    def count_form(self, record: Dict[str, Any]) -> None:
+        """One more record for its filing type, and the relationships it carries.
+
+        This is what makes a pilot readable on its own: the report's whole-file yield
+        averages every record ever written, including ones an older prompt produced.
+        """
+        meta = record.get("metadata") or {}
+        form = str(meta.get("filing_type") or "unknown")
+        bucket = self.by_form.setdefault(form, {"records": 0, "relationships": 0, "zero": 0})
+        count = len(record.get("relationships") or [])
+        bucket["records"] = bucket["records"] + 1
+        bucket["relationships"] = bucket["relationships"] + count
+        if count == 0:
+            bucket["zero"] = bucket["zero"] + 1
 
     async def write_trace(self, row: Dict[str, Any]) -> None:
         """The per-call facts that do not belong inside the record."""

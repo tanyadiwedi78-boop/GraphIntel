@@ -1710,3 +1710,111 @@ def test_the_prompt_version_is_v5_and_in_the_cache_key(tmp_path):
 def test_the_report_refuses_without_a_run_state(tmp_path, monkeypatch):
     monkeypatch.setattr(report_step, "RUN_STATE_PATH", tmp_path / "absent.json")
     assert report_step.main([]) == 1
+
+
+# ------------------------------------------------- pilot yield, this run only
+
+def one_record(chunk_id: str, form: str, relationships: int) -> dict:
+    """One record in her shape, with a chosen number of relationships."""
+    rows = []
+    for number in range(relationships):
+        rows.append({"source": "acme_corp", "target": "widget_labs", "type": "DEPENDS_ON",
+                     "evidence": QUOTE, "fiscal_year": 2026, "source_chunk_id": chunk_id})
+    return {"metadata": {"chunk_id": chunk_id, "filing_type": form},
+            "entities": [], "relationships": rows}
+
+
+def test_the_writer_counts_records_and_relationships_per_filing_type(tmp_path):
+    writer = run_step.Writer(tmp_path / "trace.jsonl")
+    asyncio.run(writer.write_record(tmp_path / "records.jsonl", one_record("k1", "10-K", 2)))
+    asyncio.run(writer.write_record(tmp_path / "records.jsonl", one_record("e1", "8-K", 0)))
+    writer.close()
+    assert writer.by_form["10-K"] == {"records": 1, "relationships": 2, "zero": 0}
+    assert writer.by_form["8-K"] == {"records": 1, "relationships": 0, "zero": 1}
+
+
+def test_the_pilot_yield_counts_the_probe_apart_from_the_extraction_calls():
+    by_form = {"10-K": {"records": 2, "relationships": 3, "zero": 0},
+               "8-K": {"records": 2, "relationships": 0, "zero": 2}}
+    block = extract_step.pilot_yield_block(by_form, [provider_row()])
+    assert block["prompt_version"] == "canonical-id-v5"
+    assert block["records"] == 4
+    assert block["relationships"] == 3
+    assert block["per_record"] == 0.75
+    assert block["extraction_calls"] == 7
+    assert block["probe_requests"] == 1
+    assert block["by_form"]["8-K"]["per_record"] == 0.0
+    assert block["by_form"]["10-K"]["per_record"] == 1.5
+
+
+def test_the_summary_prints_the_pilot_yield_this_run_only(capsys):
+    state = {"mode": "chain",
+             "chunks": {"selected": 7, "prepared": 6, "for_this_run": 4, "limit": 0,
+                        "dropped_short": 1, "skipped_checkpoint": 0, "records_written": 4,
+                        "never_extracted": 0, "by_provider": {}},
+             "reconciliation": {"skipped_checkpoint": 0, "records_written": 4,
+                                "never_extracted": 0, "sum": 4, "in_run": 4, "ok": True,
+                                "difference": 0},
+             "preflight": {"boilerplate_empty": 1, "boilerplate_cover_page": 1,
+                           "boilerplate_furniture": 0},
+             "providers": [], "edge_cases": {},
+             "pilot_yield": {"prompt_version": "canonical-id-v5", "records": 4,
+                             "relationships": 3, "per_record": 0.75, "extraction_calls": 4,
+                             "schema_valid": 4, "empty": 1, "probe_requests": 1,
+                             "by_form": {"10-K": {"records": 2, "relationships": 3,
+                                                  "per_record": 1.5, "zero": 0},
+                                         "8-K": {"records": 2, "relationships": 0,
+                                                 "per_record": 0.0, "zero": 2}}}}
+    extract_step.print_summary(state)
+    printed = capsys.readouterr().out
+    assert "pilot yield, this run only" in printed
+    assert "(+ 1 format probe)" in printed
+    assert "form 10-K" in printed
+    assert "2 records, 0 rel" in printed
+
+
+def test_a_records_file_with_two_prompt_versions_reports_this_run_separately(tmp_path,
+                                                                            monkeypatch):
+    state = report_state([provider_row()])
+    state["pilot_yield"] = {"prompt_version": "canonical-id-v5", "records": 2,
+                            "relationships": 2, "per_record": 1.0, "extraction_calls": 2,
+                            "schema_valid": 2, "empty": 0, "probe_requests": 1,
+                            "by_form": {"10-K": {"records": 2, "relationships": 2,
+                                                 "per_record": 1.0, "zero": 0}}}
+    state_path = tmp_path / "run_state.json"
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    records_path = tmp_path / "records.jsonl"
+    lines = []
+    trace = []
+    old = ["old-1", "old-2", "old-3"]
+    new = ["new-1", "new-2"]
+    for chunk_id in old:
+        lines.append(json.dumps(one_record(chunk_id, "8-K", 0)))
+        trace.append({"chunk_id": chunk_id, "accepted": True, "prompt_version": "canonical-id-v4",
+                      "extracted_at": "2026-12-12T10:00:00+00:00"})
+    for chunk_id in new:
+        lines.append(json.dumps(one_record(chunk_id, "10-K", 1)))
+        trace.append({"chunk_id": chunk_id, "accepted": True, "prompt_version": "canonical-id-v5",
+                      "extracted_at": "2026-12-14T10:00:00+00:00"})
+    records_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    trace_path = tmp_path / "trace.jsonl"
+    trace_path.write_text("".join(json.dumps(row) + "\n" for row in trace), encoding="utf-8")
+    monkeypatch.setattr(report_step, "RUN_STATE_PATH", state_path)
+    monkeypatch.setattr(report_step, "RECORDS_PATH", records_path)
+    monkeypatch.setattr(report_step, "RECORDS_DIR", tmp_path / "records")
+    monkeypatch.setattr(report_step, "TRACE_PATH", trace_path)
+    monkeypatch.setattr(report_step, "REPORTS_DIR", tmp_path / "reports")
+    monkeypatch.setattr(report_step, "REPORT_JSON", tmp_path / "reports" / "report.json")
+    monkeypatch.setattr(report_step, "REPORT_MARKDOWN", tmp_path / "reports" / "report.md")
+    assert report_step.main([]) == 0
+    markdown = (tmp_path / "reports" / "report.md").read_text(encoding="utf-8")
+    assert "## Relationship yield, every record in the file" in markdown
+    assert "canonical-id-v4 3, canonical-id-v5 2" in markdown
+    assert "| records | 5 |" in markdown
+    assert "## Relationship yield, this run only" in markdown
+    assert "| records written | 2 |" in markdown
+    assert "| relationships per record | 1.0 |" in markdown
+    written = json.loads((tmp_path / "reports" / "report.json").read_text(encoding="utf-8"))
+    assert written["yield"]["records"] == 5
+    assert written["yield_versions"] == {"canonical-id-v4": 3, "canonical-id-v5": 2}
+    assert written["pilot_yield"]["records"] == 2

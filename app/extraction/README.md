@@ -24,6 +24,8 @@ The record written for a chunk is her structure exactly: `metadata` (filled from
 
 Two modes. `chain` (the default) fills one corpus: the first provider takes chunks until its cap or breaker stops it, then the next provider takes what is left. `compare` sends every chunk to every provider and writes one records file per provider, which is the only way the provider columns are comparable.
 
+Step 03 prints relationship yield twice, and the two are not the same number. "Every record in the file" averages everything ever written, so it can mix prompt versions; it names the versions it is mixing, from the trace. "This run only" is the records this run wrote under the current prompt version, split by filing type, with the format probe counted apart from the extraction calls. Use the second one to judge a pilot. Step 02 prints the same block, so a pilot can be read without running step 03.
+
 **This phase is self-contained.** Nothing under `app/extraction/` imports the `pipeline` package, so it runs on a checkout where the `pipeline` directory is not there at all. `01_select_chunks.py` carries its own copy of the selection rules that stage `pipeline/01b_select_existing.py` also uses; `tests/test_extraction_phase.py` compares the two copies on the same file and fails if they ever disagree. Do not reconnect them.
 
 Because the prompt and the schema are her new ones, these numbers are not comparable with her older 12,000-chunk run or with stage 04.
