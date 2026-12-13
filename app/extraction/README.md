@@ -7,20 +7,24 @@ Three numbered steps, run in order, extraction only:
 | step | file | what it does |
 | --- | --- | --- |
 | 01 | `01_select_chunks.py` | selects the chunks and writes `data/extraction_phase/chunks.jsonl` plus `selection_manifest.json` |
-| 02 | `02_extract.py` | runs one extraction over those chunks per provider, and writes `records.jsonl` plus `run_state.json` |
+| 02 | `02_extract.py` | prepares the chunks, then extracts them per provider and writes `records.jsonl`, `trace.jsonl` and `run_state.json` |
 | 03 | `03_report.py` | writes `reports/extraction_phase/report.md` and `report.json` |
 
 ```
 python app/extraction/01_select_chunks.py --tickers MSFT,NVDA --years 2026
-python app/extraction/02_extract.py --providers gemini,groq,openrouter --batch-size 1
+python app/extraction/02_extract.py --concurrency 4
 python app/extraction/03_report.py
 ```
 
-Two helpers sit beside them: `extract_answers.py` (reads an answer: parse, mention check, tokens, error classification, the twelve edge cases) and `result_cache.py` (the cache key and the local result store).
+Helpers beside them: `extract_prompts.py` (the static system prompt, the JSON schema, the caps), `extract_client.py` (the request envelope: system message plus the chunk), `extract_answers.py` (pre-flight screening and the validator), `extract_run.py` (calls, retries, breaker, locked writes), `result_cache.py` (cache key and local store), `vocabulary.json` (the closed type lists).
 
-**This phase is self-contained.** Nothing under `app/extraction/` imports the `pipeline` package, so it runs on a checkout where the `pipeline` directory is not there at all. `01_select_chunks.py` carries its own copy of the selection rules that stage `pipeline/01b_select_existing.py` also uses; `tests/test_extraction_phase.py` compares the two copies on the same file and fails if they ever disagree. Do not reconnect them: an import from `pipeline/` would put the dependency straight back.
+The record written for a chunk is her structure exactly: `metadata` (filled from the chunk record, not by the model), `entities` with `canonical_id`, `canonical_name`, `aliases`, `type`, `description`, and `relationships` with `source`, `target`, `type`, `evidence`, `fiscal_year`, `source_chunk_id`. There is no confidence field. The per-call facts (provider, tokens, latency, cache key) go to `trace.jsonl`, joined by chunk id.
 
-Because the prompt asks for `mention_text` and adds the batching wrapper, these numbers are not comparable with her older 12,000-chunk run or with stage 04.
+Two modes. `chain` (the default) fills one corpus: the first provider takes chunks until its cap or breaker stops it, then the next provider takes what is left. `compare` sends every chunk to every provider and writes one records file per provider, which is the only way the provider columns are comparable.
+
+**This phase is self-contained.** Nothing under `app/extraction/` imports the `pipeline` package, so it runs on a checkout where the `pipeline` directory is not there at all. `01_select_chunks.py` carries its own copy of the selection rules that stage `pipeline/01b_select_existing.py` also uses; `tests/test_extraction_phase.py` compares the two copies on the same file and fails if they ever disagree. Do not reconnect them.
+
+Because the prompt and the schema are her new ones, these numbers are not comparable with her older 12,000-chunk run or with stage 04.
 
 ## Run observability
 

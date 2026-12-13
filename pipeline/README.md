@@ -68,25 +68,19 @@ Stages 05 to 08 need no Redis and no key: they read the files stage 04 wrote.
 
 ## Comparing providers on the same chunks
 
-That comparison now lives in the extraction phase, not in this pipeline:
-`app/extraction/01_select_chunks.py`, `02_extract.py`, `03_report.py`, run in
-that order. It is self-contained on purpose and imports nothing from `pipeline/`,
-so it still runs when this directory is not on the checkout. Stage 01b keeps its
-own copy of the selection rules for this pipeline, and the extraction phase
-carries a second copy; `tests/test_extraction_phase.py` compares the two on the
-same file, so they cannot drift apart silently. Do not make one import the other.
+That comparison lives in the extraction phase, not in this pipeline:
+`app/extraction/01_select_chunks.py`, `02_extract.py`, `03_report.py`, run in that
+order. It is self-contained on purpose and imports nothing from `pipeline/`, so it
+still runs when this directory is not on the checkout. Stage 01b keeps its own copy
+of the selection rules for this pipeline, and the extraction phase carries a second
+copy; `tests/test_extraction_phase.py` compares the two on the same file, so they
+cannot drift apart silently. Do not make one import the other.
 
-The prompt it sends is the same builder stage 04 uses, plus one entity field the
-shared schema does not carry: `mention_text`, the exact words an entity is
-mentioned by in the chunk, checked verbatim. Evidence and confidence already
-exist on every entity and relationship, so nothing was added there. Every other
-field on a record is attached after the call and is identical for all three
-providers: company (the ticker), form, period, section, chunk id, provider,
-requested and served model, tokens, latency, run id, cache key, prompt and schema
-version, extraction timestamp. Because the prompt and the schema changed, those
-numbers are not comparable with her older 12,000-chunk run or with stage 04's
-report; the three providers are comparable with each other because they send
-identical text.
+The extraction phase builds its own prompt and its own JSON schema, because the
+record shape it writes is not this pipeline's: a metadata block filled from the
+chunk record, entities with a canonical id, and relationships carrying the
+verbatim evidence sentence. Its numbers are therefore not comparable with this
+pipeline's stage 04 report, nor with her older 12,000-chunk run.
 
 ## Two ways in: select, or fetch
 

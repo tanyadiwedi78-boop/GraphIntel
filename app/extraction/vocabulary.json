@@ -1,0 +1,26 @@
+{
+  "_why": "The closed vocabulary the extraction prompt and the validator both read. architecture.md asks for five to ten entity types and eight to fifteen relationship types and names none, so the names come from her example record (ORGANIZATION, REGULATION) plus the repo ontology, kept as separate types rather than merged. Change a name here and nothing else needs editing; change it mid-run and earlier records were validated against the old list.",
+  "schema_version": "extraction-phase-v4",
+  "prompt_version": "canonical-id-v4",
+  "entity_types": {
+    "ORGANIZATION": "a company, issuer, buyer, supplier, regulator or other named body",
+    "SUBSIDIARY": "a named unit of a parent organization, when the text says it is one",
+    "REGULATION": "a named law, rule, standard or regulatory regime",
+    "TECHNOLOGY": "a named process, platform, process node or technical method",
+    "PRODUCT": "a named product, product line or service",
+    "FINANCIAL_METRIC": "a named measure such as revenue, margin, capex or a segment result",
+    "RISK": "a named risk factor or class of exposure",
+    "INDUSTRY": "a named industry or market segment"
+  },
+  "relationship_types": {
+    "OWNS": "source holds an ownership interest in target",
+    "OPERATES_IN": "source operates in the industry or market target",
+    "COMPETES_WITH": "source competes with target",
+    "DEPENDS_ON": "source needs target to operate",
+    "DEVELOPS": "source develops target",
+    "FACES": "source is exposed to target",
+    "REPORTS": "source reports target",
+    "ACQUIRED": "source acquired target",
+    "MENTIONS": "source's text names target and no other type fits"
+  }
+}

@@ -1,0 +1,397 @@
+"""Running one provider's pass: the calls, the retries, the breaker and the writes.
+
+02_extract.py decides what runs and in what order; this module does the work for one
+provider pass. Every exit path a chunk can take is counted here, so a report can
+say how many chunks were reused, refused, failed, skipped or answered with nothing.
+
+The record written to disk is her structure exactly: a metadata block we filled
+from the chunk record, then entities and relationships. The per-call facts
+(provider, tokens, latency, cache key) go to trace.jsonl instead, joined by chunk id,
+so the record itself never grows a field she did not ask for.
+
+Run:  nothing calls this file directly; 02_extract.py imports it.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from app.extraction import result_cache
+from app.extraction.extract_answers import (backoff_seconds, breaker_reason, classify_error,
+                                            count_kind, count_reason, daily_cap_reached,
+                                            fiscal_year_of, judge_answer, new_run,
+                                            reserved_tokens, served_model_of, slow_down,
+                                            token_counts)
+from app.extraction.extract_client import Client, is_quota_message, rejects_strict_schema
+from app.extraction.extract_prompts import TEMPERATURE, user_message
+from app.extraction.pacer import Pacer
+from app.extraction.providers import CallFailure
+
+DATA_DIR = Path(__file__).resolve().parents[2] / "data" / "extraction_phase"
+RECORDS_PATH = DATA_DIR / "records.jsonl"
+RECORDS_DIR = DATA_DIR / "records"
+PROMPT_VERSION = "canonical-id-v4"
+
+
+def records_target(mode: str, provider: str) -> Path:
+    """Chain mode writes one corpus file; compare mode keeps one file per provider."""
+    if mode == "chain":
+        return RECORDS_PATH
+    return RECORDS_DIR / (provider + ".jsonl")
+
+
+class Writer:
+    """One lock around every append, so two workers can never interleave a line."""
+
+    def __init__(self, trace_path: Path) -> None:
+        self.lock = asyncio.Lock()
+        self.trace_path = Path(trace_path)
+        self.handles: Dict[str, Any] = {}
+        self.trace_path.parent.mkdir(parents=True, exist_ok=True)
+
+    def handle_for(self, path: Path) -> Any:
+        """The open handle for one output file, opened on first use in append mode."""
+        key = str(path)
+        handle = self.handles.get(key)
+        if handle is not None:
+            return handle
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handle = path.open("a", encoding="utf-8")
+        self.handles[key] = handle
+        return handle
+
+    async def write_record(self, path: Path, record: Dict[str, Any]) -> None:
+        """One extraction record, exactly her structure, on its own line."""
+        async with self.lock:
+            handle = self.handle_for(Path(path))
+            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+            handle.flush()
+
+    async def write_trace(self, row: Dict[str, Any]) -> None:
+        """The per-call facts that do not belong inside the record."""
+        async with self.lock:
+            handle = self.handle_for(self.trace_path)
+            handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+            handle.flush()
+
+    def close(self) -> None:
+        """Close every open file once the run is over."""
+        for handle in self.handles.values():
+            handle.close()
+        self.handles = {}
+
+
+def record_for(prepared: Dict[str, Any], judged: Dict[str, Any]) -> Dict[str, Any]:
+    """Her structure exactly: metadata we filled, then entities and relationships."""
+    return {"metadata": prepared["metadata"], "entities": judged["entities"],
+            "relationships": judged["relationships"]}
+
+
+def trace_row(spec: Dict[str, Any], prepared: Dict[str, Any], run_id: str, key: str,
+              settings: Dict[str, Any], judged: Optional[Dict[str, Any]],
+              result: Optional[Dict[str, Any]], latency: Optional[float],
+              mode: str) -> Dict[str, Any]:
+    """The call facts: provider, tokens, latency, cache key, and what the answer scored."""
+    tokens = {"input": None, "output": None}
+    served = spec["model"]
+    if result is not None:
+        tokens = token_counts(result.get("usage"))
+        served = served_model_of(result, spec["model"])
+    return {"chunk_id": prepared["chunk_id"], "provider": spec["provider"],
+            "requested_model": spec["model"], "served_model": served,
+            "input_tokens": tokens["input"], "output_tokens": tokens["output"],
+            "latency_seconds": latency, "run_id": run_id, "cache_key": key,
+            "prompt_version": settings["prompt_version"],
+            "schema_version": settings["schema_version"], "mode": mode,
+            "response_mode": result.get("mode") if result else settings.get("response_mode", ""),
+            "accepted": bool(judged and judged["accepted"]),
+            "empty": bool(judged and judged["empty"]),
+            "reasons": list(judged["reasons"]) if judged else [],
+            "fiscal_year": fiscal_year_of(prepared["chunk"]),
+            "extracted_at": datetime.now(timezone.utc).isoformat()}
+
+
+async def call_once(run: Dict[str, Any], client: Client, prepared: Dict[str, Any],
+                    settings: Dict[str, Any]) -> Dict[str, Any]:
+    """One request, with the schema-to-json_object fallback for a provider that refuses."""
+    async with settings["global_sem"]:
+        return await call_in_provider_slot(run, client, prepared, settings)
+
+
+async def call_in_provider_slot(run: Dict[str, Any], client: Client,
+                                prepared: Dict[str, Any],
+                                settings: Dict[str, Any]) -> Dict[str, Any]:
+    """One request, holding one of this provider's slots and one of the run's slots."""
+    async with settings["provider_sem"]:
+        if run["breaker"]:
+            # The breaker is checked again here, after waiting, because every task
+            # passes the first check before the first call has even returned.
+            return {"result": None, "error": None, "stopped": True}
+        await settings["pacer"].acquire(reserved_tokens(prepared["text"]))
+        run["requests"] = run["requests"] + 1
+        try:
+            # The transport blocks, so it runs in a worker thread: without this the
+            # semaphores would only queue work the event loop then does one at a time.
+            result = await asyncio.to_thread(client.call, settings["system"],
+                                             settings["user_for"](prepared), settings["schema"])
+            return {"result": result, "error": None}
+        except CallFailure as error:
+            if client.mode == "schema" and rejects_strict_schema(error):
+                client.use_json_object()
+                run["counters"]["json_object_switches"] = \
+                    run["counters"]["json_object_switches"] + 1
+                run["edge"]["json_object_switch"] = run["edge"]["json_object_switch"] + 1
+                result = await asyncio.to_thread(client.call, settings["system"],
+                                                 settings["user_for"](prepared),
+                                                 settings["schema"])
+                return {"result": result, "error": None}
+            return {"result": None, "error": error}
+
+
+async def call_with_retries(run: Dict[str, Any], client: Client, prepared: Dict[str, Any],
+                            settings: Dict[str, Any]) -> Dict[str, Any]:
+    """Attempts with jittered backoff on a refusal, and a breaker on the reasons retries cannot fix."""
+    attempts = settings["attempts"]
+    last: Optional[CallFailure] = None
+    retries = 0
+    for attempt in range(attempts):
+        if run["breaker"]:
+            return {"result": None, "kind": "breaker", "retries": retries,
+                    "error": run["breaker"]}
+        outcome = await call_once(run, client, prepared, settings)
+        if outcome.get("stopped"):
+            run["edge"]["breaker_trip"] = run["edge"]["breaker_trip"] + 1
+            return {"result": None, "kind": "breaker", "retries": retries,
+                    "error": run["breaker"]}
+        if outcome["error"] is None:
+            return {"result": outcome["result"], "kind": "", "retries": retries, "error": ""}
+        last = outcome["error"]
+        kind = classify_error(last)
+        reason = breaker_reason(last)
+        if reason:
+            run["breaker"] = reason
+            run["status"] = "stopped: " + reason
+            return {"result": None, "kind": kind, "retries": retries, "error": str(last)}
+        if is_quota_message(last):
+            run["breaker"] = "quota exhausted"
+            run["status"] = "stopped: quota exhausted"
+            return {"result": None, "kind": kind, "retries": retries, "error": str(last)}
+        if kind != "rate_limit":
+            return {"result": None, "kind": kind, "retries": retries, "error": str(last)}
+        run["counters"]["refusals"] = run["counters"]["refusals"] + 1
+        slow_down(run)
+        settings["pacer"].rpm = max(0.1, settings["pacer"].rpm / 2.0)
+        pause = backoff_seconds(attempt)
+        run["counters"]["waited_seconds"] = run["counters"]["waited_seconds"] + pause
+        await asyncio.sleep(pause)
+        retries = retries + 1
+        run["counters"]["retried"] = run["counters"]["retried"] + 1
+    kind = "unknown"
+    message = "no attempt was made"
+    if last is not None:
+        kind = classify_error(last)
+        message = str(last)
+    return {"result": None, "kind": kind, "retries": retries, "error": message}
+
+
+async def write_empty(run: Dict[str, Any], prepared: Dict[str, Any], run_id: str,
+                      settings: Dict[str, Any], reason: str) -> None:
+    """An empty record for a boilerplate chunk: correct, and it costs no request."""
+    judged = {"accepted": True, "empty": True, "reasons": [], "entities": [],
+              "relationships": []}
+    run["counters"]["valid"] = run["counters"]["valid"] + 1
+    run["counters"]["empty"] = run["counters"]["empty"] + 1
+    run["edge"]["empty_but_valid"] = run["edge"]["empty_but_valid"] + 1
+    key = result_key(prepared, settings["model"])
+    await settings["writer"].write_record(settings["record_path"], record_for(prepared, judged))
+    await settings["writer"].write_trace(trace_row(run["spec"], prepared, run_id, key, settings,
+                                                   judged, None, None, reason))
+
+
+def result_key(prepared: Dict[str, Any], model: str) -> str:
+    """The cache key: chunk text, prompt version and model id, under a prefix the store keeps."""
+    return "extractionphase:result:" + result_cache.cache_key(
+        prepared["text"], PROMPT_VERSION, [model])
+
+
+async def run_chunk(run: Dict[str, Any], client: Client, prepared: Dict[str, Any],
+                    run_id: str, settings: Dict[str, Any]) -> None:
+    """One chunk: cache, call, judge, write, count. Every exit path is counted."""
+    counters = run["counters"]
+    if run["breaker"]:
+        run["edge"]["breaker_trip"] = run["edge"]["breaker_trip"] + 1
+        return
+    if daily_cap_reached(run):
+        run["breaker"] = "daily request cap reached"
+        run["status"] = "stopped: daily request cap reached"
+        run["edge"]["daily_cap"] = run["edge"]["daily_cap"] + 1
+        return
+    if prepared["empty"]:
+        await write_empty(run, prepared, run_id, settings, "boilerplate")
+        return
+    key = result_key(prepared, settings["model"])
+    stored = await settings["store"].get(key)
+    if isinstance(stored, str):
+        cached = json.loads(stored)
+        counters["cached"] = counters["cached"] + 1
+        counters["reused"] = counters["reused"] + 1
+        run["edge"]["cache_hit"] = run["edge"]["cache_hit"] + 1
+        judged = {"accepted": bool(cached.get("accepted")), "empty": bool(cached.get("empty")),
+                  "reasons": list(cached.get("reasons") or []),
+                  "entities": list(cached.get("entities") or []),
+                  "relationships": list(cached.get("relationships") or [])}
+        if judged["accepted"]:
+            counters["valid"] = counters["valid"] + 1
+            await settings["writer"].write_record(settings["record_path"],
+                                                  record_for(prepared, judged))
+        else:
+            counters["schema_errors"] = counters["schema_errors"] + 1
+        await settings["writer"].write_trace(trace_row(run["spec"], prepared, run_id, key,
+                                                       settings, judged, None, None, "cache"))
+        if judged["accepted"]:
+            settings["accepted"].add(prepared["chunk_id"])
+        return
+    started = time.monotonic()
+    outcome = await call_with_retries(run, client, prepared, settings)
+    latency = round(time.monotonic() - started, 3)
+    if outcome["kind"] == "breaker":
+        return
+    counters["attempted"] = counters["attempted"] + 1
+    if outcome["result"] is None:
+        counters["failed"] = counters["failed"] + 1
+        count_kind(run, outcome["kind"])
+        if outcome["kind"] == "rate_limit":
+            run["edge"]["rate_limit_failed"] = run["edge"]["rate_limit_failed"] + 1
+        if outcome["kind"] == "auth":
+            run["edge"]["model_rejected"] = run["edge"]["model_rejected"] + 1
+        await settings["writer"].write_trace(trace_row(run["spec"], prepared, run_id, key,
+                                                       settings, None, None, latency, "failed"))
+        return
+    result = outcome["result"]
+    tokens = token_counts(result.get("usage"))
+    if tokens["input"] is not None:
+        counters["input_tokens"] = counters["input_tokens"] + tokens["input"]
+    if tokens["output"] is not None:
+        counters["output_tokens"] = counters["output_tokens"] + tokens["output"]
+    counters["latencies"].append(latency)
+    judged = judge_answer(result.get("raw_text"), prepared["chunk"], settings["vocabulary"])
+    if judged["malformed"]:
+        run["edge"]["malformed_json"] = run["edge"]["malformed_json"] + 1
+    if judged["accepted"]:
+        counters["valid"] = counters["valid"] + 1
+        if judged["empty"]:
+            counters["empty"] = counters["empty"] + 1
+            run["edge"]["empty_but_valid"] = run["edge"]["empty_but_valid"] + 1
+        for fix in judged["fixes"]:
+            run["edge"][fix] = run["edge"][fix] + 1
+        await settings["writer"].write_record(settings["record_path"],
+                                              record_for(prepared, judged))
+        await settings["store"].set(key, json.dumps({"accepted": True, "empty": judged["empty"],
+                                                     "reasons": [], "entities": judged["entities"],
+                                                     "relationships": judged["relationships"]}))
+        settings["accepted"].add(prepared["chunk_id"])
+    else:
+        counters["schema_errors"] = counters["schema_errors"] + 1
+        run["edge"]["schema_failure"] = run["edge"]["schema_failure"] + 1
+        for problem in judged["problems"]:
+            if "evidence is not in the chunk" in problem:
+                run["edge"]["evidence_not_verbatim"] = run["edge"]["evidence_not_verbatim"] + 1
+        for reason in judged["reasons"]:
+            count_reason(run, reason)
+        await settings["store"].set(key, json.dumps({"accepted": False, "empty": False,
+                                                     "reasons": judged["reasons"],
+                                                     "entities": [], "relationships": []}))
+    await settings["writer"].write_trace(trace_row(run["spec"], prepared, run_id, key, settings,
+                                                   judged, result, latency, "model"))
+
+
+async def run_provider(spec: Dict[str, Any], prepared: List[Dict[str, Any]], run_id: str,
+                       vocabulary: Dict[str, Any], store: result_cache.FileStore,
+                       writer: Writer, mode: str, settings_base: Dict[str, Any],
+                       done: set) -> Dict[str, Any]:
+    """One provider's pass over the chunks it was given, with its own limit and breaker."""
+    run = new_run(spec)
+    client = Client(spec["provider"], spec["model"], spec["max_output_tokens"],
+                    temperature=TEMPERATURE)
+    run["status"] = "ran"
+    try:
+        client.ready()
+    except ValueError as error:
+        run["status"] = "not started: " + str(error)
+        run["edge"]["provider_down"] = run["edge"]["provider_down"] + 1
+        return run
+    accepted = set()
+    settings = dict(settings_base)
+    settings.update({"model": spec["model"],
+                     "provider_sem": asyncio.Semaphore(spec["concurrency"]),
+                     "pacer": Pacer(spec["rpm"], spec["tpm"]), "writer": writer,
+                     "store": store,
+                     "record_path": records_target(mode, spec["provider"]),
+                     "accepted": accepted})
+    started = time.monotonic()
+    tasks = []
+    for item in prepared:
+        tasks.append(run_chunk(run, client, item, run_id, settings))
+    await asyncio.gather(*tasks)
+    run["counters"]["wall_seconds"] = round(time.monotonic() - started, 3)
+    if run["breaker"]:
+        run["counters"]["breaker_trips"] = run["counters"]["breaker_trips"] + 1
+    for chunk_id in accepted:
+        done.add(chunk_id)
+    return run
+
+
+def provider_row(run: Dict[str, Any]) -> Dict[str, Any]:
+    """One provider's numbers, with the latency summary the report prints."""
+    counters = run["counters"]
+    attempted = counters["attempted"]
+    latencies = sorted(counters["latencies"])
+    return {"provider": run["spec"]["provider"], "model": run["spec"]["model"],
+            "status": run["status"], "concurrency": run["spec"]["concurrency"],
+            "attempted": attempted, "reused": counters["reused"], "valid": counters["valid"],
+            "schema_errors": counters["schema_errors"], "empty": counters["empty"],
+            "failed": counters["failed"], "refusals": counters["refusals"],
+            "retries": counters["retried"], "waited_seconds": round(counters["waited_seconds"], 2),
+            "breaker_trips": counters["breaker_trips"], "breaker_reason": run["breaker"],
+            "json_object_switches": counters["json_object_switches"],
+            "skipped_checkpoint": counters["skipped_checkpoint"],
+            "input_tokens": counters["input_tokens"],
+            "output_tokens": counters["output_tokens"],
+            "latency_p50": latency_percentile(latencies, 50),
+            "latency_p95": latency_percentile(latencies, 95),
+            "latency_mean": round(sum(latencies) / len(latencies), 3) if latencies else None,
+            "wall_seconds": counters["wall_seconds"],
+            "success_rate": share(counters["valid"], attempted),
+            "schema_error_rate": share(counters["schema_errors"], attempted),
+            "schema_errors_by_reason": dict(counters["by_reason"]),
+            "failed_by_kind": dict(counters["by_kind"])}
+
+
+def share(numerator: int, denominator: int) -> Optional[float]:
+    """A fraction, or None when the denominator is zero rather than a fake zero."""
+    if denominator <= 0:
+        return None
+    return round(numerator / denominator, 4)
+
+
+def latency_percentile(values: List[float], percent: int) -> Optional[float]:
+    """The nearest-rank percentile of a latency list, or None when it is empty."""
+    if not values:
+        return None
+    position = int(round((percent / 100.0) * len(values) + 0.5)) - 1
+    if position < 0:
+        position = 0
+    if position >= len(values):
+        position = len(values) - 1
+    return values[position]
+
+
+def build_user_message(prepared: Dict[str, Any]) -> str:
+    """The chunk id and the chunk text, which is all the user message carries."""
+    return user_message(prepared["chunk"], prepared["text"])
+
+

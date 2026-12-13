@@ -1,0 +1,157 @@
+"""The prompt and the JSON schema for the extraction phase: one static system prompt.
+
+Everything that tells the model what to do lives in SYSTEM_PROMPT, which never
+changes between chunks, so a provider that caches prompt prefixes can cache it.
+The chunk is the only per-chunk content and it travels in the user message, with
+one line naming its id.
+
+The output shape is hers: an entities list and a relationships list. There is no
+confidence field and no metadata block; the metadata block is attached from the
+chunk record by step 02, because every field in it is known before the call.
+
+Run:  nothing calls this file directly; 02_extract.py imports it.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, Dict, List
+
+VOCABULARY_PATH = Path(__file__).resolve().parent / "vocabulary.json"
+
+MAX_ENTITIES = 8
+MAX_RELATIONSHIPS = 12
+MAX_OUTPUT_TOKENS = 450
+MAX_CHUNK_CHARS = 3500
+MIN_WORDS = 35
+MIN_ALPHA_RATIO = 0.55
+TEMPERATURE = 0.0
+MAX_ATTEMPTS = 2
+MAX_BACKOFF_SECONDS = 30.0
+
+ENTITY_FIELDS = ("canonical_id", "canonical_name", "aliases", "type", "description")
+RELATIONSHIP_FIELDS = ("source", "target", "type", "evidence", "fiscal_year",
+                       "source_chunk_id")
+
+
+def load_vocabulary(path: Path = None) -> Dict[str, Any]:
+    """The closed type lists, read from the one file that holds them."""
+    source = Path(path or VOCABULARY_PATH)
+    if not source.exists():
+        raise SystemExit("The type vocabulary is missing: " + str(source))
+    return json.loads(source.read_text(encoding="utf-8"))
+
+
+def entity_types(vocabulary: Dict[str, Any]) -> List[str]:
+    """Entity type names in the order the vocabulary file lists them."""
+    return list(vocabulary["entity_types"].keys())
+
+
+def relationship_types(vocabulary: Dict[str, Any]) -> List[str]:
+    """Relationship type names in the order the vocabulary file lists them."""
+    return list(vocabulary["relationship_types"].keys())
+
+
+def type_lines(vocabulary: Dict[str, Any]) -> str:
+    """The closed lists as one line each, so the model sees every name it may use."""
+    entity_lines = []
+    for name, meaning in vocabulary["entity_types"].items():
+        entity_lines.append("- " + name + ": " + meaning)
+    relationship_lines = []
+    for name, meaning in vocabulary["relationship_types"].items():
+        relationship_lines.append("- " + name + ": " + meaning)
+    return ("Entity types:\n" + "\n".join(entity_lines)
+            + "\n\nRelationship types:\n" + "\n".join(relationship_lines))
+
+
+def system_prompt(vocabulary: Dict[str, Any]) -> str:
+    """The whole instruction set, identical for every chunk and every provider."""
+    return """You extract a knowledge graph from one chunk of an SEC filing.
+
+Return one JSON object with exactly two keys: "entities" and "relationships".
+
+Every entity is an object with exactly these fields:
+- canonical_id: the canonical name in snake_case, lower case, words joined by single underscores.
+- canonical_name: the name as the filing writes it, without the filing's line breaks.
+- aliases: a list of other names the chunk uses for the same thing; [] when there are none.
+- type: one name from the entity type list below, spelled exactly as listed.
+- description: one short sentence, from this chunk only.
+
+Every relationship is an object with exactly these fields:
+- source: the canonical_id of an entity in this record.
+- target: the canonical_id of an entity in this record, never the source itself.
+- type: one name from the relationship type list below, spelled exactly as listed.
+- evidence: the sentence from the chunk that states this relationship, copied character
+  for character. Do not shorten it, correct it, or join two sentences.
+- fiscal_year: the four digit fiscal year this chunk belongs to, as an integer.
+- source_chunk_id: the chunk id given at the top of the user message.
+
+Rules:
+- Use at most """ + str(MAX_ENTITIES) + """ entities and at most """ + str(MAX_RELATIONSHIPS) + """ relationships.
+- Extract only what this chunk states. Do not use outside knowledge and do not infer.
+- Every relationship's source and target must be entities in the same record.
+- Every evidence string must appear character for character in the chunk.
+- No confidence field, no scores, no metadata block, no commentary outside the JSON.
+- If the chunk states no entity, return {"entities": [], "relationships": []}.
+
+""" + type_lines(vocabulary) + """
+
+The JSON object has this shape:
+{"entities": [{"canonical_id": "example_org", "canonical_name": "Example Org",
+"aliases": [], "type": "ORGANIZATION", "description": "One sentence."}],
+"relationships": [{"source": "example_org", "target": "another_org",
+"type": "DEPENDS_ON", "evidence": "Example Org depends on Another Org for supply.",
+"fiscal_year": 2026, "source_chunk_id": "the chunk id from the user message"}]}"""
+
+
+def user_message(chunk: Dict[str, Any], text: str) -> str:
+    """The chunk id and the chunk text: the only per-chunk content in the request."""
+    return "chunk_id: " + str(chunk.get("chunk_id") or "") + "\n\n" + text
+
+
+def entity_schema(vocabulary: Dict[str, Any]) -> Dict[str, Any]:
+    """The entity object as JSON Schema, closed to every field not listed."""
+    return {"type": "object",
+            "properties": {"canonical_id": {"type": "string"},
+                           "canonical_name": {"type": "string"},
+                           "aliases": {"type": "array", "items": {"type": "string"}},
+                           "type": {"type": "string", "enum": entity_types(vocabulary)},
+                           "description": {"type": "string"}},
+            "required": list(ENTITY_FIELDS), "additionalProperties": False}
+
+
+def relationship_schema(vocabulary: Dict[str, Any]) -> Dict[str, Any]:
+    """The relationship object as JSON Schema, closed to every field not listed."""
+    return {"type": "object",
+            "properties": {"source": {"type": "string"}, "target": {"type": "string"},
+                           "type": {"type": "string", "enum": relationship_types(vocabulary)},
+                           "evidence": {"type": "string"},
+                           "fiscal_year": {"type": "integer"},
+                           "source_chunk_id": {"type": "string"}},
+            "required": list(RELATIONSHIP_FIELDS), "additionalProperties": False}
+
+
+def strict_schema(vocabulary: Dict[str, Any], for_gemini: bool = False) -> Dict[str, Any]:
+    """The whole answer as JSON Schema for providers that enforce one.
+
+    Gemini's responseSchema subset rejects additionalProperties and maxItems, so
+    those two are left out there and the validator enforces the caps instead.
+    """
+    entities: Dict[str, Any] = {"type": "array", "items": entity_schema(vocabulary)}
+    relationships: Dict[str, Any] = {"type": "array",
+                                     "items": relationship_schema(vocabulary)}
+    if not for_gemini:
+        entities["maxItems"] = MAX_ENTITIES
+        relationships["maxItems"] = MAX_RELATIONSHIPS
+    schema: Dict[str, Any] = {"type": "object",
+                              "properties": {"entities": entities,
+                                             "relationships": relationships},
+                              "required": ["entities", "relationships"]}
+    if not for_gemini:
+        schema["additionalProperties"] = False
+    return schema
+
+
+def json_object_hint() -> str:
+    """The one line that asks for a bare JSON object when no schema can be sent."""
+    return "Return one JSON object and nothing else, with no code fences and no commentary."

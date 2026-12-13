@@ -1,40 +1,168 @@
-"""The answer side of step 02: reading a model answer, counting what went wrong, pacing.
+"""Pure functions for the extraction phase: the chunk before the call, the answer after it.
 
-Kept apart from 02_extract.py so neither file grows past what one sitting can read.
-Nothing here decides what the model is asked; the prompt and schema live in
-app/extraction/pipeline.py and 02_extract.py. This module only looks at what came back:
-whether it parses, whether each entity's mention_text is really in the chunk, which
-model actually served the answer, what it cost in tokens, and which of the twelve edge
-cases the run just met.
+Before a call: sanitise the text, hard-slice it, drop the chunks that cannot hold a
+relationship, and recognise boilerplate so it never costs a request. After a call:
+strip fences, parse, and validate her exact shape, including the rule that every
+evidence string must appear in the chunk character for character.
+
+Nothing here does I/O, retries or concurrency; 02_extract.py owns those.
 
 Run:  nothing calls this file directly; 02_extract.py imports it.
 """
 from __future__ import annotations
 
 import json
-import math
-from typing import Any, Dict, List, Optional
+import random
+import re
+from typing import Any, Dict, List, Optional, Tuple
 
 from app.extraction.contracts import squash_spaces
-from app.extraction.pacer import Pacer
+from app.extraction.extract_prompts import (MAX_ENTITIES, MAX_RELATIONSHIPS, MAX_CHUNK_CHARS,
+                                            MIN_ALPHA_RATIO, MIN_WORDS, entity_types,
+                                            relationship_types)
 from app.extraction.providers import CallFailure
 
-MENTION_FIELD = "mention_text"
-CHARS_PER_TOKEN = 4
+EDGE_CASES = ("preflight_short", "preflight_low_alpha", "boilerplate_empty",
+              "checkpoint_skipped", "cache_hit", "sliced_text", "sanitised_text",
+              "schema_failure", "malformed_json", "empty_but_valid", "evidence_not_verbatim",
+              "chunk_id_fixed", "fiscal_year_fixed", "extra_field_stripped",
+              "json_object_switch", "rate_limit_failed", "model_rejected", "breaker_trip",
+              "daily_cap", "provider_down", "resumed_run")
+
+BOILERPLATE_MARKERS = ("table of contents", "exhibit index", "power of attorney",
+                       "signature page", "this page intentionally left blank")
+BOILERPLATE_MAX_WORDS = 60
+BOILERPLATE_MIN_DISTINCT = 8
+SLUG_STRIP = re.compile(r"[^a-z0-9]+")
 MAX_REASON_CHARS = 90
 MAX_SLOWDOWN = 8.0
+CHARS_PER_TOKEN = 4
 
-EDGE_CASES = ("schema_failure", "malformed_json", "empty_but_valid", "model_rejected",
-              "daily_cap", "partial_batch", "duplicate_result", "unknown_chunk_id",
-              "provider_down", "cache_hit", "resumed_run", "rate_limit_failed")
+
+def shown_path_text(path: str) -> str:
+    """A path as text, so a report never fails on a missing attribute."""
+    return str(path)
+
+
+def sanitise(text: Any) -> Tuple[str, bool]:
+    """Text as UTF-8 with unreadable bytes and null bytes removed, and whether it changed."""
+    original = "" if text is None else str(text)
+    cleaned = original.encode("utf-8", "ignore").decode("utf-8")
+    cleaned = cleaned.replace("\x00", "")
+    cleaned = cleaned.replace("\r\n", "\n").replace("\r", "\n")
+    return cleaned, cleaned != original
+
+
+def slice_text(text: str, limit: int = MAX_CHUNK_CHARS) -> Tuple[str, bool]:
+    """The first limit characters, so one long chunk cannot make a request oversized."""
+    if len(text) <= limit:
+        return text, False
+    return text[:limit], True
+
+
+def word_count(text: str) -> int:
+    """Whitespace-separated words, which is the count the pre-flight rule uses."""
+    return len(text.split())
+
+
+def alpha_ratio(text: str) -> float:
+    """The share of characters that are letters, or 0.0 for empty text."""
+    if not text:
+        return 0.0
+    letters = 0
+    for character in text:
+        if character.isalpha():
+            letters = letters + 1
+    return letters / len(text)
+
+
+def preflight(text: str) -> Dict[str, Any]:
+    """Whether a chunk can hold a relationship at all, and why not when it cannot."""
+    if word_count(text) < MIN_WORDS:
+        return {"ok": False, "reason": "preflight_short"}
+    if alpha_ratio(text) < MIN_ALPHA_RATIO:
+        return {"ok": False, "reason": "preflight_low_alpha"}
+    return {"ok": True, "reason": ""}
+
+
+def is_boilerplate(text: str) -> bool:
+    """True for page furniture: a marker with little else, or almost no vocabulary at all.
+
+    The vocabulary floor is deliberately low. A real 35-word chunk can hold only
+    about twenty distinct long words, so a higher floor would skip genuine text.
+    """
+    lowered = text.lower()
+    if word_count(text) < BOILERPLATE_MAX_WORDS:
+        for marker in BOILERPLATE_MARKERS:
+            if marker in lowered:
+                return True
+    distinct = set()
+    for token in re.findall(r"[a-z]{4,}", lowered):
+        if token not in BOILERPLATE_MARKERS:
+            distinct.add(token)
+    return len(distinct) < BOILERPLATE_MIN_DISTINCT
+
+
+def fiscal_year_of(chunk: Dict[str, Any]) -> Optional[int]:
+    """The fiscal year from the period, else from the filing date, else None."""
+    for field in ("period", "filed"):
+        value = str(chunk.get(field) or "").strip()
+        if len(value) >= 4 and value[:4].isdigit():
+            return int(value[:4])
+    return None
+
+
+def doc_id_of(chunk: Dict[str, Any]) -> str:
+    """The document id: the accession when the chunk carries one, else ticker-form-period."""
+    accession = str(chunk.get("accession") or "").strip()
+    if accession:
+        return accession
+    parts = [str(chunk.get("ticker") or ""), str(chunk.get("form") or ""),
+             str(chunk.get("period") or "")]
+    return "-".join(parts)
+
+
+def page_number_of(chunk: Dict[str, Any]) -> Optional[int]:
+    """The page the chunker recorded, or None when the chunker did not record one."""
+    for field in ("page_number", "page"):
+        value = chunk.get(field)
+        if isinstance(value, int):
+            return value
+    return None
+
+
+def metadata_block(chunk: Dict[str, Any]) -> Dict[str, Any]:
+    """Her metadata block, filled from the chunk record because every field is known."""
+    return {"chunk_id": str(chunk.get("chunk_id") or ""),
+            "doc_id": doc_id_of(chunk),
+            "company_ticker": str(chunk.get("ticker") or ""),
+            "filing_type": str(chunk.get("form") or ""),
+            "fiscal_year": fiscal_year_of(chunk),
+            "section": str(chunk.get("item_id") or ""),
+            "page_number": page_number_of(chunk)}
+
+
+def strip_fences(raw_text: Any) -> Optional[str]:
+    """The JSON inside a ```json fence, or the text as it came when there is no fence."""
+    if not isinstance(raw_text, str):
+        return None
+    text = raw_text.strip()
+    if text.startswith("```"):
+        text = text[3:]
+        if text[:4].lower() == "json":
+            text = text[4:]
+        if text.endswith("```"):
+            text = text[:-3]
+    return text.strip()
 
 
 def parse_payload(raw_text: Any) -> Optional[dict]:
     """A model answer as a dictionary, or None when it is not a JSON object."""
-    if not isinstance(raw_text, str):
+    text = strip_fences(raw_text)
+    if text is None:
         return None
     try:
-        payload = json.loads(raw_text)
+        payload = json.loads(text)
     except ValueError:
         return None
     if not isinstance(payload, dict):
@@ -42,67 +170,212 @@ def parse_payload(raw_text: Any) -> Optional[dict]:
     return payload
 
 
-def strip_mentions(payload: dict) -> dict:
-    """The payload without mention_text, which is what the shared strict contract accepts."""
-    cleaned = dict(payload)
-    entities = []
-    for entity in payload.get("entities") or []:
-        if not isinstance(entity, dict):
-            entities.append(entity)
-            continue
-        trimmed = dict(entity)
-        trimmed.pop(MENTION_FIELD, None)
-        entities.append(trimmed)
-    cleaned["entities"] = entities
-    return cleaned
+def slugify(name: str) -> str:
+    """The canonical_id form of a name: lower case, words joined by single underscores."""
+    return SLUG_STRIP.sub("_", str(name).strip().lower()).strip("_")
 
 
-def mention_problems(payload: Optional[dict], chunk_text: str) -> List[str]:
-    """Every entity whose mention_text is missing or is not in the chunk, as reasons."""
-    if payload is None:
-        return []
-    source = squash_spaces(chunk_text).casefold()
-    problems = []
-    entities = payload.get("entities") or []
-    for position, entity in enumerate(entities):
+def evidence_in_text(quote: str, text: str) -> bool:
+    """True when the quote appears in the chunk, ignoring whitespace differences only."""
+    if not quote.strip():
+        return False
+    return squash_spaces(quote) in squash_spaces(text)
+
+
+def check_entities(entities: Any, vocabulary: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate the entity list, returning the cleaned list and every problem found."""
+    problems: List[str] = []
+    cleaned: List[Dict[str, Any]] = []
+    if not isinstance(entities, list):
+        return {"entities": [], "problems": ["entities is not a list"], "stripped": 0}
+    if len(entities) > MAX_ENTITIES:
+        problems.append("more than " + str(MAX_ENTITIES) + " entities")
+    allowed = entity_types(vocabulary)
+    seen: List[str] = []
+    stripped = 0
+    for position, entity in enumerate(entities, start=1):
         if not isinstance(entity, dict):
             problems.append("entity " + str(position) + " is not an object")
             continue
-        mention = entity.get(MENTION_FIELD)
-        if not isinstance(mention, str) or not mention.strip():
-            problems.append("entity " + str(position) + " has no mention_text")
+        name = str(entity.get("canonical_name") or "").strip()
+        canonical_id = str(entity.get("canonical_id") or "").strip()
+        if not name:
+            problems.append("entity " + str(position) + " has no canonical_name")
             continue
-        if squash_spaces(mention).casefold() not in source:
-            problems.append("entity " + str(position) + " mention_text is not in the chunk")
-    return problems
+        if canonical_id != slugify(name):
+            problems.append("entity " + str(position) + " canonical_id is not the slug of its name")
+            continue
+        if canonical_id in seen:
+            problems.append("entity " + str(position) + " repeats canonical_id " + canonical_id)
+            continue
+        kind = str(entity.get("type") or "").strip()
+        if kind not in allowed:
+            problems.append("entity " + str(position) + " type " + kind + " is not in the vocabulary")
+            continue
+        aliases = entity.get("aliases")
+        if aliases is None:
+            aliases = []
+        if not isinstance(aliases, list):
+            problems.append("entity " + str(position) + " aliases is not a list")
+            continue
+        clean_aliases = []
+        for alias in aliases:
+            clean_aliases.append(str(alias))
+        for field in entity:
+            if field not in ("canonical_id", "canonical_name", "aliases", "type", "description"):
+                stripped = stripped + 1
+        seen.append(canonical_id)
+        cleaned.append({"canonical_id": canonical_id, "canonical_name": name,
+                        "aliases": clean_aliases, "type": kind,
+                        "description": str(entity.get("description") or "").strip()})
+    return {"entities": cleaned, "problems": problems, "stripped": stripped}
 
 
-def mention_texts(payload: Optional[dict]) -> List[str]:
-    """The exact mentions the model returned, kept with the record as evidence."""
+def check_relationships(relationships: Any, entities: List[Dict[str, Any]], chunk: dict,
+                        vocabulary: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate the relationship list, fixing the two fields the chunk already knows."""
+    problems: List[str] = []
+    cleaned: List[Dict[str, Any]] = []
+    fixes: List[str] = []
+    stripped = 0
+    if not isinstance(relationships, list):
+        return {"relationships": [], "problems": ["relationships is not a list"],
+                "fixes": [], "stripped": 0}
+    if len(relationships) > MAX_RELATIONSHIPS:
+        problems.append("more than " + str(MAX_RELATIONSHIPS) + " relationships")
+    allowed = relationship_types(vocabulary)
+    known = []
+    for entity in entities:
+        known.append(entity["canonical_id"])
+    chunk_id = str(chunk.get("chunk_id") or "")
+    fiscal_year = fiscal_year_of(chunk)
+    text = str(chunk.get("text") or "")
+    for position, row in enumerate(relationships, start=1):
+        if not isinstance(row, dict):
+            problems.append("relationship " + str(position) + " is not an object")
+            continue
+        source = str(row.get("source") or "").strip()
+        target = str(row.get("target") or "").strip()
+        if source not in known:
+            problems.append("relationship " + str(position) + " source is not an entity in this record")
+            continue
+        if target not in known:
+            problems.append("relationship " + str(position) + " target is not an entity in this record")
+            continue
+        if source == target:
+            problems.append("relationship " + str(position) + " points at itself")
+            continue
+        kind = str(row.get("type") or "").strip()
+        if kind not in allowed:
+            problems.append("relationship " + str(position) + " type " + kind
+                            + " is not in the vocabulary")
+            continue
+        evidence = str(row.get("evidence") or "").strip()
+        if not evidence:
+            problems.append("relationship " + str(position) + " has no evidence")
+            continue
+        if not evidence_in_text(evidence, text):
+            problems.append("relationship " + str(position) + " evidence is not in the chunk")
+            continue
+        for field in row:
+            if field not in ("source", "target", "type", "evidence", "fiscal_year",
+                             "source_chunk_id"):
+                stripped = stripped + 1
+        row_year = row.get("fiscal_year")
+        if row_year != fiscal_year:
+            row_year = fiscal_year
+            fixes.append("fiscal_year_fixed")
+        row_chunk = str(row.get("source_chunk_id") or "")
+        if row_chunk != chunk_id:
+            row_chunk = chunk_id
+            fixes.append("chunk_id_fixed")
+        cleaned.append({"source": source, "target": target, "type": kind,
+                        "evidence": evidence, "fiscal_year": row_year,
+                        "source_chunk_id": row_chunk})
+    return {"relationships": cleaned, "problems": problems, "fixes": fixes,
+            "stripped": stripped}
+
+
+def judge_answer(raw_text: Any, chunk: dict, vocabulary: Dict[str, Any]) -> Dict[str, Any]:
+    """Judge one answer: parse it, validate her shape, and return what would be written."""
+    payload = parse_payload(raw_text)
     if payload is None:
-        return []
-    found = []
-    for entity in payload.get("entities") or []:
-        if isinstance(entity, dict) and isinstance(entity.get(MENTION_FIELD), str):
-            found.append(entity[MENTION_FIELD])
-    return found
+        return {"accepted": False, "empty": False, "problems": ["no usable response text"],
+                "reasons": ["no usable response text"], "fixes": [], "malformed": True,
+                "entities": [], "relationships": []}
+    entities = check_entities(payload.get("entities"), vocabulary)
+    relationships = check_relationships(payload.get("relationships"), entities["entities"],
+                                       chunk, vocabulary)
+    problems: List[str] = []
+    for problem in entities["problems"]:
+        problems.append(problem)
+    for problem in relationships["problems"]:
+        problems.append(problem)
+    empty = not entities["entities"] and not relationships["relationships"]
+    reasons = []
+    for problem in problems:
+        reasons.append(reason_of(problem))
+    fixes = relationships["fixes"]
+    if entities["stripped"] or relationships["stripped"]:
+        fixes.append("extra_field_stripped")
+    return {"accepted": not problems, "empty": empty and not problems, "problems": problems,
+            "reasons": reasons, "fixes": fixes, "malformed": False,
+            "entities": entities["entities"], "relationships": relationships["relationships"]}
+
+
+def reason_of(problem: str) -> str:
+    """A schema problem shortened to one readable reason."""
+    text = " ".join(str(problem).split())
+    if len(text) <= MAX_REASON_CHARS:
+        return text
+    return text[:MAX_REASON_CHARS] + "..."
+
+
+def classify_error(error: CallFailure) -> str:
+    """One word for what went wrong, because a 429, a 401 and a transport failure differ."""
+    status = error.status
+    if status == 429:
+        return "rate_limit"
+    if status == 401:
+        return "auth"
+    if status == 402:
+        return "payment"
+    if status == 404:
+        return "bad_model"
+    if status is not None and 400 <= status < 500:
+        return "bad_request"
+    if status is not None and status >= 500:
+        return "server"
+    if "transport" in str(error.kind):
+        return "transport"
+    return "other"
+
+
+def breaker_reason(error: CallFailure) -> str:
+    """The reason a provider must stop for the rest of the run, or an empty string."""
+    if error.status == 401:
+        return "401 unauthorized"
+    if error.status == 402:
+        return "402 payment required"
+    return ""
 
 
 def served_model_of(result: Dict[str, Any], requested: str) -> str:
-    """The model the provider says answered, or the one asked for when it does not say."""
-    envelope = result.get("raw_envelope")
-    if not isinstance(envelope, str):
-        return requested
-    try:
-        data = json.loads(envelope)
-    except ValueError:
-        return requested
-    if not isinstance(data, dict):
-        return requested
-    for key in ("model", "modelVersion", "model_version"):
-        value = data.get(key)
-        if isinstance(value, str) and value:
-            return value
+    """The model the provider says served the answer, or the requested id when it does not say."""
+    for key in ("raw_envelope",):
+        raw = result.get(key)
+        if not isinstance(raw, str):
+            continue
+        try:
+            envelope = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(envelope, dict):
+            continue
+        for field in ("modelVersion", "model"):
+            value = envelope.get(field)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
     return requested
 
 
@@ -120,85 +393,60 @@ def token_counts(usage: Any) -> Dict[str, Optional[int]]:
             "output": output if isinstance(output, int) else None}
 
 
-def classify_error(error: CallFailure) -> str:
-    """One word for what went wrong, because a 429, a 400 and a transport failure differ."""
-    status = error.status
-    if status == 429:
-        return "rate_limit"
-    if status in (401, 403):
-        return "auth"
-    if status == 404:
-        return "bad_model"
-    if status is not None and 400 <= status < 500:
-        return "bad_request"
-    if status is not None and status >= 500:
-        return "server"
-    if "transport" in str(error.kind):
-        return "transport"
-    return "other"
+def reserved_tokens(text: str) -> int:
+    """A rough prompt size for the pacer's token window, rounded up."""
+    return int(len(text) / CHARS_PER_TOKEN) + 1
 
 
-def reason_of(problem: str) -> str:
-    """A schema problem shortened to one readable reason."""
-    text = " ".join(str(problem).split())
-    if len(text) <= MAX_REASON_CHARS:
-        return text
-    return text[:MAX_REASON_CHARS] + "..."
-
-
-def new_run(spec: Dict[str, Any]) -> Dict[str, Any]:
-    """The mutable state of one provider's run: counters, pacer, slowdown and status."""
-    counters = {"chunks": 0, "attempted": 0, "cached": 0, "reused": 0, "valid": 0,
-                "schema_errors": 0, "mention_errors": 0, "empty": 0, "retried": 0,
-                "failed": 0, "refusals": 0, "waited_seconds": 0.0,
-                "input_tokens": 0, "output_tokens": 0, "wall_seconds": 0.0,
-                "batches": 0, "batch_chunks": 0, "by_reason": {}, "by_kind": {},
-                "by_mode": {"single": {"attempted": 0, "valid": 0, "schema_errors": 0,
-                                       "input_tokens": 0, "output_tokens": 0},
-                            "batch": {"attempted": 0, "valid": 0, "schema_errors": 0,
-                                      "input_tokens": 0, "output_tokens": 0}}}
-    return {"spec": spec, "counters": counters, "edge": empty_edges(),
-            "pacer": Pacer(max(0.1, spec["rpm"]), spec["tpm"]), "slowdown": 1.0,
-            "disabled": False, "status": "ran", "records": [], "requests": 0}
+def backoff_seconds(attempt: int, cap: float = 30.0) -> float:
+    """2 ** attempt plus a random fraction, capped, so parallel workers do not retry together."""
+    delay = float(2 ** attempt) + random.random()
+    if delay > cap:
+        return cap
+    return delay
 
 
 def empty_edges() -> Dict[str, int]:
-    """One zero for every defined edge case."""
+    """Every edge case at zero, so a report can show the ones that never happened."""
     edges: Dict[str, int] = {}
     for name in EDGE_CASES:
         edges[name] = 0
     return edges
 
 
+def new_run(spec: Dict[str, Any]) -> Dict[str, Any]:
+    """The mutable state of one provider's pass: counters, edge cases and its breaker."""
+    counters = {"chunks": 0, "attempted": 0, "cached": 0, "reused": 0, "valid": 0,
+                "schema_errors": 0, "empty": 0, "retried": 0, "failed": 0, "refusals": 0,
+                "waited_seconds": 0.0, "input_tokens": 0, "output_tokens": 0,
+                "wall_seconds": 0.0, "by_reason": {}, "by_kind": {}, "latencies": [],
+                "breaker_trips": 0, "json_object_switches": 0, "skipped_checkpoint": 0}
+    return {"spec": spec, "counters": counters, "edge": empty_edges(), "slowdown": 1.0,
+            "breaker": "", "status": "ran", "records": 0, "requests": 0, "latencies": []}
+
+
 def count_reason(run: Dict[str, Any], reason: str) -> None:
-    """One more occurrence of one schema reason."""
+    """One more answer with this reason, so the report can group schema errors."""
     reasons = run["counters"]["by_reason"]
     reasons[reason] = reasons.get(reason, 0) + 1
 
 
 def count_kind(run: Dict[str, Any], kind: str) -> None:
-    """One more failed call of one kind."""
+    """One more failure of this kind."""
     kinds = run["counters"]["by_kind"]
     kinds[kind] = kinds.get(kind, 0) + 1
 
 
 def slow_down(run: Dict[str, Any]) -> None:
-    """Backpressure: a provider that refuses gets a longer gap before the next request."""
-    spec = run["spec"]
-    run["slowdown"] = min(MAX_SLOWDOWN, run["slowdown"] * 2)
-    run["pacer"] = Pacer(max(0.1, spec["rpm"] / run["slowdown"]), spec["tpm"])
+    """Halve the provider's rate after a refusal, up to the maximum slowdown."""
+    if run["slowdown"] >= MAX_SLOWDOWN:
+        return
+    run["slowdown"] = min(MAX_SLOWDOWN, run["slowdown"] * 2.0)
 
 
 def daily_cap_reached(run: Dict[str, Any]) -> bool:
-    """True when this provider has used its configured daily request allowance."""
+    """True when this provider's configured daily request cap is spent."""
     cap = run["spec"].get("daily_request_cap")
-    if not isinstance(cap, int) or cap <= 0:
+    if cap is None:
         return False
-    return run["requests"] >= cap
-
-
-def reserved_tokens(text: str) -> int:
-    """An estimate of the request size, which is what the pacer's token window needs."""
-    return max(1, math.ceil(len(text) / CHARS_PER_TOKEN))
-
-
+    return run["requests"] >= int(cap)

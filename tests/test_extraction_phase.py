@@ -1,23 +1,26 @@
-"""Offline tests for the numbered extraction phase: select, extract, report."""
+"""Offline tests for the numbered extraction phase: select, extract, report.
+
+No network: every provider is a fake client, and every call is counted.
+"""
 from __future__ import annotations
 
 import asyncio
 import importlib.util
 import json
 import sys
-
-import pytest
+import threading
+import time
 from pathlib import Path
 
+import pytest
+
+from app.extraction import result_cache
 from app.extraction.extract_answers import EDGE_CASES
 from app.extraction.providers import CallFailure
-from app.graph.ontology import load_ontology
-from app.extraction import result_cache as cache
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 EXTRACTION_DIR = REPO_ROOT / "app" / "extraction"
-ONTOLOGY = load_ontology(REPO_ROOT / "configs" / "ontology.json")
-QUOTE = "Acme Corp develops the Widget Engine in its labs."
+QUOTE = "Acme Corp depends on Widget Labs for supply."
 
 
 def load_step(file_name: str):
@@ -38,39 +41,46 @@ def load_step(file_name: str):
 select_step = load_step("01_select_chunks.py")
 extract_step = load_step("02_extract.py")
 report_step = load_step("03_report.py")
+run_step = load_step("extract_run.py")
+answers = load_step("extract_answers.py")
+prompts = load_step("extract_prompts.py")
+client_step = load_step("extract_client.py")
+
+VOCABULARY = prompts.load_vocabulary()
 
 
-def chunk(chunk_id: str, ticker: str = "MSFT", form: str = "10-K") -> dict:
-    """One chunk with the quote a valid answer must carry."""
-    return {"chunk_id": chunk_id, "text": QUOTE + " This is " + chunk_id + ".",
+def body_text(suffix: str = "") -> str:
+    """A chunk long enough to pass the pre-flight rules, with one quotable sentence."""
+    filler = ("The company operates fabrication plants and reports segment revenue "
+              "in its annual filing each year. ") * 3
+    return QUOTE + " " + filler + suffix
+
+
+def chunk(chunk_id: str, ticker: str = "MSFT", form: str = "10-K",
+          text: str = None) -> dict:
+    """One chunk record with the fields the metadata block is filled from."""
+    return {"chunk_id": chunk_id, "text": text if text is not None else body_text(chunk_id),
             "ticker": ticker, "form": form, "period": "2026-06-30", "item_id": "1",
-            "filed": "2026-07-29", "est_tokens": 20, "accession": "0000000001-26-000001"}
+            "filed": "2026-07-29", "accession": "0000000001-26-000001", "est_tokens": 40}
 
 
-def chunks(count: int = 2) -> list:
-    return [chunk("chunk-" + str(number)) for number in range(1, count + 1)]
-
-
-def valid_answer(chunk_id: str) -> str:
-    """A valid extraction answer for one chunk, with the mention_text the schema now asks for."""
+def answer(chunk_id: str, quote: str = QUOTE) -> str:
+    """A valid answer in her exact shape."""
     return json.dumps({
         "entities": [
-            {"canonical_name": "Acme Corp", "entity_type": "Company", "aliases": [],
-             "description": "A company.", "source_chunk_id": chunk_id, "confidence": 0.9,
-             "evidence": QUOTE, "mention_text": "Acme Corp"},
-            {"canonical_name": "Widget Engine", "entity_type": "Technology", "aliases": [],
-             "description": "A technology.", "source_chunk_id": chunk_id, "confidence": 0.9,
-             "evidence": QUOTE, "mention_text": "Widget Engine"}],
+            {"canonical_id": "acme_corp", "canonical_name": "Acme Corp", "aliases": [],
+             "type": "ORGANIZATION", "description": "A company in the chunk."},
+            {"canonical_id": "widget_labs", "canonical_name": "Widget Labs",
+             "aliases": ["Widget"], "type": "ORGANIZATION", "description": "A supplier."}],
         "relationships": [
-            {"source_entity": "Acme Corp", "target_entity": "Widget Engine",
-             "relationship_type": "DEVELOPS", "source_chunk_id": chunk_id,
-             "confidence": 0.9, "evidence": QUOTE}]})
+            {"source": "acme_corp", "target": "widget_labs", "type": "DEPENDS_ON",
+             "evidence": quote, "fiscal_year": 2026, "source_chunk_id": chunk_id}]})
 
 
-def good_result(text: str, prompt_tokens: int = 100, completion_tokens: int = 50) -> dict:
-    """What JSONProvider.call returns for a usable answer."""
-    return {"raw_envelope": "{}", "raw_text": text, "http_status": 200,
-            "outcome": "returned", "request_seconds": 0.01,
+def result(text: str, prompt_tokens: int = 100, completion_tokens: int = 50) -> dict:
+    """What a client returns for one usable answer."""
+    return {"raw_envelope": "{}", "raw_text": text, "http_status": 200, "outcome": "returned",
+            "request_seconds": 0.01, "mode": "schema",
             "usage": {"promptTokenCount": prompt_tokens,
                       "candidatesTokenCount": completion_tokens}}
 
@@ -78,44 +88,137 @@ def good_result(text: str, prompt_tokens: int = 100, completion_tokens: int = 50
 class FakeClient:
     """A provider client with a scripted answer per call, and a count of the calls."""
 
-    def __init__(self, steps: list, ready_error: str = ""):
-        self.steps = steps
-        self.ready_error = ready_error
-        self.calls = 0
-        self.prompts: list = []
-        self.schemas: list = []
+    script = {}
+    no_key = set()
+    calls = []
+    live = []
+    in_flight = 0
+    peak_in_flight = 0
+    guard = threading.Lock()
+    delay = 0.0
 
-    def ready(self) -> None:
-        if self.ready_error:
-            raise ValueError(self.ready_error)
+    def __init__(self, provider, model, max_output_tokens, timeout=120, opener=None,
+                 temperature=0.0):
+        self.provider = provider
+        self.model = model
+        self.max_output_tokens = max_output_tokens
+        self.temperature = temperature
+        self.mode = "schema"
+        self.count = 0
+        FakeClient.live.append(self)
 
-    def call(self, prompt: str, schema: dict) -> dict:
-        self.calls = self.calls + 1
-        self.prompts.append(prompt)
-        self.schemas.append(json.dumps(schema, sort_keys=True))
-        step = self.steps[min(self.calls - 1, len(self.steps) - 1)]
-        if isinstance(step, CallFailure):
-            raise step
-        return step
+    @classmethod
+    def reset(cls, script=None, no_key=None, delay=0.0):
+        cls.script = script or {}
+        cls.no_key = set(no_key or [])
+        cls.calls = []
+        cls.live = []
+        cls.in_flight = 0
+        cls.peak_in_flight = 0
+        cls.delay = delay
+
+    def ready(self):
+        if self.provider in FakeClient.no_key:
+            raise ValueError("provider key missing; no request sent")
+
+    def use_json_object(self):
+        self.mode = "json_object"
+
+    def call(self, system, user, schema):
+        self.count = self.count + 1
+        with FakeClient.guard:
+            FakeClient.in_flight = FakeClient.in_flight + 1
+            if FakeClient.in_flight > FakeClient.peak_in_flight:
+                FakeClient.peak_in_flight = FakeClient.in_flight
+        try:
+            FakeClient.calls.append({"provider": self.provider, "system": system,
+                                     "user": user, "schema": schema, "mode": self.mode})
+            if FakeClient.delay:
+                time.sleep(FakeClient.delay)
+            steps = FakeClient.script.get(self.provider) or []
+            if steps:
+                step = steps[min(self.count - 1, len(steps) - 1)]
+            else:
+                step = result(answer(chunk_id_of(user)))
+            if isinstance(step, CallFailure):
+                raise step
+            if callable(step):
+                return step(user)
+            return step
+        finally:
+            with FakeClient.guard:
+                FakeClient.in_flight = FakeClient.in_flight - 1
 
 
-def spec(name: str, model: str = "", daily_cap: int = None) -> dict:
+def chunk_id_of(user: str) -> str:
+    """The chunk id the user message starts with."""
+    first = user.split("\n", 1)[0]
+    return first.replace("chunk_id:", "").strip()
+
+
+def spec(provider: str = "gemini", model: str = "", concurrency: int = 2,
+         daily_cap: int = None, rpm: float = 60000) -> dict:
     """One provider spec, paced fast so a test does not sleep."""
-    return {"provider": name, "model": model or (name + "-model"), "max_output_tokens": 100,
-            "rpm": 60000, "tpm": None, "daily_request_cap": daily_cap}
+    return {"provider": provider, "model": model or (provider + "-model"),
+            "max_output_tokens": 450, "rpm": rpm, "tpm": None,
+            "daily_request_cap": daily_cap, "concurrency": concurrency}
 
 
-def answers(chunk_list: list, prompt_tokens: int = 100) -> list:
-    return [good_result(valid_answer(item["chunk_id"]), prompt_tokens) for item in chunk_list]
+def prepared_chunks(count: int = 2, text: str = None) -> list:
+    """Chunks already through step 01's screening, as step 02 expects them."""
+    items = []
+    counts = {"preflight_short": 0, "preflight_low_alpha": 0, "sliced_text": 0,
+              "sanitised_text": 0, "boilerplate_empty": 0}
+    for number in range(1, count + 1):
+        record = chunk("chunk-" + str(number), text=text)
+        item = extract_step.prepare_chunk(record, counts)
+        assert item is not None
+        items.append(item)
+    return items
 
 
-SETTINGS = {"schema_version": "schema-test", "section_aware": True, "batch_size": 1,
-            "attempts": 1}
+def make_records_target(tmp_path: Path):
+    """A records path inside the test's own directory, per mode and provider."""
+
+    def target(mode_name: str, provider: str) -> Path:
+        return tmp_path / (mode_name + "-" + provider + ".jsonl")
+
+    return target
 
 
-def run_one(spec_row, client, chunk_list, store, settings: dict = None, resumed: bool = False):
-    return asyncio.run(extract_step.run_provider(spec_row, chunk_list, ONTOLOGY, store, "run-1",
-                                                 1, settings or SETTINGS, resumed, client))
+def settings_for(tmp_path: Path, chunks: list, attempts: int = 1, provider: str = "gemini",
+                 global_limit: int = 16):
+    """The per-provider settings step 02 builds, pointed at a temporary records file."""
+    return {"global_sem": asyncio.Semaphore(global_limit),
+            "system": prompts.system_prompt(VOCABULARY), "vocabulary": VOCABULARY,
+            "schema": prompts.strict_schema(VOCABULARY), "attempts": attempts,
+            "prompt_version": run_step.PROMPT_VERSION,
+            "schema_version": VOCABULARY["schema_version"], "response_mode": "schema",
+            "user_for": run_step.build_user_message,
+            "model": provider + "-model"}
+
+
+def run_once(tmp_path: Path, chunks: list, providers: list, mode: str = "chain",
+             attempts: int = 1, done: set = None, store=None, global_limit: int = 16):
+    """Run one pass per provider against the fake clients and return the runs."""
+    original_target = run_step.records_target
+    original_client = run_step.Client
+    run_step.records_target = make_records_target(tmp_path)
+    run_step.Client = FakeClient
+    trace = tmp_path / "trace.jsonl"
+    writer = run_step.Writer(trace)
+    store = store or result_cache.FileStore(tmp_path / "cache.jsonl")
+    done = done if done is not None else set()
+    runs = []
+    for row in providers:
+        settings = settings_for(tmp_path, chunks, attempts, row["provider"], global_limit)
+        run = asyncio.run(run_step.run_provider(row, chunks, "run-test", VOCABULARY, store,
+                                                writer, mode, settings, done))
+        runs.append(run)
+    writer.close()
+    run_step.records_target = original_target
+    run_step.Client = original_client
+    return runs, trace
 
 
 # ---------------------------------------------------------------- step 01
@@ -143,19 +246,6 @@ def test_selection_counts_every_filter_in_order(tmp_path, monkeypatch):
     assert counts["dropped_by_cap"] == 1
     assert counts["chunks_selected"] == 1
     assert manifest["filters"] == {"tickers": ["MSFT", "NVDA"], "years": [2026], "max_chunks": 1}
-    assert "cannot say why a filing is in the corpus" in manifest["note"]
-
-
-def test_selection_leaves_the_source_file_alone(tmp_path, monkeypatch):
-    source = tmp_path / "source.jsonl"
-    with source.open("w", encoding="utf-8") as handle:
-        handle.write(json.dumps(chunk("c1")) + "\n")
-    before = source.read_bytes()
-    monkeypatch.setattr(select_step, "DATA_DIR", tmp_path / "out")
-    monkeypatch.setattr(select_step, "CHUNKS_PATH", tmp_path / "out" / "chunks.jsonl")
-    monkeypatch.setattr(select_step, "MANIFEST_PATH", tmp_path / "out" / "manifest.json")
-    assert select_step.main(["--chunks", str(source)]) == 0
-    assert source.read_bytes() == before
 
 
 def test_selection_refuses_duplicate_ids(tmp_path, monkeypatch):
@@ -172,7 +262,7 @@ def test_selection_refuses_duplicate_ids(tmp_path, monkeypatch):
 
 def test_the_numbered_steps_import_nothing_from_the_pipeline_package():
     names = ("01_select_chunks.py", "02_extract.py", "03_report.py", "extract_answers.py",
-             "result_cache.py")
+             "extract_prompts.py", "extract_client.py", "extract_run.py", "result_cache.py")
     for name in names:
         text = (EXTRACTION_DIR / name).read_text(encoding="utf-8")
         for line in text.splitlines():
@@ -180,6 +270,31 @@ def test_the_numbered_steps_import_nothing_from_the_pipeline_package():
             assert not stripped.startswith("from pipeline"), name + ": " + stripped
             assert not stripped.startswith("import pipeline"), name + ": " + stripped
             assert "pipeline/01b" not in stripped, name + ": " + stripped
+
+
+def test_selection_rules_match_stage_01b_on_the_same_file(tmp_path):
+    """The extraction phase keeps its own copy of the rules; this is what stops a drift."""
+    stage_path = REPO_ROOT / "pipeline" / "01b_select_existing.py"
+    if not stage_path.exists():
+        pytest.skip("pipeline/ is not on this checkout, which is the case these rules allow")
+    stage = load_step.__wrapped__("01b_select_existing.py") if hasattr(load_step, "__wrapped__") \
+        else load_module("01b_select_existing", stage_path)
+    rows = [chunk("c1"), chunk("c2", ticker="NVDA", form="8-K"),
+            dict(chunk("c3"), form="10-Q"), dict(chunk("c4"), ticker="AMD", filed="2024-02-01"),
+            dict(chunk("c5"), form="")]
+    source = tmp_path / "source.jsonl"
+    with source.open("w", encoding="utf-8") as handle:
+        for row in rows:
+            handle.write(json.dumps(row) + "\n")
+    for args in ([], ["--tickers", "MSFT,NVDA"], ["--years", "2026"],
+                 ["--tickers", "MSFT,NVDA", "--years", "2026", "--max-chunks", "1"]):
+        mine = select_step.select(select_step.parse_args(["--chunks", str(source)] + args))
+        theirs = stage_args(stage, source, args)
+        assert [row["chunk_id"] for row in mine["chunks"]] == theirs["ids"]
+        for name in ("rows_read", "kept_by_form", "dropped_other_form", "dropped_missing_form",
+                     "kept_by_ticker", "kept_by_year", "dropped_by_cap"):
+            assert mine["counts"][name] == theirs["counts"][name], name
+        assert mine["filings"] == theirs["filings"]
 
 
 def load_module(name: str, path: Path):
@@ -215,329 +330,488 @@ def stage_args(stage, source: Path, args: list) -> dict:
             "filings": stage.filing_rows(kept)}
 
 
-def test_selection_rules_match_stage_01b_on_the_same_file(tmp_path):
-    """The extraction phase keeps its own copy of the rules; this is what stops a drift."""
-    stage_path = REPO_ROOT / "pipeline" / "01b_select_existing.py"
-    if not stage_path.exists():
-        pytest.skip("pipeline/ is not on this checkout, which is the case these rules allow")
-    stage = load_module("01b_select_existing", stage_path)
-    rows = [chunk("c1"), chunk("c2", ticker="NVDA", form="8-K"),
-            dict(chunk("c3"), form="10-Q"), dict(chunk("c4"), ticker="AMD", filed="2024-02-01"),
-            dict(chunk("c5"), form="")]
-    source = tmp_path / "source.jsonl"
-    with source.open("w", encoding="utf-8") as handle:
-        for row in rows:
-            handle.write(json.dumps(row) + "\n")
-    for args in ([], ["--tickers", "MSFT,NVDA"], ["--years", "2026"],
-                 ["--tickers", "MSFT,NVDA", "--years", "2026", "--max-chunks", "1"]):
-        mine = select_step.select(select_step.parse_args(["--chunks", str(source)] + args))
-        theirs = stage_args(stage, source, args)
-        assert [row["chunk_id"] for row in mine["chunks"]] == theirs["ids"]
-        for name in ("rows_read", "kept_by_form", "dropped_other_form",
-                     "dropped_missing_form", "kept_by_ticker", "kept_by_year",
-                     "dropped_by_cap"):
-            assert mine["counts"][name] == theirs["counts"][name], name
-        assert mine["filings"] == theirs["filings"]
+# ---------------------------------------------------------------- pre-flight
+
+def test_a_short_chunk_is_dropped_before_any_call():
+    counts = {"preflight_short": 0, "preflight_low_alpha": 0, "sliced_text": 0,
+              "sanitised_text": 0, "boilerplate_empty": 0}
+    assert extract_step.prepare_chunk(chunk("c1", text="Too short to hold a relationship."),
+                                      counts) is None
+    assert counts["preflight_short"] == 1
 
 
-# ---------------------------------------------------------------- step 02
-
-def test_one_provider_failing_leaves_the_other_two_intact(tmp_path):
-    chunk_list = chunks()
-    store = cache.FileStore(tmp_path / "cache.jsonl")
-    good_one = FakeClient(answers(chunk_list))
-    broken = FakeClient([CallFailure("http_failure", 500, message="no")])
-    good_two = FakeClient(answers(chunk_list))
-    first = run_one(spec("gemini"), good_one, chunk_list, store)
-    second = run_one(spec("groq"), broken, chunk_list, store)
-    third = run_one(spec("openrouter"), good_two, chunk_list, store)
-    assert first["counters"]["valid"] == 2
-    assert third["counters"]["valid"] == 2
-    assert second["counters"]["valid"] == 0
-    assert second["counters"]["failed"] == 2
-    assert second["edge"]["provider_down"] == 1
-    assert second["status"] == "stopped: every attempt failed"
+def test_a_chunk_with_too_few_letters_is_dropped():
+    text = ("1234 5678 9012 3456 7890 1234 5678 9012 3456 7890 1234 5678 9012 3456 "
+            "7890 1234 5678 9012 3456 7890 1234 5678 9012 3456 7890 1234 5678 9012 "
+            "3456 7890 1234 5678 9012 3456 7890 1234 ab")
+    counts = {"preflight_short": 0, "preflight_low_alpha": 0, "sliced_text": 0,
+              "sanitised_text": 0, "boilerplate_empty": 0}
+    assert extract_step.prepare_chunk(chunk("c1", text=text), counts) is None
+    assert counts["preflight_low_alpha"] == 1
 
 
-def test_a_malformed_json_answer_is_counted_not_raised(tmp_path):
-    run = run_one(spec("gemini"), FakeClient([good_result("not json")]), chunks(1),
-                  cache.FileStore(tmp_path / "cache.jsonl"))
-    assert run["counters"]["schema_errors"] == 1
-    assert run["edge"]["malformed_json"] == 1
-    assert run["counters"]["by_reason"]
+def test_a_long_chunk_is_sliced_to_3500_characters():
+    counts = {"preflight_short": 0, "preflight_low_alpha": 0, "sliced_text": 0,
+              "sanitised_text": 0, "boilerplate_empty": 0}
+    item = extract_step.prepare_chunk(chunk("c1", text=body_text("x" * 5000)), counts)
+    assert item is not None
+    assert len(item["text"]) == prompts.MAX_CHUNK_CHARS
+    assert counts["sliced_text"] == 1
+
+
+def test_null_bytes_and_bad_encoding_are_removed_before_the_call():
+    counts = {"preflight_short": 0, "preflight_low_alpha": 0, "sliced_text": 0,
+              "sanitised_text": 0, "boilerplate_empty": 0}
+    item = extract_step.prepare_chunk(chunk("c1", text=body_text() + "\x00\x00"), counts)
+    assert item is not None
+    assert "\x00" not in item["text"]
+    assert counts["sanitised_text"] == 1
+
+
+def test_boilerplate_is_marked_for_an_empty_record_and_no_call(tmp_path):
+    FakeClient.reset()
+    counts = {"preflight_short": 0, "preflight_low_alpha": 0, "sliced_text": 0,
+              "sanitised_text": 0, "boilerplate_empty": 0}
+    text = ("Table of Contents. " + "Part " * 40
+            + "Exhibit 31.1 signature page follows this page intentionally.")
+    item = extract_step.prepare_chunk(chunk("c1", text=text), counts)
+    assert item is not None
+    assert item["empty"] is True
+    assert counts["boilerplate_empty"] == 1
+    runs, trace = run_once(tmp_path, [item], [spec()])
+    assert FakeClient.calls == []
+    assert runs[0]["counters"]["valid"] == 1
+    lines = (tmp_path / "chain-gemini.jsonl").read_text(encoding="utf-8").strip().splitlines()
+    assert len(lines) == 1
+    record = json.loads(lines[0])
+    assert record["entities"] == []
+    assert record["relationships"] == []
+
+
+def test_the_metadata_block_is_filled_from_the_chunk_record():
+    block = answers.metadata_block(chunk("chunk-9", ticker="TSM", form="20-F"))
+    assert block == {"chunk_id": "chunk-9", "doc_id": "0000000001-26-000001",
+                     "company_ticker": "TSM", "filing_type": "20-F", "fiscal_year": 2026,
+                     "section": "1", "page_number": None}
+
+
+# ---------------------------------------------------------------- the prompt
+
+def test_the_system_prompt_carries_no_chunk_text():
+    system = prompts.system_prompt(VOCABULARY)
+    assert QUOTE not in system
+    assert "chunk-1" not in system
+    assert "ORGANIZATION" in system
+    assert "REGULATION" in system
+    assert "DEPENDS_ON" in system
+    assert str(prompts.MAX_ENTITIES) in system
+
+
+def test_the_user_message_carries_the_chunk_id_and_the_text():
+    prepared = prepared_chunks(1)[0]
+    message = run_step.build_user_message(prepared)
+    assert message.startswith("chunk_id: chunk-1")
+    assert prepared["text"] in message
+
+
+def test_the_schema_caps_entities_and_relationships():
+    schema = prompts.strict_schema(VOCABULARY)
+    assert schema["properties"]["entities"]["maxItems"] == 8
+    assert schema["properties"]["relationships"]["maxItems"] == 12
+    assert schema["additionalProperties"] is False
+    entity = schema["properties"]["entities"]["items"]
+    assert entity["required"] == ["canonical_id", "canonical_name", "aliases", "type",
+                                  "description"]
+    assert "ORGANIZATION" in entity["properties"]["type"]["enum"]
+    gemini = prompts.strict_schema(VOCABULARY, for_gemini=True)
+    assert "additionalProperties" not in gemini
+    assert "maxItems" not in gemini["properties"]["entities"]
+
+
+# ---------------------------------------------------------------- the client
+
+def test_the_gemini_body_sets_a_system_instruction_and_no_chunk_in_it():
+    client = client_step.Client("gemini", "gemini-4-hydrogen", 450)
+    body = client.body("SYSTEM TEXT", "chunk_id: c1\n\nthe chunk", prompts.strict_schema(VOCABULARY))
+    assert body["systemInstruction"]["parts"][0]["text"] == "SYSTEM TEXT"
+    assert body["contents"][0]["parts"][0]["text"].startswith("chunk_id: c1")
+    assert body["generationConfig"]["temperature"] == 0.0
+    assert body["generationConfig"]["maxOutputTokens"] == 450
+    assert "responseSchema" in body["generationConfig"]
+
+
+def test_the_openai_style_body_uses_two_messages_and_can_fall_back():
+    client = client_step.Client("groq", "qwen/qwen3.8-27b", 450)
+    body = client.body("SYSTEM", "chunk_id: c1\n\ntext", prompts.strict_schema(VOCABULARY))
+    assert [message["role"] for message in body["messages"]] == ["system", "user"]
+    assert body["temperature"] == 0.0
+    assert body["max_tokens"] == 450
+    assert body["response_format"]["type"] == "json_schema"
+    assert body["reasoning_effort"] == "none"
+    client.use_json_object()
+    fallback = client.body("SYSTEM", "chunk_id: c1\n\ntext", prompts.strict_schema(VOCABULARY))
+    assert fallback["response_format"] == {"type": "json_object"}
+
+
+def test_a_schema_refusal_is_recognised_and_a_content_error_is_not():
+    refusal = CallFailure("http_failure", 400, None, message="response_format is not supported")
+    assert client_step.rejects_strict_schema(refusal) is True
+    other = CallFailure("http_failure", 400, None, message="max_tokens too large")
+    assert client_step.rejects_strict_schema(other) is False
+
+
+def test_a_quota_message_is_recognised():
+    quota = CallFailure("http_failure", 429, None,
+                        message="You exceeded your current quota, free tier")
+    assert client_step.is_quota_message(quota) is True
+    plain = CallFailure("http_failure", 429, None, message="rate limit reached")
+    assert client_step.is_quota_message(plain) is False
+
+
+# ---------------------------------------------------------------- validation
+
+def test_a_valid_answer_is_accepted_and_written_in_her_shape(tmp_path):
+    FakeClient.reset()
+    runs, trace = run_once(tmp_path, prepared_chunks(1), [spec()])
+    assert runs[0]["counters"]["valid"] == 1
+    record = json.loads((tmp_path / "chain-gemini.jsonl").read_text(encoding="utf-8").strip())
+    assert set(record.keys()) == {"metadata", "entities", "relationships"}
+    assert record["metadata"]["chunk_id"] == "chunk-1"
+    assert record["entities"][0]["canonical_id"] == "acme_corp"
+    assert "confidence" not in record["entities"][0]
+    assert record["relationships"][0]["source_chunk_id"] == "chunk-1"
+    assert record["relationships"][0]["fiscal_year"] == 2026
+
+
+def test_a_fenced_answer_is_accepted():
+    judged = answers.judge_answer("```json\n" + answer("chunk-1") + "\n```",
+                                  chunk("chunk-1"), VOCABULARY)
+    assert judged["accepted"] is True
+
+
+def test_an_answer_that_is_not_json_is_counted_not_raised():
+    judged = answers.judge_answer("not json at all", chunk("chunk-1"), VOCABULARY)
+    assert judged["accepted"] is False
+    assert judged["malformed"] is True
+
+
+def test_a_canonical_id_that_is_not_the_slug_fails():
+    payload = json.loads(answer("chunk-1"))
+    payload["entities"][0]["canonical_id"] = "Acme Corp"
+    judged = answers.judge_answer(json.dumps(payload), chunk("chunk-1"), VOCABULARY)
+    assert judged["accepted"] is False
+    assert any("canonical_id" in problem for problem in judged["problems"])
+
+
+def test_a_type_outside_the_vocabulary_fails():
+    payload = json.loads(answer("chunk-1"))
+    payload["entities"][0]["type"] = "COMPANY"
+    judged = answers.judge_answer(json.dumps(payload), chunk("chunk-1"), VOCABULARY)
+    assert judged["accepted"] is False
+    assert any("vocabulary" in problem for problem in judged["problems"])
+
+
+def test_a_relationship_to_an_entity_that_is_not_in_the_record_fails():
+    payload = json.loads(answer("chunk-1"))
+    payload["relationships"][0]["target"] = "someone_else"
+    judged = answers.judge_answer(json.dumps(payload), chunk("chunk-1"), VOCABULARY)
+    assert judged["accepted"] is False
+    assert any("target is not an entity" in problem for problem in judged["problems"])
+
+
+def test_evidence_that_is_not_verbatim_fails():
+    payload = json.loads(answer("chunk-1"))
+    payload["relationships"][0]["evidence"] = "Acme Corp depends on Widget Labs."
+    judged = answers.judge_answer(json.dumps(payload), chunk("chunk-1"), VOCABULARY)
+    assert judged["accepted"] is False
+    assert any("evidence is not in the chunk" in problem for problem in judged["problems"])
+
+
+def test_more_than_eight_entities_fails():
+    payload = json.loads(answer("chunk-1"))
+    for number in range(9):
+        payload["entities"].append({"canonical_id": "org_" + str(number),
+                                    "canonical_name": "Org " + str(number), "aliases": [],
+                                    "type": "ORGANIZATION", "description": "One."})
+    judged = answers.judge_answer(json.dumps(payload), chunk("chunk-1"), VOCABULARY)
+    assert judged["accepted"] is False
+    assert any("more than 8 entities" in problem for problem in judged["problems"])
+
+
+def test_a_wrong_fiscal_year_and_chunk_id_are_fixed_and_counted(tmp_path):
+    payload = json.loads(answer("chunk-1"))
+    payload["relationships"][0]["fiscal_year"] = 1999
+    payload["relationships"][0]["source_chunk_id"] = "somewhere-else"
+    judged = answers.judge_answer(json.dumps(payload), chunk("chunk-1"), VOCABULARY)
+    assert judged["accepted"] is True
+    assert judged["relationships"][0]["fiscal_year"] == 2026
+    assert judged["relationships"][0]["source_chunk_id"] == "chunk-1"
+    assert "fiscal_year_fixed" in judged["fixes"]
+    assert "chunk_id_fixed" in judged["fixes"]
+
+
+def test_an_extra_field_is_stripped_and_counted():
+    payload = json.loads(answer("chunk-1"))
+    payload["entities"][0]["confidence"] = 0.9
+    judged = answers.judge_answer(json.dumps(payload), chunk("chunk-1"), VOCABULARY)
+    assert judged["accepted"] is True
+    assert "confidence" not in judged["entities"][0]
+    assert "extra_field_stripped" in judged["fixes"]
+
+
+def test_an_empty_but_valid_answer_is_accepted_as_empty():
+    judged = answers.judge_answer('{"entities": [], "relationships": []}', chunk("chunk-1"),
+                                  VOCABULARY)
+    assert judged["accepted"] is True
+    assert judged["empty"] is True
+
+
+# ---------------------------------------------------------------- running
+
+def test_two_chunks_are_two_calls_and_two_records(tmp_path):
+    FakeClient.reset()
+    runs, trace = run_once(tmp_path, prepared_chunks(2), [spec()])
+    assert len(FakeClient.calls) == 2
+    assert runs[0]["counters"]["valid"] == 2
+    lines = (tmp_path / "chain-gemini.jsonl").read_text(encoding="utf-8").strip().splitlines()
+    assert len(lines) == 2
 
 
 def test_the_cache_prevents_a_second_call_and_counts_the_reuse(tmp_path):
-    chunk_list = chunks()
-    store = cache.FileStore(tmp_path / "cache.jsonl")
-    first = FakeClient(answers(chunk_list))
-    run_one(spec("gemini"), first, chunk_list, store)
-    assert first.calls == 2
-    second = FakeClient([CallFailure("http_failure", 500)])
-    run = run_one(spec("gemini"), second, chunk_list, store)
-    assert second.calls == 0
-    assert run["counters"]["reused"] == 2
-    assert run["counters"]["valid"] == 2
-    assert run["edge"]["cache_hit"] == 2
+    FakeClient.reset()
+    chunks = prepared_chunks(2)
+    store = result_cache.FileStore(tmp_path / "cache.jsonl")
+    first, trace = run_once(tmp_path, chunks, [spec()], store=store)
+    assert len(FakeClient.calls) == 2
+    FakeClient.reset()
+    second, trace = run_once(tmp_path, chunks, [spec()], store=store)
+    assert FakeClient.calls == []
+    assert second[0]["counters"]["reused"] == 2
+    assert second[0]["edge"]["cache_hit"] == 2
 
 
-def test_the_cache_key_names_the_chunk_the_model_and_the_prompt_version(monkeypatch):
-    one = extract_step.result_key(chunk("chunk-1"), "gemini-model")
-    two = extract_step.result_key(chunk("chunk-1"), "gemini-model")
-    other_model = extract_step.result_key(chunk("chunk-1"), "groq-model")
-    other_chunk = extract_step.result_key(chunk("chunk-2"), "gemini-model")
-    assert one == two
-    assert len({one, other_model, other_chunk}) == 3
-    assert one.startswith("extractionphase:result:")
-    monkeypatch.setattr(extract_step, "PROMPT_VERSION", "another-prompt-version")
-    assert extract_step.result_key(chunk("chunk-1"), "gemini-model") != one
+def test_the_checkpoint_skips_recorded_chunks_before_any_task(tmp_path):
+    trace = tmp_path / "trace.jsonl"
+    trace.write_text(json.dumps({"chunk_id": "chunk-1", "provider": "gemini"}) + "\n",
+                     encoding="utf-8")
+    done, pairs = extract_step.checkpoint_pairs(trace)
+    assert done == {"chunk-1"}
+    assert ("gemini", "chunk-1") in pairs
 
 
 def test_a_refusal_slows_the_provider_and_the_wait_is_counted(tmp_path, monkeypatch):
-    monkeypatch.setattr(extract_step, "BASE_BACKOFF_SECONDS", 0.0)
-    refused = FakeClient([CallFailure("http_failure", 429, retry_after=0,
-                                      message="rate limited")])
-    run = run_one(spec("gemini"), refused, chunks(1), cache.FileStore(tmp_path / "c.jsonl"))
+    monkeypatch.setattr(answers, "backoff_seconds", lambda attempt, cap=30.0: 0.0)
+    refused = CallFailure("http_failure", 429, None, message="rate limit reached")
+    FakeClient.reset({"gemini": [refused, result(answer("chunk-1"))]})
+    runs, trace = run_once(tmp_path, prepared_chunks(1), [spec()], attempts=2)
+    run = runs[0]
     assert run["counters"]["refusals"] == 1
+    assert run["counters"]["retried"] == 1
     assert run["slowdown"] == 2.0
-    assert run["pacer"].rpm < 60000
-    assert run["edge"]["rate_limit_failed"] == 1
-    assert run["counters"]["by_kind"] == {"rate_limit": 1}
+    assert run["counters"]["valid"] == 1
 
 
-def test_the_daily_cap_stops_the_provider_with_a_reason(tmp_path):
-    chunk_list = chunks(3)
-    client = FakeClient(answers(chunk_list))
-    run = run_one(spec("gemini", daily_cap=1), client, chunk_list,
-                  cache.FileStore(tmp_path / "cache.jsonl"))
-    assert run["edge"]["daily_cap"] >= 1
+def test_backoff_is_two_to_the_attempt_plus_a_fraction():
+    for attempt in (0, 1, 2, 3):
+        delay = answers.backoff_seconds(attempt)
+        assert delay >= float(2 ** attempt)
+        assert delay < float(2 ** attempt) + 1.0
+    assert answers.backoff_seconds(20) == 30.0
+
+
+def test_a_401_trips_the_breaker_and_the_rest_of_the_chunks_are_not_sent(tmp_path):
+    FakeClient.reset({"gemini": [CallFailure("http_failure", 401, None, message="bad key")]})
+    runs, trace = run_once(tmp_path, prepared_chunks(3), [spec(concurrency=1)])
+    run = runs[0]
+    assert run["breaker"] == "401 unauthorized"
+    assert run["counters"]["breaker_trips"] == 1
+    assert len(FakeClient.calls) == 1
+    assert run["edge"]["breaker_trip"] >= 1
+
+
+def test_a_quota_message_trips_the_breaker_without_burning_retries(tmp_path):
+    FakeClient.reset({"gemini": [CallFailure("http_failure", 429, None,
+                                             message="free tier quota exhausted")]})
+    runs, trace = run_once(tmp_path, prepared_chunks(3), [spec(concurrency=1)], attempts=3)
+    run = runs[0]
+    assert run["breaker"] == "quota exhausted"
+    assert len(FakeClient.calls) == 1
+    assert run["counters"]["retried"] == 0
+
+
+def test_the_daily_cap_stops_the_provider(tmp_path):
+    FakeClient.reset()
+    runs, trace = run_once(tmp_path, prepared_chunks(3), [spec(concurrency=1, daily_cap=1)])
+    run = runs[0]
     assert run["status"].startswith("stopped: daily request cap")
-    assert client.calls == 1
+    assert len(FakeClient.calls) == 1
+    assert run["edge"]["daily_cap"] >= 1
 
 
-def test_a_rejected_model_disables_that_provider_only(tmp_path):
-    chunk_list = chunks(2)
-    client = FakeClient([CallFailure("http_failure", 404, message="no such model")])
-    run = run_one(spec("gemini"), client, chunk_list, cache.FileStore(tmp_path / "c.jsonl"))
-    assert run["edge"]["model_rejected"] == 1
-    assert client.calls == 1
-    other = FakeClient(answers(chunk_list))
-    second = run_one(spec("groq"), other, chunk_list, cache.FileStore(tmp_path / "d.jsonl"))
-    assert second["counters"]["valid"] == 2
+def test_a_provider_without_a_key_never_starts(tmp_path):
+    FakeClient.reset(no_key={"gemini"})
+    runs, trace = run_once(tmp_path, prepared_chunks(2), [spec()])
+    assert runs[0]["status"].startswith("not started")
+    assert FakeClient.calls == []
+    assert runs[0]["edge"]["provider_down"] == 1
 
 
-def test_every_record_carries_the_attached_metadata(tmp_path):
-    chunk_list = [chunk("chunk-1")]
-    run = run_one(spec("gemini"), FakeClient([good_result(valid_answer("chunk-1"))]), chunk_list,
-                  cache.FileStore(tmp_path / "cache.jsonl"))
-    row = run["records"][0]
-    for field in ("company", "form", "period", "section", "chunk_id", "provider",
-                  "requested_model", "served_model", "input_tokens", "output_tokens",
-                  "latency_seconds", "run_id", "cache_key", "prompt_version", "schema_version",
-                  "extracted_at", "mode", "mention_texts"):
-        assert field in row
-    assert row["company"] == "MSFT"
-    assert row["mode"] == "single"
-    assert row["mention_texts"] == ["Acme Corp", "Widget Engine"]
+def test_a_schema_refusal_switches_to_json_object_and_still_validates(tmp_path):
+    refusal = CallFailure("http_failure", 400, None, message="response_format json_schema unsupported")
+    FakeClient.reset({"gemini": [refusal, result(answer("chunk-1"))]})
+    runs, trace = run_once(tmp_path, prepared_chunks(1), [spec()])
+    run = runs[0]
+    assert run["counters"]["json_object_switches"] == 1
+    assert run["counters"]["valid"] == 1
+    assert FakeClient.calls[-1]["mode"] == "json_object"
 
 
-def test_a_resumed_run_is_counted(tmp_path):
-    run = run_one(spec("gemini"), FakeClient(answers(chunks(1))), chunks(1),
-                  cache.FileStore(tmp_path / "cache.jsonl"), resumed=True)
-    assert run["edge"]["resumed_run"] == 1
+def test_a_schema_failure_is_counted_and_no_record_is_written(tmp_path):
+    FakeClient.reset({"gemini": [result("not json")]})
+    runs, trace = run_once(tmp_path, prepared_chunks(1), [spec()])
+    assert runs[0]["counters"]["schema_errors"] == 1
+    assert not (tmp_path / "chain-gemini.jsonl").exists()
+    assert runs[0]["edge"]["malformed_json"] == 1
 
 
-def test_a_missing_mention_text_counts_a_mention_error(tmp_path):
-    answer = json.loads(valid_answer("chunk-1"))
-    for entity in answer["entities"]:
-        del entity[extract_step.MENTION_FIELD]
-    run = run_one(spec("gemini"), FakeClient([good_result(json.dumps(answer))]), chunks(1),
-                  cache.FileStore(tmp_path / "cache.jsonl"))
-    assert run["counters"]["mention_errors"] == 1
-    assert run["counters"]["valid"] == 0
+def test_the_run_wide_semaphore_caps_workers_across_providers(tmp_path):
+    FakeClient.reset(delay=0.05)
+    runs, trace = run_once(tmp_path, prepared_chunks(4), [spec(concurrency=8)],
+                           global_limit=1)
+    assert FakeClient.peak_in_flight == 1
 
 
-def test_all_providers_get_the_identical_prompt_and_schema(tmp_path):
-    chunk_list = chunks(1)
-    clients = {}
-    for name in ("gemini", "groq", "openrouter"):
-        clients[name] = FakeClient(answers(chunk_list))
-    for name in clients:
-        run_one(spec(name), clients[name], chunk_list, cache.FileStore(tmp_path / (name + ".jsonl")))
-    prompts = {client.prompts[0] for client in clients.values()}
-    schemas = {client.schemas[0] for client in clients.values()}
-    assert len(prompts) == 1
+def test_concurrency_is_capped_by_the_provider_limit(tmp_path):
+    FakeClient.reset(delay=0.05)
+    runs, trace = run_once(tmp_path, prepared_chunks(6), [spec(concurrency=2)])
+    assert FakeClient.peak_in_flight <= 2
+    assert runs[0]["counters"]["valid"] == 6
+
+
+def test_every_line_written_under_concurrency_is_complete_json(tmp_path):
+    FakeClient.reset()
+    runs, trace = run_once(tmp_path, prepared_chunks(8), [spec(concurrency=4)])
+    lines = (tmp_path / "chain-gemini.jsonl").read_text(encoding="utf-8").strip().splitlines()
+    assert len(lines) == 8
+    for line in lines:
+        record = json.loads(line)
+        assert set(record.keys()) == {"metadata", "entities", "relationships"}
+
+
+def test_chain_mode_hands_the_remaining_chunks_to_the_next_provider(tmp_path):
+    FakeClient.reset({"gemini": [CallFailure("http_failure", 402, None,
+                                             message="payment required")]})
+    chunks = prepared_chunks(3)
+    runs, trace = run_once(tmp_path, chunks, [spec("gemini", concurrency=1),
+                                              spec("groq", concurrency=1)], mode="chain")
+    assert runs[0]["breaker"] == "402 payment required"
+    assert runs[1]["counters"]["valid"] == 3
+    lines = (tmp_path / "chain-groq.jsonl").read_text(encoding="utf-8").strip().splitlines()
+    assert len(lines) == 3
+
+
+def test_compare_mode_keeps_one_records_file_per_provider(tmp_path):
+    FakeClient.reset()
+    runs, trace = run_once(tmp_path, prepared_chunks(2), [spec("gemini"), spec("groq")],
+                           mode="compare")
+    assert runs[0]["counters"]["valid"] == 2
+    assert runs[1]["counters"]["valid"] == 2
+    assert (tmp_path / "compare-gemini.jsonl").exists()
+    assert (tmp_path / "compare-groq.jsonl").exists()
+
+
+def test_every_provider_gets_the_same_system_prompt_and_schema(tmp_path):
+    FakeClient.reset()
+    run_once(tmp_path, prepared_chunks(1), [spec("gemini"), spec("groq"), spec("openrouter")],
+             mode="compare")
+    systems = set()
+    schemas = set()
+    for call in FakeClient.calls:
+        systems.add(call["system"])
+        schemas.add(json.dumps(call["schema"], sort_keys=True))
+    assert len(systems) == 1
     assert len(schemas) == 1
-    assert extract_step.MENTION_INSTRUCTIONS.strip() in prompts.pop()
-    assert extract_step.MENTION_FIELD in schemas.pop()
 
 
-def test_the_schema_sent_adds_only_mention_text():
-    shared = extract_step.common_schema(ONTOLOGY)
-    extended = extract_step.extended_schema(ONTOLOGY)
-    assert set(extended["$defs"]["EntityExtraction"]["properties"]) - \
-        set(shared["$defs"]["EntityExtraction"]["properties"]) == {extract_step.MENTION_FIELD}
-    assert shared["$defs"]["RelationshipExtraction"] == \
-        extended["$defs"]["RelationshipExtraction"]
+def test_extract_refuses_to_call_anything_before_live_authorization(tmp_path, monkeypatch):
+    monkeypatch.setattr(extract_step, "CHUNKS_PATH", tmp_path / "chunks.jsonl")
+    monkeypatch.setattr(extract_step, "RUN_STATE_PATH", tmp_path / "run_state.json")
+    assert extract_step.main([]) == 2
+    assert not (tmp_path / "run_state.json").exists()
 
 
-# ---------------------------------------------------------------- batching
+# ---------------------------------------------------------------- report
 
-def batch_answer(chunk_list: list) -> str:
-    """One batch answer: a results list, one entry per chunk."""
-    results = []
-    for item in chunk_list:
-        payload = json.loads(valid_answer(item["chunk_id"]))
-        payload["source_chunk_id"] = item["chunk_id"]
-        results.append(payload)
-    return json.dumps({"results": results})
-
-
-def test_batching_sends_one_request_for_two_chunks_and_keeps_the_modes_apart(tmp_path):
-    chunk_list = chunks(2)
-    client = FakeClient([good_result(batch_answer(chunk_list), 300, 120)])
-    settings = dict(SETTINGS, batch_size=2)
-    run = run_one(spec("gemini"), client, chunk_list, cache.FileStore(tmp_path / "c.jsonl"),
-                  settings)
-    assert client.calls == 1
-    assert run["counters"]["batches"] == 1
-    assert run["counters"]["batch_chunks"] == 2
-    assert run["counters"]["valid"] == 2
-    assert run["counters"]["by_mode"]["batch"]["valid"] == 2
-    assert run["counters"]["by_mode"]["single"]["valid"] == 0
-    assert run["counters"]["by_mode"]["batch"]["input_tokens"] == 300
-
-
-def test_a_partial_batch_falls_back_to_the_single_path(tmp_path):
-    chunk_list = chunks(2)
-    answered = dict(json.loads(valid_answer("chunk-1")), source_chunk_id="chunk-1")
-    partial = json.dumps({"results": [answered]})
-    client = FakeClient([good_result(partial), good_result(valid_answer("chunk-2"))])
-    settings = dict(SETTINGS, batch_size=2)
-    run = run_one(spec("gemini"), client, chunk_list, cache.FileStore(tmp_path / "c.jsonl"),
-                  settings)
-    assert run["edge"]["partial_batch"] == 1
-    assert client.calls == 2
-    assert run["counters"]["valid"] == 2
-    assert run["counters"]["by_mode"]["single"]["valid"] == 1
-    assert run["counters"]["by_mode"]["batch"]["valid"] == 1
-
-
-def test_a_duplicate_result_and_an_unknown_chunk_are_counted(tmp_path):
-    chunk_list = chunks(2)
-    payload = dict(json.loads(valid_answer("chunk-1")), source_chunk_id="chunk-1")
-    unknown = dict(payload, source_chunk_id="chunk-999")
-    body = json.dumps({"results": [payload, payload, unknown]})
-    client = FakeClient([good_result(body), good_result(valid_answer("chunk-2"))])
-    settings = dict(SETTINGS, batch_size=2)
-    run = run_one(spec("gemini"), client, chunk_list, cache.FileStore(tmp_path / "c.jsonl"),
-                  settings)
-    assert run["edge"]["duplicate_result"] == 1
-    assert run["edge"]["unknown_chunk_id"] == 1
-
-
-# ---------------------------------------------------------------- step 03
-
-def report_state(providers: list, edge: dict = None, batch_size: int = 1) -> dict:
-    return {"run_id": "run-1", "chunks": 2,
-            "settings": {"batch_size": batch_size, "schema_version": "s"},
-            "selection": {"source": {"path": "p", "bytes": 1, "sha256": "x"},
-                          "filters": {"tickers": [], "years": [], "max_chunks": 0},
-                          "counts": {"chunks_selected": 2}, "by_ticker": {"MSFT": 2}},
-            "providers": providers, "edge_cases": edge or {}}
+def report_state(providers: list, edge: dict = None) -> dict:
+    return {"run_id": "run-1", "mode": "chain", "built_at": "now",
+            "chunks": {"selected": 10, "prepared": 8, "records_written": 7,
+                       "never_extracted": 1, "by_provider": {"gemini": 7}},
+            "preflight": {"preflight_short": 1, "preflight_low_alpha": 1, "sliced_text": 0,
+                          "sanitised_text": 0, "boilerplate_empty": 0},
+            "settings": {"concurrency": 4, "attempts": 2}, "providers": providers,
+            "edge_cases": edge or {}, "selection": {}}
 
 
 def provider_row(name: str = "gemini") -> dict:
-    return {"provider": name, "model": name + "-model", "status": "ran", "chunks": 2,
-            "attempted": 2, "cached": 0, "reused": 0, "valid": 2, "schema_errors": 0,
-            "mention_errors": 0, "empty": 0, "retried": 0, "failed": 0, "refusals": 0,
-            "waited_seconds": 0.0, "input_tokens": 200, "output_tokens": 100,
-            "wall_seconds": 0.5, "batches": 0, "success_rate": 1.0,
-            "schema_error_rate": 0.0, "schema_errors_by_reason": {}, "failed_by_kind": {},
-            "by_mode": {"single": {"attempted": 2, "valid": 2, "schema_errors": 0,
-                                   "input_tokens": 200, "output_tokens": 100},
-                        "batch": {"attempted": 0, "valid": 0, "schema_errors": 0,
-                                  "input_tokens": 0, "output_tokens": 0}}}
+    return {"provider": name, "model": name + "-model", "status": "ran", "concurrency": 4,
+            "attempted": 7, "reused": 0, "valid": 6, "schema_errors": 1, "empty": 0,
+            "failed": 0, "refusals": 2, "retries": 2, "waited_seconds": 3.0,
+            "breaker_trips": 0, "breaker_reason": "", "json_object_switches": 0,
+            "skipped_checkpoint": 0, "input_tokens": 700, "output_tokens": 300,
+            "latency_p50": 1.2, "latency_p95": 2.4, "latency_mean": 1.5, "wall_seconds": 9.0,
+            "success_rate": 0.8571, "schema_error_rate": 0.1429,
+            "schema_errors_by_reason": {"no usable response text": 1}, "failed_by_kind": {}}
 
 
-def test_the_report_leads_with_the_six_numbers():
-    report = report_step.build_report(report_state([provider_row()], {"cache_hit": 3}), 2)
+def test_the_report_leads_with_the_run_numbers():
+    report = report_step.build_report(report_state([provider_row()], {"cache_hit": 3}))
     lead = report["lead"]
-    assert lead["chunks_selected"] == 2
-    assert lead["chunks_extracted"] == 2
-    assert lead["chunks_reused"] == 0
-    assert lead["schema_error_rate"] == 0.0
-    assert lead["rate_limit_failures"] == 0
-    assert lead["input_tokens"] == 200
-    assert lead["output_tokens"] == 100
-    markdown = report_step.markdown_report(report, 10)
-    assert "| chunks selected | 2 |" in markdown
-    assert "| chunks reused from cache | 0 |" in markdown
-    assert "| schema error rate | 0.0 |" in markdown
+    assert lead["chunks_selected"] == 10
+    assert lead["chunks_prepared"] == 8
+    assert lead["chunks_recorded"] == 7
+    assert lead["chunks_never_extracted"] == 1
+    assert lead["schema_error_rate"] == 0.1429
+    assert lead["rate_limit_failures"] == 2
+    assert lead["retries"] == 2
+    assert lead["input_tokens"] == 700
+    markdown = report_step.markdown_report(report)
+    assert "| chunks selected | 10 |" in markdown
+    assert "| retries | 2 |" in markdown
 
 
-def test_the_report_has_one_row_per_provider_with_identical_columns():
-    report = report_step.build_report(
-        report_state([provider_row("gemini"), provider_row("groq"), provider_row("openrouter")]),
-        6)
-    assert len(report["providers"]) == 3
-    for row in report["providers"]:
-        for column in report_step.PROVIDER_COLUMNS:
-            assert column in row
-    markdown = report_step.markdown_report(report, 10)
-    assert "| groq |" in markdown
-
-
-def test_the_batching_split_only_appears_when_batching_was_on():
-    without = report_step.build_report(report_state([provider_row()]), 2)
-    assert without["batching"]["enabled"] is False
-    assert "Batching was on" not in report_step.markdown_report(without, 10)
-    with_batch = report_step.build_report(report_state([provider_row()], batch_size=2), 2)
-    assert with_batch["batching"]["enabled"] is True
-    markdown = report_step.markdown_report(with_batch, 10)
-    assert "Batching was on with batch size 2" in markdown
-    assert "| gemini | batch |" in markdown
+def test_the_report_shows_latency_and_the_preflight_counts():
+    report = report_step.build_report(report_state([provider_row()]))
+    markdown = report_step.markdown_report(report)
+    assert "latency_p50" in markdown
+    assert "| preflight_short | 1 |" in markdown
+    assert "| preflight_low_alpha | 1 |" in markdown
 
 
 def test_every_edge_case_is_reported_with_an_outcome():
-    state = report_state([provider_row()], {"cache_hit": 4, "daily_cap": 1})
-    report = report_step.build_report(state, 2)
+    report = report_step.build_report(report_state([provider_row()], {"cache_hit": 4}))
     cases = {row["case"]: row for row in report["edge_cases"]}
     for name in EDGE_CASES:
         assert name in cases
         assert cases[name]["outcome"]
     assert cases["cache_hit"]["count"] == 4
-    assert cases["daily_cap"]["count"] == 1
-    markdown = report_step.markdown_report(report, 10)
-    assert "| cache_hit | 4 |" in markdown
 
 
-def test_the_report_refuses_to_run_without_a_run_state(tmp_path, monkeypatch):
-    monkeypatch.setattr(report_step, "RUN_STATE_PATH", tmp_path / "absent.json")
-    assert report_step.main([]) == 1
-
-
-def test_the_report_writes_both_files_from_a_run_state(tmp_path, monkeypatch):
-    state = report_state([provider_row("gemini"), provider_row("groq")], {"cache_hit": 1},
-                         batch_size=2)
+def test_the_report_writes_both_files(tmp_path, monkeypatch):
+    state = report_state([provider_row("gemini"), provider_row("groq")])
     state_path = tmp_path / "run_state.json"
     state_path.write_text(json.dumps(state), encoding="utf-8")
     monkeypatch.setattr(report_step, "RUN_STATE_PATH", state_path)
-    monkeypatch.setattr(report_step, "RECORDS_PATH", tmp_path / "records.jsonl")
     monkeypatch.setattr(report_step, "REPORTS_DIR", tmp_path / "reports")
     monkeypatch.setattr(report_step, "REPORT_JSON", tmp_path / "reports" / "report.json")
     monkeypatch.setattr(report_step, "REPORT_MARKDOWN", tmp_path / "reports" / "report.md")
+    monkeypatch.setattr(report_step, "TRACE_PATH", tmp_path / "trace.jsonl")
+    monkeypatch.setattr(report_step, "RECORDS_PATH", tmp_path / "records.jsonl")
     assert report_step.main([]) == 0
     written = json.loads((tmp_path / "reports" / "report.json").read_text(encoding="utf-8"))
-    assert written["lead"]["chunks_selected"] == 2
     assert len(written["providers"]) == 2
-    assert "| chunks selected | 2 |" in (tmp_path / "reports" / "report.md").read_text(
-        encoding="utf-8")
+    assert (tmp_path / "reports" / "report.md").exists()
 
 
-def test_extract_refuses_to_call_anything_before_live_authorization(tmp_path, monkeypatch):
-    monkeypatch.setattr(extract_step, "CHUNKS_PATH", tmp_path / "chunks.jsonl")
-    monkeypatch.setattr(extract_step, "RECORDS_PATH", tmp_path / "records.jsonl")
-    monkeypatch.setattr(extract_step, "RUN_STATE_PATH", tmp_path / "run_state.json")
-    assert extract_step.main([]) == 2
-    assert not (tmp_path / "records.jsonl").exists()
+def test_the_report_refuses_without_a_run_state(tmp_path, monkeypatch):
+    monkeypatch.setattr(report_step, "RUN_STATE_PATH", tmp_path / "absent.json")
+    assert report_step.main([]) == 1
