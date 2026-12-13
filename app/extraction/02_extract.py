@@ -57,11 +57,6 @@ RUN_STATE_PATH = DATA_DIR / "run_state.json"
 CACHE_PATH = DATA_DIR / "cache.jsonl"
 CONFIG_PATH = REPO_ROOT / "configs" / "backend.yaml"
 
-# The extraction model for Gemini. configs/backend.yaml names gemini-4-hydrogen,
-# whose free tier allows about 20 requests a day, which cannot carry a 2,000-chunk
-# run; gemini-3.5-flash-lite carries the free daily allowance this phase needs.
-# Change this one line to extract with another Gemini model.
-GEMINI_EXTRACTION_MODEL = "gemini-3.5-flash-lite"
 PROVIDER_CONCURRENCY = {"gemini": 10, "openrouter": 6, "groq": 3}
 DEFAULT_CONCURRENCY = 4
 DEFAULT_PROVIDERS = "gemini,openrouter,groq"
@@ -124,10 +119,7 @@ def build_specs(plan: Any, args: argparse.Namespace) -> List[Dict[str, Any]]:
         output_limit = MAX_OUTPUT_TOKENS
         if found.max_output_tokens and found.max_output_tokens < output_limit:
             output_limit = found.max_output_tokens
-        model = found.model
-        if found.provider == "gemini":
-            model = GEMINI_EXTRACTION_MODEL
-        specs.append({"provider": found.provider, "model": model,
+        specs.append({"provider": found.provider, "model": found.model,
                       "max_output_tokens": output_limit,
                       "rpm": max(0.1, found.rpm * args.rpm_scale), "tpm": found.tpm,
                       "daily_request_cap": found.daily_request_cap,
@@ -271,7 +263,10 @@ def main(argv: List[str] = None) -> int:
     try:
         plan = load_backend_config(CONFIG_PATH)
     except BackendConfigError as error:
-        print("Config problem: " + str(error))
+        # The model and the limits are named in that file, so the message names it too.
+        print("Cannot use " + shown_path(CONFIG_PATH) + ": " + str(error))
+        if "model" in str(error):
+            print("The key is 'model:', under backend.providers in that file.")
         return 1
     if not plan.live_authorized:
         # The gate comes first: nothing is read or called while live calls are switched off.

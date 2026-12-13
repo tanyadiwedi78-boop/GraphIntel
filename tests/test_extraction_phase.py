@@ -766,14 +766,40 @@ def test_the_order_flag_still_overrides_the_default():
     assert [row["provider"] for row in specs] == ["groq", "gemini"]
 
 
-def test_gemini_is_pinned_to_the_flash_lite_model():
+def test_every_model_comes_from_the_backend_config():
     args = extract_step.parse_args([])
-    plan = fake_plan([("gemini", "gemini-4-hydrogen"), ("openrouter", "meta/muse-ember-1.1:free"),
+    plan = fake_plan([("gemini", "gemini-3.5-flash-lite"), ("openrouter", "meta/muse-ember-1.1:free"),
                       ("groq", "qwen/qwen3.8-27b")])
     specs = extract_step.build_specs(plan, args)
-    assert specs[0]["model"] == "gemini-3.5-flash-lite"
-    assert specs[1]["model"] == "meta/muse-ember-1.1:free"
-    assert specs[2]["model"] == "qwen/qwen3.8-27b"
+    assert [row["model"] for row in specs] == ["gemini-3.5-flash-lite",
+                                               "meta/muse-ember-1.1:free",
+                                               "qwen/qwen3.8-27b"]
+    other = fake_plan([("gemini", "gemini-9-something-new")])
+    assert extract_step.build_specs(other, args)[0]["model"] == "gemini-9-something-new"
+
+
+def test_a_missing_backend_file_is_named_in_the_error(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(extract_step, "CONFIG_PATH", tmp_path / "backend.yaml")
+    assert extract_step.main([]) == 1
+    printed = capsys.readouterr().out
+    assert "backend.yaml" in printed
+    assert "not found" in printed
+
+
+def test_a_provider_without_a_model_names_the_file_and_the_key(tmp_path, monkeypatch, capsys):
+    config = tmp_path / "backend.yaml"
+    config.write_text("backend:\n"
+                      "  redis_url: redis://localhost:6379/0\n"
+                      "  live_authorized: true\n"
+                      "  providers:\n"
+                      "    - provider: gemini\n"
+                      "      max_output_tokens: 4096\n"
+                      "      rpm: 5\n", encoding="utf-8")
+    monkeypatch.setattr(extract_step, "CONFIG_PATH", config)
+    assert extract_step.main([]) == 1
+    printed = capsys.readouterr().out
+    assert "backend.yaml" in printed
+    assert "model" in printed
 
 
 def test_extract_refuses_to_call_anything_before_live_authorization(tmp_path, monkeypatch):
