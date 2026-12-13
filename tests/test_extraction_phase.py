@@ -1487,6 +1487,114 @@ def test_the_report_prints_relationship_yield(tmp_path, monkeypatch, capsys):
     assert "| ticker AAPL |" in markdown
 
 
+def self_reference_answer(entities: list, relationships: list) -> str:
+    """An answer built from the given entities and relationships."""
+    return json.dumps({"entities": entities, "relationships": relationships})
+
+
+def org(canonical_id: str, name: str, kind: str = "ORGANIZATION") -> dict:
+    """One entity in her shape."""
+    return {"canonical_id": canonical_id, "canonical_name": name, "aliases": [],
+            "type": kind, "description": "One sentence."}
+
+
+def rel(source: str, target: str) -> dict:
+    """One relationship in her shape, with evidence that is in the chunk."""
+    return {"source": source, "target": target, "type": "DEPENDS_ON", "evidence": QUOTE,
+            "fiscal_year": 2026, "source_chunk_id": "chunk-1"}
+
+
+def test_the_company_resolves_to_the_ticker_company():
+    payload = self_reference_answer(
+        [org("the_company", "The Company"), org("widget_labs", "Widget Labs")],
+        [rel("the_company", "widget_labs")])
+    judged = answers.judge_answer(payload, chunk("chunk-1"), VOCABULARY)
+    assert judged["accepted"] is True
+    ids = [entity["canonical_id"] for entity in judged["entities"]]
+    assert "the_company" not in ids
+    assert "msft" in ids
+    assert judged["relationships"][0]["source"] == "msft"
+    assert judged["relationships"][0]["target"] == "widget_labs"
+    assert judged["self_reference"]["resolved"] == 1
+    renamed = [entity for entity in judged["entities"] if entity["canonical_id"] == "msft"][0]
+    assert "The Company" in renamed["aliases"]
+
+
+def test_the_registrant_and_the_issuer_resolve_the_same_way():
+    for name, canonical_id in (("the Registrant", "the_registrant"),
+                               ("The Issuer", "the_issuer")):
+        payload = self_reference_answer([org(canonical_id, name),
+                                         org("widget_labs", "Widget Labs")],
+                                        [rel(canonical_id, "widget_labs")])
+        judged = answers.judge_answer(payload, chunk("chunk-1"), VOCABULARY)
+        assert judged["self_reference"]["resolved"] == 1
+        assert judged["relationships"][0]["source"] == "msft"
+
+
+def test_a_legal_name_containing_company_is_not_a_self_reference():
+    payload = self_reference_answer([org("ford_motor_company", "Ford Motor Company"),
+                                     org("widget_labs", "Widget Labs")],
+                                    [rel("ford_motor_company", "widget_labs")])
+    judged = answers.judge_answer(payload, chunk("chunk-1"), VOCABULARY)
+    assert judged["self_reference"]["resolved"] == 0
+    ids = [entity["canonical_id"] for entity in judged["entities"]]
+    assert "ford_motor_company" in ids
+
+
+def test_a_self_reference_that_is_not_an_organization_is_left_alone():
+    payload = self_reference_answer([org("the_company", "The Company", kind="TECHNOLOGY"),
+                                     org("widget_labs", "Widget Labs")],
+                                    [rel("the_company", "widget_labs")])
+    judged = answers.judge_answer(payload, chunk("chunk-1"), VOCABULARY)
+    assert judged["self_reference"]["resolved"] == 0
+    ids = [entity["canonical_id"] for entity in judged["entities"]]
+    assert "the_company" in ids
+
+
+def test_a_self_reference_with_no_ticker_is_dropped_with_its_relationships():
+    bare = {"chunk_id": "chunk-1", "text": body_text(), "form": "10-K",
+            "period": "2026-06-30", "item_id": "1"}
+    payload = self_reference_answer([org("the_company", "The Company"),
+                                     org("widget_labs", "Widget Labs")],
+                                    [rel("the_company", "widget_labs"),
+                                     rel("widget_labs", "the_company")])
+    judged = answers.judge_answer(payload, bare, VOCABULARY)
+    assert judged["self_reference"]["dropped"] == 1
+    assert [entity["canonical_id"] for entity in judged["entities"]] == ["widget_labs"]
+    assert judged["relationships"] == []
+
+
+def test_a_relationship_that_would_point_at_itself_is_dropped():
+    payload = self_reference_answer([org("the_company", "The Company"),
+                                     org("msft", "MSFT")],
+                                    [rel("the_company", "msft")])
+    judged = answers.judge_answer(payload, chunk("chunk-1"), VOCABULARY)
+    assert judged["relationships"] == []
+    assert judged["self_reference"]["loops"] == 1
+
+
+def test_the_resolution_is_counted_in_the_run_and_printed(tmp_path, capsys):
+    payload = self_reference_answer([org("the_company", "The Company"),
+                                     org("widget_labs", "Widget Labs")],
+                                    [rel("the_company", "widget_labs")])
+    FakeClient.reset({"gemini": [result(payload)]})
+    runs, trace = run_once(tmp_path, prepared_chunks(1), [spec()])
+    assert runs[0]["edge"]["self_reference_resolved"] == 1
+    rows = records_lines(tmp_path / "chain-gemini.jsonl")
+    assert rows[0]["entities"][0]["canonical_id"] in ("msft", "widget_labs")
+    assert "the_company" not in [entity["canonical_id"] for entity in rows[0]["entities"]]
+
+
+def test_the_report_states_the_person_limitation():
+    report = report_step.build_report(report_state([provider_row()]))
+    notes = " ".join(report["limitations"])
+    assert "no PERSON type" in notes
+    assert "deliberate choice" in notes
+    markdown = report_step.markdown_report(report)
+    assert "Known limitations:" in markdown
+    assert "no PERSON type" in markdown
+
+
 def test_the_report_refuses_without_a_run_state(tmp_path, monkeypatch):
     monkeypatch.setattr(report_step, "RUN_STATE_PATH", tmp_path / "absent.json")
     assert report_step.main([]) == 1

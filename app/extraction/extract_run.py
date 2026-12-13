@@ -387,6 +387,14 @@ async def run_chunk(run: Dict[str, Any], client: Client, prepared: Dict[str, Any
             run["edge"]["empty_but_valid"] = run["edge"]["empty_but_valid"] + 1
         for fix in judged["fixes"]:
             run["edge"][fix] = run["edge"][fix] + 1
+        self_reference = judged.get("self_reference") or {}
+        if self_reference.get("resolved"):
+            run["edge"]["self_reference_resolved"] = (run["edge"]["self_reference_resolved"]
+                                                      + self_reference["resolved"])
+        if self_reference.get("dropped") or self_reference.get("loops"):
+            run["edge"]["self_reference_dropped"] = (
+                run["edge"]["self_reference_dropped"] + self_reference.get("dropped", 0)
+                + self_reference.get("loops", 0))
         counters["entities_total"] = counters["entities_total"] + len(judged["entities"])
         counters["relationships_total"] = counters["relationships_total"] + len(
             judged["relationships"])

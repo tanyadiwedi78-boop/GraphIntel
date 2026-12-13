@@ -26,9 +26,15 @@ EDGE_CASES = ("preflight_short", "boilerplate_empty", "boilerplate_cover_page",
               "checkpoint_skipped", "cache_hit", "sliced_text", "sanitised_text",
               "schema_failure", "malformed_json", "empty_but_valid", "evidence_not_verbatim",
               "chunk_id_fixed", "fiscal_year_fixed", "extra_field_stripped",
-              "json_object_switch", "duplicate_record_skipped", "rate_limit_failed",
+              "json_object_switch", "duplicate_record_skipped", "self_reference_resolved",
+              "self_reference_dropped", "rate_limit_failed",
               "model_rejected", "breaker_trip",
               "daily_cap", "provider_down", "resumed_run")
+
+# Names a filing uses for the registrant itself. Whole-name matches only: a legal
+# name that merely contains "Company", such as Ford Motor Company, is a real
+# entity and must never be collapsed into the issuer. Extend this list, nothing else.
+SELF_REFERENCE_FORMS = ("the company", "the registrant", "the issuer", "we", "our", "us")
 
 BOILERPLATE_MARKERS = ("table of contents", "exhibit index", "power of attorney",
                        "signature page", "this page intentionally left blank")
@@ -214,6 +220,81 @@ def evidence_in_text(quote: str, text: str) -> bool:
     return squash_spaces(quote) in squash_spaces(text)
 
 
+def is_self_reference(name: str) -> bool:
+    """True when the whole canonical name is a form a filing uses for itself."""
+    text = " ".join(str(name).lower().split())
+    text = text.strip(" .,'\"")
+    return text in SELF_REFERENCE_FORMS
+
+
+def resolve_self_references(entities: List[Dict[str, Any]],
+                            relationships: List[Dict[str, Any]],
+                            ticker: str) -> Dict[str, Any]:
+    """Point the registrant's own names at the company, so it never becomes its own node.
+
+    "The Company" in an Apple filing is Apple. The entity is renamed to the ticker's
+    canonical id and the old name is kept as an alias, every relationship that pointed
+    at it is repointed, and a relationship that ends up pointing at itself is dropped.
+    With no ticker there is nothing to resolve to, so the entity is dropped instead.
+    """
+    ticker_text = str(ticker or "").strip()
+    target_id = slugify(ticker_text)
+    id_map: Dict[str, str] = {}
+    kept: List[Dict[str, Any]] = []
+    resolved = 0
+    dropped = 0
+    known = set()
+    for entity in entities:
+        known.add(entity["canonical_id"])
+    for entity in entities:
+        if not is_self_reference(entity["canonical_name"]) or entity["type"] != "ORGANIZATION":
+            kept.append(entity)
+            continue
+        if not target_id:
+            id_map[entity["canonical_id"]] = ""
+            dropped = dropped + 1
+            continue
+        id_map[entity["canonical_id"]] = target_id
+        resolved = resolved + 1
+        existing = None
+        for other in kept:
+            if other["canonical_id"] == target_id:
+                existing = other
+        if existing is not None:
+            if entity["canonical_name"] not in existing["aliases"]:
+                existing["aliases"].append(entity["canonical_name"])
+            continue
+        renamed = dict(entity)
+        renamed["canonical_id"] = target_id
+        renamed["canonical_name"] = ticker_text
+        aliases = list(entity["aliases"])
+        if entity["canonical_name"] not in aliases:
+            aliases.append(entity["canonical_name"])
+        renamed["aliases"] = aliases
+        kept.append(renamed)
+    kept_ids = set()
+    for entity in kept:
+        kept_ids.add(entity["canonical_id"])
+    final = []
+    loops = 0
+    for row in relationships:
+        source = id_map.get(row["source"], row["source"])
+        target = id_map.get(row["target"], row["target"])
+        if not source or not target:
+            continue
+        if source not in kept_ids or target not in kept_ids:
+            continue
+        if source == target:
+            loops = loops + 1
+            continue
+        fixed = dict(row)
+        fixed["source"] = source
+        fixed["target"] = target
+        final.append(fixed)
+    return {"entities": kept, "relationships": final, "resolved": resolved,
+            "dropped": dropped, "loops": loops, "target": target_id}
+
+
 def check_entities(entities: Any, vocabulary: Dict[str, Any]) -> Dict[str, Any]:
     """Validate the entity list, returning the cleaned list and every problem found."""
     problems: List[str] = []
@@ -350,9 +431,18 @@ def judge_answer(raw_text: Any, chunk: dict, vocabulary: Dict[str, Any]) -> Dict
     fixes = relationships["fixes"]
     if entities["stripped"] or relationships["stripped"]:
         fixes.append("extra_field_stripped")
+    final_entities = entities["entities"]
+    final_relationships = relationships["relationships"]
+    self_reference = {"resolved": 0, "dropped": 0, "loops": 0, "target": ""}
+    if not problems:
+        self_reference = resolve_self_references(final_entities, final_relationships,
+                                                 str(chunk.get("ticker") or ""))
+        final_entities = self_reference["entities"]
+        final_relationships = self_reference["relationships"]
     return {"accepted": not problems, "empty": empty and not problems, "problems": problems,
             "reasons": reasons, "fixes": fixes, "malformed": False,
-            "entities": entities["entities"], "relationships": relationships["relationships"]}
+            "self_reference": self_reference,
+            "entities": final_entities, "relationships": final_relationships}
 
 
 def reason_of(problem: str) -> str:

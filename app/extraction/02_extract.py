@@ -277,6 +277,11 @@ def reconcile(chunks: Dict[str, int]) -> Dict[str, Any]:
             "difference": total - chunks["for_this_run"]}
 
 
+def edge_count(state: Dict[str, Any], name: str) -> int:
+    """How many times one edge case happened, from the run's own counters."""
+    return int((state.get("edge_cases") or {}).get(name, 0))
+
+
 def print_summary(state: Dict[str, Any]) -> None:
     """The numbers a person reads before trusting the run."""
     print("")
@@ -336,6 +341,13 @@ def print_summary(state: Dict[str, Any]) -> None:
                 print("        example: " + example)
     if failures == 0:
         print("    none")
+    print("")
+    print("  " + "self-references resolved".ljust(40)
+          + str(edge_count(state, "self_reference_resolved"))
+          + "   (renamed to the ticker's canonical id)")
+    print("  " + "self-reference entities dropped".ljust(40)
+          + str(edge_count(state, "self_reference_dropped"))
+          + "   (no ticker, or a relationship that would point at itself)")
     print("  run state -> " + shown_path(RUN_STATE_PATH))
     print("  records   -> " + shown_path(RECORDS_PATH if state["mode"] == "chain"
                                          else RECORDS_DIR))

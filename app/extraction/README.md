@@ -26,6 +26,11 @@ Two modes. `chain` (the default) fills one corpus: the first provider takes chun
 
 Because the prompt and the schema are her new ones, these numbers are not comparable with her older 12,000-chunk run or with stage 04.
 
+## Known limitations
+
+- The ontology has no PERSON type. A person named in a filing is forced into the nearest available type, usually ORGANIZATION. That is a deliberate choice with a known cost, not an oversight.
+- A self-reference such as "The Company" or "the Registrant" is renamed to the ticker's canonical id at extraction time, so the registrant never becomes its own node. A separate entity for the registrant's legal name is left to entity resolution.
+
 ## Run observability
 
 The architecture remains extraction, separate entity resolution, then source-reviewed Neo4j loading. No graph writes happen in the extraction runner.

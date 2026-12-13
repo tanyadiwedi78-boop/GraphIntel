@@ -73,6 +73,10 @@ EDGE_OUTCOMES = {
     "json_object_switch": "the provider refused the strict schema mid-run, json_object used",
     "duplicate_record_skipped": "that chunk already had a line in the records file, so "
                                 "nothing was appended",
+    "self_reference_resolved": "a name the filing uses for itself, such as The Company, "
+                               "renamed to the ticker's canonical id",
+    "self_reference_dropped": "a self-reference dropped for having no ticker, or a "
+                              "relationship that would have pointed at itself",
     "rate_limit_failed": "refused on every attempt; the chunk was not extracted here",
     "model_rejected": "the provider refused the request outright and was stopped",
     "breaker_trip": "a chunk was skipped because the provider's breaker had tripped",
@@ -232,6 +236,13 @@ def build_report(state: Dict[str, Any]) -> Dict[str, Any]:
                            for name in EDGE_OUTCOMES],
             "money": ("every configured model is free tier, so money cost is zero; the budget "
                       "figure that matters is requests per 1,000 chunks"),
+            "limitations": [
+                "the ontology has no PERSON type, so a person named in a filing is forced into "
+                "the nearest available type, usually ORGANIZATION. That is a deliberate choice "
+                "with a known cost, not an oversight.",
+                "a self-reference such as The Company resolves to the ticker's canonical id; a "
+                "separate entity for the registrant's legal name is left to entity resolution.",
+            ],
             "not_measured": [
                 "no live provider call was made when this phase was built; the numbers only "
                 "exist after a real run",
@@ -574,6 +585,10 @@ def markdown_report(report: Dict[str, Any]) -> str:
     lines.append("| --- | --- | --- |")
     for row in report["edge_cases"]:
         lines.append("| " + row["case"] + " | " + str(row["count"]) + " | " + row["outcome"] + " |")
+    lines.append("")
+    lines.append("Known limitations:")
+    for note in report.get("limitations") or []:
+        lines.append("- " + note)
     lines.append("")
     lines.append("Not measured:")
     for note in report["not_measured"]:
