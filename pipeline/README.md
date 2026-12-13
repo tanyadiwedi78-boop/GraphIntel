@@ -66,6 +66,28 @@ extraction is accurate, which is stage 08's job.
 
 Stages 05 to 08 need no Redis and no key: they read the files stage 04 wrote.
 
+## Comparing providers on the same chunks
+
+`scripts/extract_compare.py` runs one extraction over one selected corpus with
+Gemini, Groq and OpenRouter, one provider at a time, and prints one table: chunks
+attempted, valid, schema errors by reason, empty, retried, failed, tokens, wall
+time and the two rates. The prompt builder, the JSON schema, the ontology and the
+validation are imported from the same modules stage 04 uses, so the method is
+shared rather than retyped, and the chunks come from stage 01b's own selection
+rules.
+
+```
+python scripts/extract_compare.py
+python scripts/extract_compare.py --tickers MSFT,NVDA --years 2026 --max-chunks 1200
+```
+
+It respects `live_authorized` in `configs/backend.yaml` and each provider's RPM
+from the same file, caches answers by chunk text, prompt version and model id,
+and writes `reports/extraction_compare/compare_report.json` and `.md`. One
+difference from stage 04 worth knowing: it retries a transport, rate-limit or
+server failure, but it makes no repair attempt after a schema failure, so a
+schema error here is counted rather than repaired.
+
 ## Two ways in: select, or fetch
 
 **Select (`01b_select_existing.py`)** reads a chunks file that already exists,
