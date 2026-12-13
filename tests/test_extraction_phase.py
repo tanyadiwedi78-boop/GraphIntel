@@ -1004,6 +1004,66 @@ def test_a_limit_does_not_change_the_selected_count(tmp_path):
     assert state["chunks"]["limit"] == 3
 
 
+def test_a_pilot_sample_takes_the_same_number_from_each_filing_type():
+    rows = [chunk("k1"), chunk("k2"), chunk("k3"),
+            chunk("e1", form="8-K"), chunk("e2", form="8-K"), chunk("e3", form="8-K")]
+    prepared, counts = extract_step.prepare_chunks(rows)
+    pilot = extract_step.per_form_sample(prepared, set(), 2)
+    ids = []
+    for item in pilot["chunks"]:
+        ids.append(item["chunk_id"])
+    assert ids == ["k1", "k2", "e1", "e2"]
+    assert pilot["by_form"] == {"10-K": 2, "8-K": 2}
+    assert pilot["prepared_by_form"] == {"10-K": 3, "8-K": 3}
+
+
+def test_a_pilot_sample_skips_recorded_chunks_and_boilerplate():
+    cover = ("UNITED STATES SECURITIES AND EXCHANGE COMMISSION Washington, D.C. 20549 "
+             "FORM 8-K CURRENT REPORT Commission File Number 0001-0001 Apple Inc. "
+             "Date of Report April 28, 2022 Title of each class Common Stock "
+             "Trading Symbol AAPL State or other jurisdiction of incorporation California")
+    rows = [chunk("k1"), chunk("k2"), chunk("k3"),
+            chunk("e1", form="8-K", text=cover), chunk("e2", form="8-K")]
+    prepared, counts = extract_step.prepare_chunks(rows)
+    pilot = extract_step.per_form_sample(prepared, {"k1"}, 2)
+    ids = []
+    for item in pilot["chunks"]:
+        ids.append(item["chunk_id"])
+    assert ids == ["k2", "k3", "e2"]
+    assert pilot["skipped_recorded"] == 1
+    assert pilot["skipped_boilerplate"] == 1
+
+
+def test_a_limit_and_a_pilot_sample_are_not_used_together(capsys):
+    code = extract_step.main(["--limit", "3", "--per-form", "2"])
+    printed = capsys.readouterr().out
+    assert code == 1
+    assert "--per-form" in printed
+    assert "--limit" in printed
+
+
+def test_the_summary_shows_the_pilot_sample_per_filing_type(capsys):
+    state = {"mode": "chain",
+             "chunks": {"selected": 2000, "prepared": 1914, "for_this_run": 4, "limit": 0,
+                        "dropped_short": 86, "skipped_checkpoint": 0, "records_written": 4,
+                        "never_extracted": 0, "by_provider": {}},
+             "reconciliation": {"skipped_checkpoint": 0, "records_written": 4,
+                                "never_extracted": 0, "sum": 4, "in_run": 4, "ok": True,
+                                "difference": 0},
+             "preflight": {"boilerplate_empty": 11, "boilerplate_cover_page": 9,
+                           "boilerplate_furniture": 2},
+             "providers": [], "edge_cases": {},
+             "pilot": {"by_form": {"10-K": 2, "8-K": 2},
+                       "prepared_by_form": {"10-K": 437, "8-K": 120},
+                       "skipped_recorded": 6, "skipped_boilerplate": 11}}
+    extract_step.print_summary(state)
+    printed = capsys.readouterr().out
+    assert "pilot sample, per filing type" in printed
+    assert "2 of 437 prepared" in printed
+    assert "2 of 120 prepared" in printed
+    assert "skipped, already recorded" in printed
+
+
 def test_the_probe_decides_the_format_once_for_the_whole_run(tmp_path):
     FakeClient.reset()
     runs, trace = run_once(tmp_path, prepared_chunks(2), [spec()], probe=True)

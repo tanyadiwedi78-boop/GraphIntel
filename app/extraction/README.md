@@ -16,6 +16,8 @@ python app/extraction/02_extract.py --concurrency 4
 python app/extraction/03_report.py
 ```
 
+For a pilot, `--per-form N` takes up to N chunks of each filing type, skipping the chunks already recorded and the boilerplate ones, so every slot in the sample is a real call and the relationship yield is split across the forms. `--limit N` instead takes the first N chunks of the file, whatever their form.
+
 Helpers beside them: `extract_prompts.py` (the static system prompt, the JSON schema, the caps), `extract_client.py` (the request envelope: system message plus the chunk), `extract_answers.py` (pre-flight screening and the validator), `extract_run.py` (calls, retries, breaker, locked writes), `result_cache.py` (cache key and local store), `vocabulary.json` (the closed type lists).
 
 The record written for a chunk is her structure exactly: `metadata` (filled from the chunk record, not by the model), `entities` with `canonical_id`, `canonical_name`, `aliases`, `type`, `description`, and `relationships` with `source`, `target`, `type`, `evidence`, `fiscal_year`, `source_chunk_id`. There is no confidence field. The per-call facts (provider, tokens, latency, cache key) go to `trace.jsonl`, joined by chunk id.

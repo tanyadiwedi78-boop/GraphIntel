@@ -24,6 +24,7 @@ records file per provider.
 Run:  python app/extraction/02_extract.py
       python app/extraction/02_extract.py --mode compare --providers gemini,groq
       python app/extraction/02_extract.py --limit 5 --concurrency 2
+      python app/extraction/02_extract.py --per-form 5 --concurrency 2
 """
 from __future__ import annotations
 
@@ -109,6 +110,9 @@ def parse_args(argv: List[str] = None) -> argparse.Namespace:
                              "to this path, once, so the failure can be read")
     parser.add_argument("--limit", type=int, default=0,
                         help="extract only the first N prepared chunks (0 means all)")
+    parser.add_argument("--per-form", type=int, default=0, dest="per_form",
+                        help="pilot sample: up to N chunks of each filing type, skipping the "
+                             "chunks already recorded and the boilerplate ones (0 means off)")
     return parser.parse_args(argv)
 
 
@@ -197,6 +201,44 @@ def prepare_chunks(chunks: List[dict]) -> Tuple[List[Dict[str, Any]], Dict[str, 
     return prepared, counts
 
 
+def prepared_by_form(prepared: List[Dict[str, Any]]) -> Dict[str, int]:
+    """How many prepared chunks each filing type holds, so a pilot's share is visible."""
+    counts: Dict[str, int] = {}
+    for item in prepared:
+        form = str((item.get("metadata") or {}).get("filing_type") or "")
+        counts[form] = counts.get(form, 0) + 1
+    return counts
+
+
+def per_form_sample(prepared: List[Dict[str, Any]], done: set,
+                    per_form: int) -> Dict[str, Any]:
+    """Up to per_form chunks of each filing type, the ones that still need a call.
+
+    A pilot has to cover more than one filing type, or its relationship yield says
+    nothing about which form is worth extracting. A chunk that is already recorded
+    would be skipped anyway, and a boilerplate chunk gets an empty record without a
+    request, so neither may take a slot: the sample is all real calls.
+    """
+    picked: List[Dict[str, Any]] = []
+    by_form: Dict[str, int] = {}
+    skipped_recorded = 0
+    skipped_boilerplate = 0
+    for item in prepared:
+        if item["chunk_id"] in done:
+            skipped_recorded = skipped_recorded + 1
+            continue
+        if item["empty"]:
+            skipped_boilerplate = skipped_boilerplate + 1
+            continue
+        form = str((item.get("metadata") or {}).get("filing_type") or "")
+        if by_form.get(form, 0) >= per_form:
+            continue
+        by_form[form] = by_form.get(form, 0) + 1
+        picked.append(item)
+    return {"chunks": picked, "by_form": by_form, "prepared_by_form": prepared_by_form(prepared),
+            "skipped_recorded": skipped_recorded, "skipped_boilerplate": skipped_boilerplate}
+
+
 def checkpoint_pairs(path: Path) -> Tuple[set, set]:
     """Chunk ids already extracted, and the (provider, chunk id) pairs behind them.
 
@@ -228,7 +270,8 @@ def checkpoint_pairs(path: Path) -> Tuple[set, set]:
 def summarise(rows: List[Dict[str, Any]], mode: str, prepared_total: int,
               prep_counts: Dict[str, int], edge: Dict[str, int],
               prepared: List[Dict[str, Any]], done: set, records_written: int,
-              resumed: bool, limit: int, skipped_in_run: int) -> Dict[str, Any]:
+              resumed: bool, limit: int, skipped_in_run: int,
+              pilot: Dict[str, Any] = None) -> Dict[str, Any]:
     """Everything step 03 needs, in one document.
 
     `selected` is the number of rows step 01 wrote, `prepared` is what survived the
@@ -262,7 +305,7 @@ def summarise(rows: List[Dict[str, Any]], mode: str, prepared_total: int,
                                          "records_written": records_written,
                                          "never_extracted": never}),
             "preflight": prep_counts, "providers": rows, "edge_cases": edge,
-            "resumed": resumed}
+            "resumed": resumed, "pilot": pilot or {}}
 
 
 def reconcile(chunks: Dict[str, int]) -> Dict[str, Any]:
@@ -296,6 +339,18 @@ def print_summary(state: Dict[str, Any]) -> None:
     if chunks["limit"]:
         print("  " + "limit applied".ljust(40) + str(chunks["limit"])
               + "   (this run used " + str(chunks["for_this_run"]) + ")")
+    pilot = state.get("pilot") or {}
+    if pilot:
+        print("  " + "pilot sample, per filing type".ljust(40)
+              + str(chunks["for_this_run"]) + " chunks, all of them calls")
+        for form in sorted(pilot.get("by_form") or {}):
+            print("    " + str(form).ljust(10) + str(pilot["by_form"][form])
+                  + " of " + str((pilot.get("prepared_by_form") or {}).get(form, 0))
+                  + " prepared")
+        print("  " + "  skipped, already recorded".ljust(40)
+              + str(pilot.get("skipped_recorded", 0)))
+        print("  " + "  skipped, boilerplate".ljust(40)
+              + str(pilot.get("skipped_boilerplate", 0)))
     print("  " + "boilerplate, no call".ljust(40) + str(state["preflight"]["boilerplate_empty"])
           + "   (counted inside prepared)")
     print("  " + "  cover page rule".ljust(40)
@@ -358,6 +413,11 @@ def main(argv: List[str] = None) -> int:
     args = parse_args(argv)
     if args.clean_records:
         return clean_records()
+    if args.per_form > 0 and args.limit > 0:
+        print("--limit and --per-form pick a run's chunks in two different ways.")
+        print("Use --per-form for a pilot that covers every filing type, or --limit for the "
+              "first N chunks of the file, not both.")
+        return 1
     try:
         plan = load_backend_config(CONFIG_PATH)
     except BackendConfigError as error:
@@ -383,8 +443,6 @@ def main(argv: List[str] = None) -> int:
         return 1
     prepared, prep_counts = prepare_chunks(chunks)
     prepared_total = len(prepared)
-    if args.limit > 0:
-        prepared = prepared[:args.limit]
     resumed = RUN_STATE_PATH.exists()
     done, pairs = checkpoint_pairs(TRACE_PATH)
     if args.mode == "compare":
@@ -394,6 +452,14 @@ def main(argv: List[str] = None) -> int:
         # records file is already done, even if its trace row never landed.
         for path in record_files():
             done = done | recorded_ids(path)
+    pilot = None
+    if args.per_form > 0:
+        # The sample needs the checkpoint first: a chunk that is already recorded must
+        # not take one of its slots.
+        pilot = per_form_sample(prepared, done, args.per_form)
+        prepared = pilot["chunks"]
+    elif args.limit > 0:
+        prepared = prepared[:args.limit]
     skipped_in_run = 0
     for item in prepared:
         if item["chunk_id"] in done:
@@ -452,7 +518,7 @@ def main(argv: List[str] = None) -> int:
     written = writer.written
     edge["duplicate_record_skipped"] = writer.duplicates
     state = summarise(rows, args.mode, prepared_total, prep_counts, edge, prepared, done,
-                      written, resumed, args.limit, skipped_in_run)
+                      written, resumed, args.limit, skipped_in_run, pilot)
     state["run_id"] = run_id
     state["settings"] = {"concurrency": args.concurrency, "attempts": args.attempts,
                          "temperature": TEMPERATURE, "max_output_tokens": MAX_OUTPUT_TOKENS,
