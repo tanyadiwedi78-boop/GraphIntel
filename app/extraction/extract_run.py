@@ -27,14 +27,13 @@ from app.extraction.extract_answers import (backoff_seconds, breaker_reason, cla
                                             remember_example, reserved_tokens, served_model_of,
                                             slow_down, token_counts)
 from app.extraction.extract_client import Client, is_quota_message, rejects_strict_schema
-from app.extraction.extract_prompts import TEMPERATURE, user_message
+from app.extraction.extract_prompts import PROMPT_VERSION, TEMPERATURE, user_message
 from app.extraction.pacer import Pacer
 from app.extraction.providers import CallFailure
 
 DATA_DIR = Path(__file__).resolve().parents[2] / "data" / "extraction_phase"
 RECORDS_PATH = DATA_DIR / "records.jsonl"
 RECORDS_DIR = DATA_DIR / "records"
-PROMPT_VERSION = "canonical-id-v4"
 PROBE_TEXT = ("Acme Corp depends on Widget Labs for supply. Widget Labs is a supplier to "
               "Acme Corp, and Acme Corp reports segment revenue in its annual filing.")
 

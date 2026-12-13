@@ -19,6 +19,10 @@ from typing import Any, Dict, List
 
 VOCABULARY_PATH = Path(__file__).resolve().parent / "vocabulary.json"
 
+# Bumped whenever the prompt text changes. It is part of the cache key, so an
+# answer produced by an older prompt can never be read back as if it were current.
+PROMPT_VERSION = "canonical-id-v5"
+
 MAX_ENTITIES = 8
 MAX_RELATIONSHIPS = 12
 MAX_OUTPUT_TOKENS = 450
@@ -88,13 +92,14 @@ Every relationship is an object with exactly these fields:
 - fiscal_year: the four digit fiscal year this chunk belongs to, as an integer.
 - source_chunk_id: the chunk id given at the top of the user message.
 
-Rules:
-- Use at most """ + str(MAX_ENTITIES) + """ entities and at most """ + str(MAX_RELATIONSHIPS) + """ relationships.
-- Extract only what this chunk states. Do not use outside knowledge and do not infer.
-- Every relationship's source and target must be entities in the same record.
-- Every evidence string must appear character for character in the chunk.
-- No confidence field, no scores, no metadata block, no commentary outside the JSON.
-- If the chunk states no entity, return {"entities": [], "relationships": []}.
+RULES:
+1. Use at most """ + str(MAX_ENTITIES) + """ entities and at most """ + str(MAX_RELATIONSHIPS) + """ relationships.
+2. Extract only what this chunk states. Do not use outside knowledge and do not infer.
+3. Every relationship's source and target must be entities in the same record.
+4. Every evidence string must appear character for character in the chunk.
+5. No confidence field, no scores, no metadata block, no commentary outside the JSON.
+6. If the chunk states no entity, return {"entities": [], "relationships": []}.
+7. When the filing refers to itself as "The Company", "we", "our", "us", "the Registrant" or "the issuer", that means the registrant, not a separate entity. Use the registrant's actual legal name as the entity, and never emit a self-reference phrase as an entity name or a canonical name.
 
 """ + type_lines(vocabulary) + """
 

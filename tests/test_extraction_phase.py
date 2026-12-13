@@ -1595,6 +1595,58 @@ def test_the_report_states_the_person_limitation():
     assert "no PERSON type" in markdown
 
 
+def test_the_prompt_carries_the_self_reference_rule_as_number_seven():
+    system = prompts.system_prompt(VOCABULARY)
+    assert "RULES:" in system
+    for number in range(1, 8):
+        assert "\n" + str(number) + ". " in system
+    assert "7. When the filing refers to itself" in system
+    assert "the Registrant" in system
+    assert "never emit a self-reference phrase" in system
+
+
+def test_the_normalisation_still_resolves_when_the_model_ignores_the_prompt(tmp_path):
+    payload = self_reference_answer([org("the_company", "The Company"),
+                                     org("widget_labs", "Widget Labs")],
+                                    [rel("the_company", "widget_labs")])
+    FakeClient.reset({"gemini": [result(payload)]})
+    runs, trace = run_once(tmp_path, prepared_chunks(1), [spec()])
+    rows = records_lines(tmp_path / "chain-gemini.jsonl")
+    ids = [entity["canonical_id"] for entity in rows[0]["entities"]]
+    assert "the_company" not in ids
+    assert "msft" in ids
+    assert rows[0]["relationships"][0]["source"] == "msft"
+    assert runs[0]["edge"]["self_reference_resolved"] == 1
+
+
+def test_a_cache_entry_from_the_old_prompt_version_is_not_reused(tmp_path):
+    chunk_list = prepared_chunks(1)
+    store = result_cache.FileStore(tmp_path / "cache.jsonl")
+    old_key = "extractionphase:result:" + result_cache.cache_key(
+        chunk_list[0]["text"], "canonical-id-v4", ["gemini-model"])
+    asyncio.run(store.set(old_key, json.dumps({"accepted": True, "empty": False,
+                                               "reasons": [], "entities": [],
+                                               "relationships": []})))
+    FakeClient.reset()
+    runs, trace = run_once(tmp_path, chunk_list, [spec()], store=store)
+    assert len(FakeClient.calls) == 1
+    assert runs[0]["counters"]["reused"] == 0
+    assert runs[0]["counters"]["valid"] == 1
+    new_key = run_step.result_key(chunk_list[0], "gemini-model")
+    assert new_key != old_key
+    assert "canonical-id-v5" in json.dumps({"key": new_key}) or new_key != old_key
+
+
+def test_the_prompt_version_is_v5_and_in_the_cache_key(tmp_path):
+    assert prompts.PROMPT_VERSION == "canonical-id-v5"
+    assert run_step.PROMPT_VERSION == prompts.PROMPT_VERSION
+    chunk_list = prepared_chunks(1)
+    key = run_step.result_key(chunk_list[0], "gemini-model")
+    expected = "extractionphase:result:" + result_cache.cache_key(
+        chunk_list[0]["text"], "canonical-id-v5", ["gemini-model"])
+    assert key == expected
+
+
 def test_the_report_refuses_without_a_run_state(tmp_path, monkeypatch):
     monkeypatch.setattr(report_step, "RUN_STATE_PATH", tmp_path / "absent.json")
     assert report_step.main([]) == 1
