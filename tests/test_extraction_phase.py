@@ -733,6 +733,49 @@ def test_every_provider_gets_the_same_system_prompt_and_schema(tmp_path):
     assert len(schemas) == 1
 
 
+def fake_plan(providers: list):
+    """A backend plan whose provider list is in the order the test chooses."""
+    from app.extraction.backend_config import (BackendPlan, BreakerPlan, ProviderPlan,
+                                               RetryPlan)
+    rows = []
+    for name, model in providers:
+        rows.append(ProviderPlan(provider=name, model=model, max_output_tokens=8192,
+                                 rpm=5, tpm=None, daily_request_cap=100))
+    return BackendPlan(redis_url="x", concurrency=4, result_ttl_seconds=1, lock_ttl_seconds=1,
+                       chunk_count=50, live_authorized=True, allow_paid=False,
+                       providers=rows,
+                       breaker=BreakerPlan(failure_streak_to_open=3, cooldown_seconds=60),
+                       retry=RetryPlan(per_provider_attempts=2, base_seconds=0,
+                                       max_wait_seconds=1))
+
+
+def test_the_default_provider_order_is_gemini_then_openrouter_then_groq():
+    args = extract_step.parse_args([])
+    assert args.providers == "gemini,openrouter,groq"
+    assert args.mode == "chain"
+    plan = fake_plan([("groq", "qwen/qwen3.8-27b"), ("openrouter", "meta/muse-ember-1.1:free"),
+                      ("gemini", "gemini-4-hydrogen")])
+    specs = extract_step.build_specs(plan, args)
+    assert [row["provider"] for row in specs] == ["gemini", "openrouter", "groq"]
+
+
+def test_the_order_flag_still_overrides_the_default():
+    args = extract_step.parse_args(["--providers", "groq,gemini"])
+    plan = fake_plan([("gemini", "gemini-4-hydrogen"), ("groq", "qwen/qwen3.8-27b")])
+    specs = extract_step.build_specs(plan, args)
+    assert [row["provider"] for row in specs] == ["groq", "gemini"]
+
+
+def test_gemini_is_pinned_to_the_flash_lite_model():
+    args = extract_step.parse_args([])
+    plan = fake_plan([("gemini", "gemini-4-hydrogen"), ("openrouter", "meta/muse-ember-1.1:free"),
+                      ("groq", "qwen/qwen3.8-27b")])
+    specs = extract_step.build_specs(plan, args)
+    assert specs[0]["model"] == "gemini-3.5-flash-lite"
+    assert specs[1]["model"] == "meta/muse-ember-1.1:free"
+    assert specs[2]["model"] == "qwen/qwen3.8-27b"
+
+
 def test_extract_refuses_to_call_anything_before_live_authorization(tmp_path, monkeypatch):
     monkeypatch.setattr(extract_step, "CHUNKS_PATH", tmp_path / "chunks.jsonl")
     monkeypatch.setattr(extract_step, "RUN_STATE_PATH", tmp_path / "run_state.json")
