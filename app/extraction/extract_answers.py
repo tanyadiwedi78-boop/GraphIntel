@@ -25,7 +25,8 @@ EDGE_CASES = ("preflight_short", "boilerplate_empty",
               "checkpoint_skipped", "cache_hit", "sliced_text", "sanitised_text",
               "schema_failure", "malformed_json", "empty_but_valid", "evidence_not_verbatim",
               "chunk_id_fixed", "fiscal_year_fixed", "extra_field_stripped",
-              "json_object_switch", "rate_limit_failed", "model_rejected", "breaker_trip",
+              "json_object_switch", "duplicate_record_skipped", "rate_limit_failed",
+              "model_rejected", "breaker_trip",
               "daily_cap", "provider_down", "resumed_run")
 
 BOILERPLATE_MARKERS = ("table of contents", "exhibit index", "power of attorney",

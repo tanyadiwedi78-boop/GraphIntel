@@ -1261,6 +1261,94 @@ def test_no_dump_is_written_without_the_flag(tmp_path):
     assert list(tmp_path.glob("**/*.json")) == []
 
 
+def records_lines(path: Path) -> list:
+    """Every record line in a file, parsed."""
+    if not path.exists():
+        return []
+    rows = []
+    for line in path.read_text(encoding="utf-8").strip().splitlines():
+        if line.strip():
+            rows.append(json.loads(line))
+    return rows
+
+
+def test_two_runs_over_the_same_chunks_write_one_line_per_chunk(tmp_path):
+    """The duplicate bug: a warm cache used to append the same chunk again."""
+    chunks = prepared_chunks(2)
+    store = result_cache.FileStore(tmp_path / "cache.jsonl")
+    FakeClient.reset()
+    run_once(tmp_path, chunks, [spec()], store=store)
+    first = records_lines(tmp_path / "chain-gemini.jsonl")
+    assert len(first) == 2
+    FakeClient.reset()
+    second_runs, trace = run_once(tmp_path, chunks, [spec()], store=store)
+    after = records_lines(tmp_path / "chain-gemini.jsonl")
+    assert len(after) == 2
+    assert [row["metadata"]["chunk_id"] for row in after] == ["chunk-1", "chunk-2"]
+    assert second_runs[0]["counters"]["reused_accepted"] == 2
+
+
+def test_a_chunk_already_in_the_file_is_not_appended_again(tmp_path):
+    chunks = prepared_chunks(2)
+    target = tmp_path / "chain-gemini.jsonl"
+    existing = {"metadata": {"chunk_id": "chunk-1"}, "entities": [], "relationships": []}
+    target.write_text(json.dumps(existing) + "\n", encoding="utf-8")
+    FakeClient.reset()
+    runs, trace = run_once(tmp_path, chunks, [spec()])
+    rows = records_lines(target)
+    ids = [row["metadata"]["chunk_id"] for row in rows]
+    assert ids.count("chunk-1") == 1
+    assert ids.count("chunk-2") == 1
+    assert len(rows) == 2
+
+
+def test_the_duplicate_skip_is_counted(tmp_path):
+    chunks = prepared_chunks(1)
+    target = tmp_path / "chain-gemini.jsonl"
+    target.write_text(json.dumps({"metadata": {"chunk_id": "chunk-1"}, "entities": [],
+                                  "relationships": []}) + "\n", encoding="utf-8")
+    FakeClient.reset()
+    runs, trace = run_once(tmp_path, chunks, [spec()])
+    assert runs[0]["counters"]["valid"] == 1
+
+
+def test_the_cleanup_keeps_the_newest_line_and_drops_the_rest(tmp_path, monkeypatch, capsys):
+    target = tmp_path / "records.jsonl"
+    old = {"metadata": {"chunk_id": "chunk-1"}, "entities": [{"canonical_name": "Old"}],
+           "relationships": []}
+    new = {"metadata": {"chunk_id": "chunk-1"}, "entities": [{"canonical_name": "New"}],
+           "relationships": []}
+    other = {"metadata": {"chunk_id": "chunk-2"}, "entities": [], "relationships": []}
+    with target.open("w", encoding="utf-8") as handle:
+        for row in (old, other, new, old, other, new):
+            handle.write(json.dumps(row) + "\n")
+    monkeypatch.setattr(extract_step, "RECORDS_PATH", target)
+    monkeypatch.setattr(extract_step, "RECORDS_DIR", tmp_path / "records")
+    assert extract_step.main(["--clean-records"]) == 0
+    rows = records_lines(target)
+    assert len(rows) == 2
+    by_id = {}
+    for row in rows:
+        by_id[row["metadata"]["chunk_id"]] = row
+    assert by_id["chunk-1"]["entities"][0]["canonical_name"] == "New"
+    printed = capsys.readouterr().out
+    assert "lines read" in printed
+    assert "6" in printed
+    assert "lines dropped" in printed
+    assert "4" in printed
+
+
+def test_the_cleanup_never_runs_as_part_of_an_extraction(tmp_path, monkeypatch):
+    target = tmp_path / "records.jsonl"
+    row = {"metadata": {"chunk_id": "chunk-1"}, "entities": [], "relationships": []}
+    target.write_text(json.dumps(row) + "\n" + json.dumps(row) + "\n", encoding="utf-8")
+    monkeypatch.setattr(extract_step, "RECORDS_PATH", target)
+    monkeypatch.setattr(extract_step, "RUN_STATE_PATH", tmp_path / "run_state.json")
+    monkeypatch.setattr(extract_step, "CHUNKS_PATH", tmp_path / "absent.jsonl")
+    assert extract_step.main([]) == 2
+    assert len(records_lines(target)) == 2
+
+
 def test_the_report_refuses_without_a_run_state(tmp_path, monkeypatch):
     monkeypatch.setattr(report_step, "RUN_STATE_PATH", tmp_path / "absent.json")
     assert report_step.main([]) == 1

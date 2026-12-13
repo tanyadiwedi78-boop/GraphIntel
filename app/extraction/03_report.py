@@ -69,6 +69,8 @@ EDGE_OUTCOMES = {
     "fiscal_year_fixed": "the answer gave another fiscal year, replaced with the chunk's",
     "extra_field_stripped": "a field outside her structure was removed before writing",
     "json_object_switch": "the provider refused the strict schema mid-run, json_object used",
+    "duplicate_record_skipped": "that chunk already had a line in the records file, so "
+                                "nothing was appended",
     "rate_limit_failed": "refused on every attempt; the chunk was not extracted here",
     "model_rejected": "the provider refused the request outright and was stopped",
     "breaker_trip": "a chunk was skipped because the provider's breaker had tripped",

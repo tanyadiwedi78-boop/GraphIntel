@@ -53,25 +53,47 @@ class Writer:
         self.lock = asyncio.Lock()
         self.trace_path = Path(trace_path)
         self.handles: Dict[str, Any] = {}
+        self.recorded: Dict[str, set] = {}
+        self.written = 0
+        self.duplicates = 0
         self.trace_path.parent.mkdir(parents=True, exist_ok=True)
 
     def handle_for(self, path: Path) -> Any:
-        """The open handle for one output file, opened on first use in append mode."""
+        """The open handle for one output file, opened on first use in append mode.
+
+        The chunk ids already in that file are read once, here, so the duplicate
+        guard costs a set lookup per write rather than a file scan.
+        """
         key = str(path)
         handle = self.handles.get(key)
         if handle is not None:
             return handle
         path.parent.mkdir(parents=True, exist_ok=True)
+        self.recorded[key] = recorded_ids(path)
         handle = path.open("a", encoding="utf-8")
         self.handles[key] = handle
         return handle
 
-    async def write_record(self, path: Path, record: Dict[str, Any]) -> None:
-        """One extraction record, exactly her structure, on its own line."""
+    async def write_record(self, path: Path, record: Dict[str, Any]) -> bool:
+        """One extraction record on its own line, unless that chunk is already there.
+
+        A resumed run must never append a second line for a chunk it recorded
+        yesterday: the checkpoint stops the call, and this stops the append.
+        """
         async with self.lock:
             handle = self.handle_for(Path(path))
+            chunk_id = str((record.get("metadata") or {}).get("chunk_id") or "")
+            known = self.recorded.get(str(path), set())
+            if chunk_id and chunk_id in known:
+                self.duplicates = self.duplicates + 1
+                return False
+            if chunk_id:
+                known.add(chunk_id)
+            self.recorded[str(path)] = known
             handle.write(json.dumps(record, ensure_ascii=False) + "\n")
             handle.flush()
+            self.written = self.written + 1
+            return True
 
     async def write_trace(self, row: Dict[str, Any]) -> None:
         """The per-call facts that do not belong inside the record."""
@@ -229,6 +251,26 @@ async def call_with_retries(run: Dict[str, Any], client: Client, prepared: Dict[
         kind = classify_error(last)
         message = str(last)
     return {"result": None, "kind": kind, "retries": retries, "error": message}
+
+
+def recorded_ids(path: Path) -> set:
+    """The chunk ids already present in a records file, read once when it is opened."""
+    ids = set()
+    if not path.exists():
+        return ids
+    with path.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            chunk_id = str((row.get("metadata") or {}).get("chunk_id") or "")
+            if chunk_id:
+                ids.add(chunk_id)
+    return ids
 
 
 def write_dump(path: str, run: Dict[str, Any], prepared: Dict[str, Any],

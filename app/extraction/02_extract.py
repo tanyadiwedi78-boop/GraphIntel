@@ -31,6 +31,7 @@ import argparse
 import asyncio
 import json
 import sys
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -46,7 +47,7 @@ from app.extraction.extract_prompts import (MAX_ATTEMPTS, MAX_CHUNK_CHARS, MAX_E
                                             TEMPERATURE, load_vocabulary, strict_schema,
                                             system_prompt)
 from app.extraction.extract_run import (PROMPT_VERSION, Writer, build_user_message,
-                                        provider_row, run_provider)
+                                        provider_row, recorded_ids, run_provider)
 
 DATA_DIR = REPO_ROOT / "data" / "extraction_phase"
 CHUNKS_PATH = DATA_DIR / "chunks.jsonl"
@@ -97,6 +98,9 @@ def parse_args(argv: List[str] = None) -> argparse.Namespace:
     parser.add_argument("--no-probe-formats", dest="probe_formats", action="store_false",
                         help="skip the one probe call per provider and use the schema-first "
                              "ladder instead")
+    parser.add_argument("--clean-records", action="store_true",
+                        help="remove duplicate lines from the records files, keeping the newest "
+                             "line per chunk id, then stop; nothing is extracted")
     parser.add_argument("--dump-raw", default="",
                         help="write the raw answer of the first chunk that fails the schema "
                              "to this path, once, so the failure can be read")
@@ -328,6 +332,8 @@ def print_summary(state: Dict[str, Any]) -> None:
 
 def main(argv: List[str] = None) -> int:
     args = parse_args(argv)
+    if args.clean_records:
+        return clean_records()
     try:
         plan = load_backend_config(CONFIG_PATH)
     except BackendConfigError as error:
@@ -359,6 +365,11 @@ def main(argv: List[str] = None) -> int:
     done, pairs = checkpoint_pairs(TRACE_PATH)
     if args.mode == "compare":
         done = set()
+    if args.mode == "chain":
+        # Records are the other half of the checkpoint: a chunk that has a line in the
+        # records file is already done, even if its trace row never landed.
+        for path in record_files():
+            done = done | recorded_ids(path)
     skipped_in_run = 0
     for item in prepared:
         if item["chunk_id"] in done:
@@ -376,7 +387,8 @@ def main(argv: List[str] = None) -> int:
                      "global_sem": asyncio.Semaphore(max(1, args.concurrency))}
     writer = Writer(TRACE_PATH)
     store = result_cache.FileStore(CACHE_PATH)
-    run_id = "run-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    run_id = ("run-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-"
+              + uuid.uuid4().hex[:6])
     edge = empty_edges()
     rows = []
     for spec in specs:
@@ -407,7 +419,8 @@ def main(argv: List[str] = None) -> int:
                   + " written to " + str(args.dump_raw))
         else:
             print("--dump-raw was set but no answer failed the schema, so nothing was written.")
-    written = accepted_records(TRACE_PATH, run_id)
+    written = writer.written
+    edge["duplicate_record_skipped"] = writer.duplicates
     state = summarise(rows, args.mode, prepared_total, prep_counts, edge, prepared, done,
                       written, resumed, args.limit, skipped_in_run)
     state["run_id"] = run_id
@@ -431,20 +444,59 @@ def main(argv: List[str] = None) -> int:
     return 0
 
 
-def accepted_records(path: Path, run_id: str) -> int:
-    """How many records this run wrote, counted from the trace it wrote them from."""
-    if not path.exists():
-        return 0
-    total = 0
-    with path.open("r", encoding="utf-8") as handle:
-        for line in handle:
-            line = line.strip()
-            if not line:
-                continue
+def clean_records() -> int:
+    """Keep the newest line per chunk id in every records file, and say what was removed.
+
+    This never runs as part of an extraction: it is a deliberate flag, because
+    deleting a line from her results file is her decision, not a side effect.
+    """
+    targets = [RECORDS_PATH]
+    if RECORDS_DIR.exists():
+        for item in sorted(RECORDS_DIR.glob("*.jsonl")):
+            targets.append(item)
+    cleaned = 0
+    for path in targets:
+        if not path.exists():
+            continue
+        lines = []
+        with path.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                if line.strip():
+                    lines.append(line.rstrip("\n"))
+        newest: Dict[str, str] = {}
+        order: List[str] = []
+        for line in lines:
             row = json.loads(line)
-            if row.get("run_id") == run_id and row.get("accepted"):
-                total = total + 1
-    return total
+            chunk_id = str((row.get("metadata") or {}).get("chunk_id") or "")
+            if chunk_id not in newest:
+                order.append(chunk_id)
+            newest[chunk_id] = line
+        kept = []
+        for chunk_id in order:
+            kept.append(newest[chunk_id])
+        temp = path.with_name(path.name + ".tmp")
+        temp.write_text("".join(line + "\n" for line in kept), encoding="utf-8")
+        temp.replace(path)
+        dropped = len(lines) - len(kept)
+        print("Records cleanup: " + shown_path(path))
+        print("  " + "lines read".ljust(18) + str(len(lines)))
+        print("  " + "chunks kept".ljust(18) + str(len(kept)))
+        print("  " + "lines dropped".ljust(18) + str(dropped))
+        print("  " + "written".ljust(18) + str(len(kept))
+              + " lines, the newest line kept for each chunk id")
+        cleaned = cleaned + 1
+    if cleaned == 0:
+        print("No records file to clean at " + shown_path(RECORDS_PATH) + ".")
+    return 0
+
+
+def record_files() -> List[Path]:
+    """Every records file this phase writes to."""
+    paths = [RECORDS_PATH]
+    if RECORDS_DIR.exists():
+        for item in sorted(RECORDS_DIR.glob("*.jsonl")):
+            paths.append(item)
+    return paths
 
 
 def count_lines(path: Path) -> int:
