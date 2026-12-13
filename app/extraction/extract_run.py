@@ -236,7 +236,7 @@ async def write_empty(run: Dict[str, Any], prepared: Dict[str, Any], run_id: str
     """An empty record for a boilerplate chunk: correct, and it costs no request."""
     judged = {"accepted": True, "empty": True, "reasons": [], "entities": [],
               "relationships": []}
-    run["counters"]["valid"] = run["counters"]["valid"] + 1
+    run["counters"]["boilerplate_records"] = run["counters"]["boilerplate_records"] + 1
     run["counters"]["empty"] = run["counters"]["empty"] + 1
     run["edge"]["empty_but_valid"] = run["edge"]["empty_but_valid"] + 1
     key = result_key(prepared, settings["model"])
@@ -278,14 +278,16 @@ async def run_chunk(run: Dict[str, Any], client: Client, prepared: Dict[str, Any
                   "entities": list(cached.get("entities") or []),
                   "relationships": list(cached.get("relationships") or [])}
         if judged["accepted"]:
-            counters["valid"] = counters["valid"] + 1
+            counters["reused_accepted"] = counters["reused_accepted"] + 1
             counters["entities_total"] = counters["entities_total"] + len(judged["entities"])
             counters["relationships_total"] = counters["relationships_total"] + len(
                 judged["relationships"])
             await settings["writer"].write_record(settings["record_path"],
                                                   record_for(prepared, judged))
         else:
-            counters["schema_errors"] = counters["schema_errors"] + 1
+            # A stored refusal is a reused answer, not a call: counting it as a schema
+            # error would blame this provider for a request it never sent.
+            counters["reused_rejected"] = counters["reused_rejected"] + 1
         await settings["writer"].write_trace(trace_row(run["spec"], prepared, run_id, key,
                                                        settings, judged, None, None, "cache"))
         if judged["accepted"]:
@@ -406,6 +408,11 @@ def provider_row(run: Dict[str, Any]) -> Dict[str, Any]:
             "generation_seconds": round(counters["generation_seconds"], 3),
             "examples": dict(counters["examples"]),
             "attempted": attempted, "reused": counters["reused"], "valid": counters["valid"],
+            "reused_accepted": counters["reused_accepted"],
+            "reused_rejected": counters["reused_rejected"],
+            "boilerplate_records": counters["boilerplate_records"],
+            "records": counters["valid"] + counters["reused_accepted"]
+                       + counters["boilerplate_records"],
             "schema_errors": counters["schema_errors"], "empty": counters["empty"],
             "failed": counters["failed"], "refusals": counters["refusals"],
             "retries": counters["retried"], "waited_seconds": round(counters["waited_seconds"], 2),

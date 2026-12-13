@@ -385,7 +385,8 @@ def test_boilerplate_is_marked_for_an_empty_record_and_no_call(tmp_path):
     assert counts["boilerplate_empty"] == 1
     runs, trace = run_once(tmp_path, [item], [spec()])
     assert FakeClient.calls == []
-    assert runs[0]["counters"]["valid"] == 1
+    assert runs[0]["counters"]["boilerplate_records"] == 1
+    assert runs[0]["counters"]["valid"] == 0
     lines = (tmp_path / "chain-gemini.jsonl").read_text(encoding="utf-8").strip().splitlines()
     assert len(lines) == 1
     record = json.loads(lines[0])
@@ -1035,6 +1036,91 @@ def test_a_probe_that_cannot_settle_it_leaves_the_ladder_on(tmp_path):
     run = runs[0]
     assert run["probe"].startswith("ladder")
     assert run["counters"]["valid"] == 2
+
+
+def test_a_stored_refusal_is_not_a_schema_error_on_this_provider(tmp_path):
+    """Her bug: a cache hit was counted as a schema failure for a provider that never called."""
+    chunk_list = prepared_chunks(1)
+    store = result_cache.FileStore(tmp_path / "cache.jsonl")
+    FakeClient.reset({"gemini": [result("not json")]})
+    first, trace = run_once(tmp_path, chunk_list, [spec()], store=store)
+    assert first[0]["counters"]["schema_errors"] == 1
+    FakeClient.reset()
+    second, trace = run_once(tmp_path, chunk_list, [spec()], store=store)
+    run = second[0]
+    assert FakeClient.calls == []
+    assert run["counters"]["attempted"] == 0
+    assert run["counters"]["schema_errors"] == 0
+    assert run["counters"]["reused_rejected"] == 1
+    assert run["counters"]["valid"] == 0
+
+
+def test_a_reused_answer_is_counted_as_reused_not_as_valid(tmp_path):
+    chunk_list = prepared_chunks(1)
+    store = result_cache.FileStore(tmp_path / "cache.jsonl")
+    FakeClient.reset()
+    run_once(tmp_path, chunk_list, [spec()], store=store)
+    FakeClient.reset()
+    second, trace = run_once(tmp_path, chunk_list, [spec()], store=store)
+    run = second[0]
+    assert run["counters"]["attempted"] == 0
+    assert run["counters"]["valid"] == 0
+    assert run["counters"]["reused_accepted"] == 1
+    row = run_step.provider_row(run)
+    assert row["records"] == 1
+
+
+def test_the_reconciliation_line_closes_for_a_pilot_run(tmp_path):
+    """Three chunks already recorded, one recorded now, one never: five in the run."""
+    FakeClient.reset()
+    chunks = prepared_chunks(5)
+    trace = tmp_path / "trace.jsonl"
+    with trace.open("w", encoding="utf-8") as handle:
+        for number in (1, 2, 3):
+            handle.write(json.dumps({"chunk_id": "chunk-" + str(number),
+                                     "provider": "gemini", "accepted": True}) + "\n")
+    done, pairs = extract_step.checkpoint_pairs(trace)
+    remaining = []
+    for item in chunks:
+        if item["chunk_id"] not in done:
+            remaining.append(item)
+    FakeClient.reset({"gemini": [result("not json")]})
+    runs, trace_path = run_once(tmp_path, remaining, [spec(concurrency=1)])
+    rows = [run_step.provider_row(run) for run in runs]
+    state = extract_step.summarise(rows, "chain", len(chunks), {"rows_read": 5,
+                                                                "preflight_short": 0,
+                                                                "checkpoint_skipped": 3},
+                                   {}, chunks, done, 0, False, 0)
+    check = state["reconciliation"]
+    assert check["skipped_checkpoint"] == 3
+    assert check["never_extracted"] == 2
+    assert check["records_written"] == 0
+    assert check["sum"] == check["in_run"] == 5
+    assert check["ok"] is True
+
+
+def test_the_reconciliation_reports_a_difference_when_one_exists():
+    check = extract_step.reconcile({"for_this_run": 5, "skipped_checkpoint": 3,
+                                    "records_written": 1, "never_extracted": 0})
+    assert check["ok"] is False
+    assert check["difference"] == -1
+
+
+def test_a_provider_with_no_calls_has_no_schema_errors(tmp_path):
+    FakeClient.reset({"gemini": [CallFailure("http_failure", 402, None, message="payment")]})
+    runs, trace = run_once(tmp_path, prepared_chunks(3), [spec("gemini", concurrency=1),
+                                                          spec("groq", concurrency=1)])
+    assert runs[0]["counters"]["schema_errors"] == 0
+    assert runs[1]["counters"]["schema_errors"] == 0
+    for row in runs:
+        assert row_step_schema_ok(run_step.provider_row(row))
+
+
+def row_step_schema_ok(row: dict) -> bool:
+    """A row with no attempts must show no schema error and no valid answer."""
+    if row["attempted"] != 0:
+        return True
+    return row["schema_errors"] == 0 and row["valid"] == 0
 
 
 def test_the_report_refuses_without_a_run_state(tmp_path, monkeypatch):

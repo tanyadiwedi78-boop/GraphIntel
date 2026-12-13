@@ -412,6 +412,7 @@ def new_run(spec: Dict[str, Any]) -> Dict[str, Any]:
                 "wall_seconds": 0.0, "by_reason": {}, "by_kind": {}, "latencies": [],
                 "breaker_trips": 0, "json_object_switches": 0, "skipped_checkpoint": 0,
                 "json_parsed": 0, "entities_total": 0, "relationships_total": 0,
+                "reused_accepted": 0, "reused_rejected": 0, "boilerplate_records": 0,
                 "generation_seconds": 0.0, "probe_requests": 0, "examples": {}}
     return {"spec": spec, "counters": counters, "edge": empty_edges(), "slowdown": 1.0,
             "breaker": "", "status": "ran", "records": 0, "requests": 0, "latencies": [],

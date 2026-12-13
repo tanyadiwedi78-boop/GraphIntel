@@ -238,11 +238,29 @@ def summarise(rows: List[Dict[str, Any]], mode: str, prepared_total: int,
                        "limit": limit,
                        "dropped_short": prep_counts.get("preflight_short", 0),
                        "dropped_other": 0,
+                       "skipped_checkpoint": prep_counts.get("checkpoint_skipped", 0),
                        "records_written": records_written,
                        "never_extracted": never,
                        "by_provider": by_provider},
+            "reconciliation": reconcile({"for_this_run": len(prepared),
+                                         "skipped_checkpoint":
+                                             prep_counts.get("checkpoint_skipped", 0),
+                                         "records_written": records_written,
+                                         "never_extracted": never}),
             "preflight": prep_counts, "providers": rows, "edge_cases": edge,
             "resumed": resumed}
+
+
+def reconcile(chunks: Dict[str, int]) -> Dict[str, Any]:
+    """Every chunk in the run in exactly one terminal bucket, and whether they add up."""
+    total = (chunks["skipped_checkpoint"] + chunks["records_written"]
+             + chunks["never_extracted"])
+    return {"skipped_checkpoint": chunks["skipped_checkpoint"],
+            "records_written": chunks["records_written"],
+            "never_extracted": chunks["never_extracted"],
+            "sum": total, "in_run": chunks["for_this_run"],
+            "ok": total == chunks["for_this_run"],
+            "difference": total - chunks["for_this_run"]}
 
 
 def print_summary(state: Dict[str, Any]) -> None:
@@ -263,6 +281,15 @@ def print_summary(state: Dict[str, Any]) -> None:
           + "   (counted inside prepared)")
     print("  " + "records written".ljust(40) + str(chunks["records_written"]))
     print("  " + "chunks never extracted".ljust(40) + str(chunks["never_extracted"]))
+    print("  " + "already recorded, skipped".ljust(40) + str(chunks["skipped_checkpoint"]))
+    check = state["reconciliation"]
+    line = ("  " + str(check["skipped_checkpoint"]) + " skipped + "
+            + str(check["records_written"]) + " recorded + "
+            + str(check["never_extracted"]) + " never = " + str(check["sum"])
+            + " of " + str(check["in_run"]) + " in this run")
+    print("  " + "reconciliation".ljust(40) + line)
+    if not check["ok"]:
+        print("    DOES NOT CLOSE: off by " + str(check["difference"]))
     print("")
     print("  " + "provider".ljust(12) + "attempted".rjust(10) + "valid".rjust(8)
           + "schema".rjust(8) + "failed".rjust(8) + "retries".rjust(9)

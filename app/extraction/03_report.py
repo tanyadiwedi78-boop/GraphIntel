@@ -47,7 +47,8 @@ REPORT_JSON = REPORTS_DIR / "report.json"
 REPORT_MARKDOWN = REPORTS_DIR / "report.md"
 
 PROVIDER_COLUMNS = ("provider", "model", "format", "status", "attempted", "valid",
-                    "json_parsed", "schema_errors", "empty", "failed", "refusals", "retries",
+                    "reused", "records", "json_parsed", "schema_errors", "empty", "failed",
+                    "refusals", "retries",
                     "breaker_trips", "requests", "input_tokens", "output_tokens",
                     "latency_p50", "latency_p95", "latency_mean", "tokens_per_second",
                     "entities_per_chunk", "relationships_per_chunk", "valid_json_percent",
@@ -215,6 +216,7 @@ def build_report(state: Dict[str, Any]) -> Dict[str, Any]:
             "run_id": state.get("run_id"), "mode": state.get("mode"),
             "lead": lead_numbers(state), "providers": providers,
             "settings": state.get("settings") or {},
+            "reconciliation": state.get("reconciliation") or {},
             "preflight": [{"rule": name, "count": preflight.get(name, 0),
                            "outcome": EDGE_OUTCOMES.get(name, "")}
                           for name in ("preflight_short", "boilerplate_empty", "sliced_text",
@@ -431,6 +433,19 @@ def markdown_report(report: Dict[str, Any]) -> str:
     for row in report["providers"]:
         lines.append("| " + " | ".join(cell(row.get(name)) for name in PROVIDER_COLUMNS) + " |")
     lines.append("")
+    check = report.get("reconciliation") or {}
+    if check:
+        lines.append("## Where every chunk in the run ended")
+        lines.append("")
+        lines.append("| bucket | chunks |")
+        lines.append("| --- | --- |")
+        lines.append("| already recorded, skipped | " + str(check.get("skipped_checkpoint")) + " |")
+        lines.append("| records written this run | " + str(check.get("records_written")) + " |")
+        lines.append("| never extracted | " + str(check.get("never_extracted")) + " |")
+        lines.append("| sum | " + str(check.get("sum")) + " of " + str(check.get("in_run"))
+                     + " in this run (" + ("closes" if check.get("ok") else "DOES NOT CLOSE")
+                     + ") |")
+        lines.append("")
     lines.append("## Schema failures, with an example each")
     lines.append("")
     if report["schema_failures"]:
@@ -508,6 +523,16 @@ def print_report(report: Dict[str, Any], show: int) -> None:
     print("  " + "rate-limit failures".ljust(40) + str(lead["rate_limit_failures"]))
     print("  " + "retries".ljust(40) + str(lead["retries"]))
     print("  " + "breaker trips".ljust(40) + str(lead["breaker_trips"]))
+    check = report.get("reconciliation") or {}
+    if check:
+        print("  " + "chunks in this run".ljust(40) + str(check.get("in_run")))
+        print("  " + "  already recorded, skipped".ljust(40)
+              + str(check.get("skipped_checkpoint")))
+        print("  " + "  records written this run".ljust(40)
+              + str(check.get("records_written")))
+        print("  " + "  never extracted".ljust(40) + str(check.get("never_extracted")))
+        verdict = "closes" if check.get("ok") else ("off by " + str(check.get("difference")))
+        print("  " + "  reconciliation".ljust(40) + verdict)
     print("")
     print("  " + "provider".ljust(12) + "format".rjust(12) + "attempted".rjust(10)
           + "valid".rjust(7) + "json".rjust(7) + "schema".rjust(8) + "failed".rjust(8)
@@ -558,7 +583,8 @@ def main(argv: List[str] = None) -> int:
     for row in report["providers"]:
         row["tokens_per_second"] = tokens_per_second(row["output_tokens"] or 0,
                                                      float(row.get("generation_seconds") or 0))
-        row["entities_per_chunk"] = ratio(row.get("entities_total", 0), row["valid"])
+        records = row.get("records", row["valid"])
+        row["entities_per_chunk"] = ratio(row.get("entities_total", 0), records)
         row["relationships_per_chunk"] = ratio(row.get("relationships_total", 0), row["valid"])
         row["valid_json_percent"] = percent(row.get("json_parsed", 0), row["attempted"])
         row["schema_valid_percent"] = percent(row["valid"], row["attempted"])
