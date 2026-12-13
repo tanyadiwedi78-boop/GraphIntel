@@ -21,7 +21,8 @@ from app.extraction.extract_prompts import (MAX_ENTITIES, MAX_RELATIONSHIPS, MAX
                                             MIN_WORDS, entity_types, relationship_types)
 from app.extraction.providers import CallFailure
 
-EDGE_CASES = ("preflight_short", "boilerplate_empty",
+EDGE_CASES = ("preflight_short", "boilerplate_empty", "boilerplate_cover_page",
+              "boilerplate_furniture",
               "checkpoint_skipped", "cache_hit", "sliced_text", "sanitised_text",
               "schema_failure", "malformed_json", "empty_but_valid", "evidence_not_verbatim",
               "chunk_id_fixed", "fiscal_year_fixed", "extra_field_stripped",
@@ -33,6 +34,16 @@ BOILERPLATE_MARKERS = ("table of contents", "exhibit index", "power of attorney"
                        "signature page", "this page intentionally left blank")
 BOILERPLATE_MAX_WORDS = 60
 BOILERPLATE_MIN_DISTINCT = 8
+# An 8-K cover page: the registrant, the Commission, the form and the check boxes.
+# Gated on length and on several markers together, so Item text that merely names
+# the registrant is never caught.
+COVER_MARKERS = ("commission file number", "securities and exchange commission",
+                 "registrant", "form 8-k", "date of report", "title of each class",
+                 "trading symbol", "state or other jurisdiction of incorporation",
+                 "irs employer identification", "written communications pursuant",
+                 "pre-commencement communications", "soliciting material")
+COVER_MIN_MARKERS = 3
+COVER_MAX_WORDS = 200
 SLUG_STRIP = re.compile(r"[^a-z0-9]+")
 MAX_REASON_CHARS = 90
 MAX_SLOWDOWN = 8.0
@@ -76,7 +87,19 @@ def preflight(text: str) -> Dict[str, Any]:
     return {"ok": True, "reason": ""}
 
 
-def is_boilerplate(text: str) -> bool:
+def is_cover_page(text: str) -> bool:
+    """True for a filing cover page: short, and carrying several cover markers at once."""
+    if word_count(text) > COVER_MAX_WORDS:
+        return False
+    lowered = text.lower()
+    found = 0
+    for marker in COVER_MARKERS:
+        if marker in lowered:
+            found = found + 1
+    return found >= COVER_MIN_MARKERS
+
+
+def is_furniture(text: str) -> bool:
     """True for page furniture: a marker with little else, or almost no vocabulary at all.
 
     The vocabulary floor is deliberately low. A real 35-word chunk can hold only
@@ -92,6 +115,24 @@ def is_boilerplate(text: str) -> bool:
         if token not in BOILERPLATE_MARKERS:
             distinct.add(token)
     return len(distinct) < BOILERPLATE_MIN_DISTINCT
+
+
+def boilerplate_rule(text: str) -> str:
+    """Which boilerplate rule this chunk falls under, or an empty string when it is real text.
+
+    A cover page names the registrant and the Commission and nothing else, so it can
+    never produce a relationship; it is caught by its own markers and its length.
+    """
+    if is_cover_page(text):
+        return "cover_page"
+    if is_furniture(text):
+        return "furniture"
+    return ""
+
+
+def is_boilerplate(text: str) -> bool:
+    """True when either boilerplate rule claims the chunk."""
+    return boilerplate_rule(text) != ""
 
 
 def fiscal_year_of(chunk: Dict[str, Any]) -> Optional[int]:

@@ -41,7 +41,8 @@ sys.path.insert(0, str(REPO_ROOT))
 
 from app.extraction import result_cache
 from app.extraction.backend_config import BackendConfigError, load_backend_config
-from app.extraction.extract_answers import empty_edges, is_boilerplate, metadata_block, preflight, sanitise, slice_text
+from app.extraction.extract_answers import (boilerplate_rule, empty_edges, metadata_block,
+                                            preflight, sanitise, slice_text)
 from app.extraction.extract_prompts import (MAX_ATTEMPTS, MAX_CHUNK_CHARS, MAX_ENTITIES,
                                             MAX_OUTPUT_TOKENS, MAX_RELATIONSHIPS, MIN_WORDS,
                                             TEMPERATURE, load_vocabulary, strict_schema,
@@ -165,9 +166,12 @@ def prepare_chunk(chunk: dict, counts: Dict[str, int]) -> Optional[Dict[str, Any
     if not checked["ok"]:
         counts[checked["reason"]] = counts[checked["reason"]] + 1
         return None
-    empty = is_boilerplate(text)
+    rule = boilerplate_rule(text)
+    empty = rule != ""
     if empty:
         counts["boilerplate_empty"] = counts["boilerplate_empty"] + 1
+        name = "boilerplate_" + rule
+        counts[name] = counts.get(name, 0) + 1
     prepared = {"chunk": chunk, "chunk_id": str(chunk.get("chunk_id") or ""), "text": text,
                 "metadata": metadata_block(chunk), "empty": empty}
     return prepared
@@ -181,7 +185,8 @@ def prepare_chunks(chunks: List[dict]) -> Tuple[List[Dict[str, Any]], Dict[str, 
     record without a call, and it is counted inside prepared.
     """
     counts = {"rows_read": len(chunks), "preflight_short": 0, "sliced_text": 0,
-              "sanitised_text": 0, "boilerplate_empty": 0, "kept": 0}
+              "sanitised_text": 0, "boilerplate_empty": 0, "boilerplate_cover_page": 0,
+              "boilerplate_furniture": 0, "kept": 0}
     prepared = []
     for chunk in chunks:
         item = prepare_chunk(chunk, counts)
@@ -237,7 +242,8 @@ def summarise(rows: List[Dict[str, Any]], mode: str, prepared_total: int,
     for item in prepared:
         if item["chunk_id"] not in done:
             never = never + 1
-    for name in ("preflight_short", "boilerplate_empty", "sliced_text", "sanitised_text"):
+    for name in ("preflight_short", "boilerplate_empty", "boilerplate_cover_page",
+                 "boilerplate_furniture", "sliced_text", "sanitised_text"):
         edge[name] = prep_counts.get(name, 0)
     return {"step": "02_extract", "built_at": datetime.now(timezone.utc).isoformat(),
             "mode": mode,
@@ -287,6 +293,10 @@ def print_summary(state: Dict[str, Any]) -> None:
               + "   (this run used " + str(chunks["for_this_run"]) + ")")
     print("  " + "boilerplate, no call".ljust(40) + str(state["preflight"]["boilerplate_empty"])
           + "   (counted inside prepared)")
+    print("  " + "  cover page rule".ljust(40)
+          + str(state["preflight"].get("boilerplate_cover_page", 0)))
+    print("  " + "  furniture rule".ljust(40)
+          + str(state["preflight"].get("boilerplate_furniture", 0)))
     print("  " + "records written".ljust(40) + str(chunks["records_written"]))
     print("  " + "chunks never extracted".ljust(40) + str(chunks["never_extracted"]))
     print("  " + "already recorded, skipped".ljust(40) + str(chunks["skipped_checkpoint"]))

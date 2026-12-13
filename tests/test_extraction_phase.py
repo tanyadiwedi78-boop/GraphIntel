@@ -1395,6 +1395,98 @@ def test_the_export_can_be_switched_off(tmp_path, monkeypatch):
     assert not (tmp_path / "records.json").exists()
 
 
+COVER_PAGE = ("UNITED STATES SECURITIES AND EXCHANGE COMMISSION Washington, D.C. 20549 "
+              "FORM 8-K CURRENT REPORT Pursuant to Section 13 or 15(d) of the Securities "
+              "Exchange Act of 1934 Date of Report: January 15, 2026 Apple Inc. "
+              "(Exact name of registrant as specified in its charter) California 94-2404110 "
+              "(State or other jurisdiction of incorporation) Commission File Number: "
+              "001-36743 One Apple Park Way, Cupertino, California 95014 "
+              "Securities registered pursuant to Section 12(b) of the Act: Title of each "
+              "class Common Stock Trading Symbol AAPL")
+
+
+def test_a_filing_cover_page_is_caught_by_its_own_rule():
+    assert answers.boilerplate_rule(COVER_PAGE) == "cover_page"
+    counts = {"preflight_short": 0, "sliced_text": 0, "sanitised_text": 0,
+              "boilerplate_empty": 0, "boilerplate_cover_page": 0,
+              "boilerplate_furniture": 0}
+    item = extract_step.prepare_chunk(chunk("c1", text=COVER_PAGE), counts)
+    assert item is not None
+    assert item["empty"] is True
+    assert counts["boilerplate_cover_page"] == 1
+    assert counts["boilerplate_empty"] == 1
+
+
+def test_item_text_that_names_the_registrant_is_not_a_cover_page():
+    text = ("Apple Inc. today announced results for its fiscal first quarter. " + body_text()
+            + " Apple Inc. reported revenue growth in every geographic segment, and the "
+              "registrant said demand for services reached a record. " * 3)
+    assert answers.boilerplate_rule(text) == ""
+
+
+def test_a_long_chunk_with_cover_markers_is_not_caught():
+    text = COVER_PAGE + " " + body_text() + " " + body_text() + " " + body_text()
+    assert answers.boilerplate_rule(text) != "cover_page"
+
+
+def test_the_two_boilerplate_rules_are_counted_apart():
+    furniture = ("Table of Contents. " + "Part " * 40
+                 + "Exhibit 31.1 signature page follows this page intentionally.")
+    counts = {"preflight_short": 0, "sliced_text": 0, "sanitised_text": 0,
+              "boilerplate_empty": 0, "boilerplate_cover_page": 0,
+              "boilerplate_furniture": 0}
+    extract_step.prepare_chunk(chunk("c1", text=furniture), counts)
+    extract_step.prepare_chunk(chunk("c2", text=COVER_PAGE), counts)
+    assert counts["boilerplate_furniture"] == 1
+    assert counts["boilerplate_cover_page"] == 1
+    assert counts["boilerplate_empty"] == 2
+
+
+def test_relationship_yield_counts_zero_relationship_records_by_ticker_and_form():
+    records = [
+        {"metadata": {"chunk_id": "c1", "company_ticker": "AAPL", "filing_type": "8-K"},
+         "entities": [], "relationships": []},
+        {"metadata": {"chunk_id": "c2", "company_ticker": "AAPL", "filing_type": "10-K"},
+         "entities": [], "relationships": [{"type": "OWNS"}, {"type": "FACES"}]},
+        {"metadata": {"chunk_id": "c3", "company_ticker": "MSFT", "filing_type": "10-K"},
+         "entities": [], "relationships": []},
+    ]
+    block = report_step.yield_block(records)
+    assert block["records"] == 3
+    assert block["relationships"] == 2
+    assert block["per_record"] == 0.6667
+    assert block["zero_records"] == 2
+    assert block["zero_share"] == 0.6667
+    assert block["by_ticker"]["AAPL"]["records"] == 2
+    assert block["by_ticker"]["AAPL"]["per_record"] == 1.0
+    assert block["by_filing"]["8-K"]["zero"] == 1
+    assert block["by_filing"]["10-K"]["relationships"] == 2
+
+
+def test_the_report_prints_relationship_yield(tmp_path, monkeypatch, capsys):
+    state = report_state([provider_row()])
+    state_path = tmp_path / "run_state.json"
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    records_path = tmp_path / "records.jsonl"
+    record = {"metadata": {"chunk_id": "c1", "company_ticker": "AAPL", "filing_type": "8-K"},
+              "entities": [], "relationships": []}
+    records_path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+    monkeypatch.setattr(report_step, "RUN_STATE_PATH", state_path)
+    monkeypatch.setattr(report_step, "RECORDS_PATH", records_path)
+    monkeypatch.setattr(report_step, "RECORDS_DIR", tmp_path / "records")
+    monkeypatch.setattr(report_step, "TRACE_PATH", tmp_path / "trace.jsonl")
+    monkeypatch.setattr(report_step, "REPORTS_DIR", tmp_path / "reports")
+    monkeypatch.setattr(report_step, "REPORT_JSON", tmp_path / "reports" / "report.json")
+    monkeypatch.setattr(report_step, "REPORT_MARKDOWN", tmp_path / "reports" / "report.md")
+    assert report_step.main([]) == 0
+    printed = capsys.readouterr().out
+    assert "relationship yield" in printed
+    assert "records with zero relationships" in printed
+    markdown = (tmp_path / "reports" / "report.md").read_text(encoding="utf-8")
+    assert "## Relationship yield" in markdown
+    assert "| ticker AAPL |" in markdown
+
+
 def test_the_report_refuses_without_a_run_state(tmp_path, monkeypatch):
     monkeypatch.setattr(report_step, "RUN_STATE_PATH", tmp_path / "absent.json")
     assert report_step.main([]) == 1

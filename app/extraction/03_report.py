@@ -57,6 +57,8 @@ PROVIDER_COLUMNS = ("provider", "model", "format", "status", "attempted", "valid
 EDGE_OUTCOMES = {
     "preflight_short": "dropped before any call: under 20 words",
     "boilerplate_empty": "answered with an empty record and no call",
+    "boilerplate_cover_page": "a filing cover page: registrant, Commission and form only",
+    "boilerplate_furniture": "page furniture: a contents or signature page, or almost no words",
     "checkpoint_skipped": "already recorded by an earlier run, so no task was spawned",
     "cache_hit": "the stored answer was reused and the chunk was not sent again",
     "sliced_text": "cut to 3,500 characters before the call",
@@ -280,6 +282,60 @@ def load_records() -> List[Dict[str, Any]]:
     return records
 
 
+def empty_bucket() -> Dict[str, Any]:
+    """A counter for one ticker or one filing type."""
+    return {"records": 0, "relationships": 0, "zero": 0}
+
+
+def add_to_bucket(bucket: Dict[str, Any], relationships: int) -> None:
+    """One more record in this bucket."""
+    bucket["records"] = bucket["records"] + 1
+    bucket["relationships"] = bucket["relationships"] + relationships
+    if relationships == 0:
+        bucket["zero"] = bucket["zero"] + 1
+
+
+def finish_bucket(bucket: Dict[str, Any]) -> Dict[str, Any]:
+    """The shares for one bucket, with None where the denominator is zero."""
+    return {"records": bucket["records"], "relationships": bucket["relationships"],
+            "per_record": ratio(bucket["relationships"], bucket["records"]),
+            "zero": bucket["zero"], "zero_share": ratio(bucket["zero"], bucket["records"])}
+
+
+def yield_block(records: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Relationships per extracted chunk, and the share of records with none.
+
+    A corpus of cover pages gives a thin graph whatever the model does, so this is
+    the number to look at before scaling, and it is split by ticker and by form.
+    """
+    total = 0
+    relationships = 0
+    zero = 0
+    tickers: Dict[str, Dict[str, Any]] = {}
+    filings: Dict[str, Dict[str, Any]] = {}
+    for record in records:
+        meta = record.get("metadata") or {}
+        count = len(record.get("relationships") or [])
+        total = total + 1
+        relationships = relationships + count
+        if count == 0:
+            zero = zero + 1
+        ticker = str(meta.get("company_ticker") or "unknown")
+        filing = str(meta.get("filing_type") or "unknown")
+        add_to_bucket(tickers.setdefault(ticker, empty_bucket()), count)
+        add_to_bucket(filings.setdefault(filing, empty_bucket()), count)
+    by_ticker = {}
+    for name in sorted(tickers):
+        by_ticker[name] = finish_bucket(tickers[name])
+    by_filing = {}
+    for name in sorted(filings):
+        by_filing[name] = finish_bucket(filings[name])
+    return {"records": total, "relationships": relationships,
+            "per_record": ratio(relationships, total),
+            "zero_records": zero, "zero_share": ratio(zero, total),
+            "by_ticker": by_ticker, "by_filing": by_filing}
+
+
 def predicted_sets(record: Dict[str, Any]) -> Dict[str, Any]:
     """The entity names and the relationship triples a record asserts, normalised."""
     names: Dict[str, str] = {}
@@ -466,6 +522,31 @@ def markdown_report(report: Dict[str, Any]) -> str:
     for row in report["preflight"]:
         lines.append("| " + row["rule"] + " | " + str(row["count"]) + " | " + row["outcome"] + " |")
     lines.append("")
+    yields = report.get("yield") or {}
+    if yields:
+        lines.append("## Relationship yield")
+        lines.append("")
+        lines.append("| number | value |")
+        lines.append("| --- | --- |")
+        lines.append("| records | " + str(yields["records"]) + " |")
+        lines.append("| relationships | " + str(yields["relationships"]) + " |")
+        lines.append("| relationships per record | " + cell(yields["per_record"]) + " |")
+        lines.append("| records with zero relationships | " + str(yields["zero_records"])
+                     + " |")
+        lines.append("| share of records with zero relationships | "
+                     + cell(yields["zero_share"]) + " |")
+        lines.append("")
+        lines.append("| group | records | relationships | per record | zero relationships |")
+        lines.append("| --- | --- | --- | --- | --- |")
+        for name, bucket in yields["by_ticker"].items():
+            lines.append("| ticker " + name + " | " + str(bucket["records"]) + " | "
+                         + str(bucket["relationships"]) + " | " + cell(bucket["per_record"])
+                         + " | " + str(bucket["zero"]) + " |")
+        for name, bucket in yields["by_filing"].items():
+            lines.append("| form " + name + " | " + str(bucket["records"]) + " | "
+                         + str(bucket["relationships"]) + " | " + cell(bucket["per_record"])
+                         + " | " + str(bucket["zero"]) + " |")
+        lines.append("")
     accuracy = report.get("accuracy") or {"measured": False,
                                           "note": "P/R/F1 not measured, no labelled set"}
     lines.append("## Accuracy")
@@ -555,6 +636,24 @@ def print_report(report: Dict[str, Any], show: int) -> None:
               + row["reason"])
         if row["example"]:
             print("        example: " + row["example"])
+    yields = report.get("yield") or {}
+    if yields:
+        print("  relationship yield")
+        print("    " + "records".ljust(32) + str(yields["records"]))
+        print("    " + "relationships".ljust(32) + str(yields["relationships"]))
+        print("    " + "relationships per record".ljust(32) + cell(yields["per_record"]))
+        print("    " + "records with zero relationships".ljust(32) + str(yields["zero_records"])
+              + "  (" + cell(yields["zero_share"]) + ")")
+        for name, bucket in yields["by_ticker"].items():
+            print("    " + ("by ticker " + name).ljust(32) + str(bucket["records"]) + " records, "
+                  + str(bucket["relationships"]) + " rel, "
+                  + cell(bucket["per_record"]) + "/record, "
+                  + str(bucket["zero"]) + " zero")
+        for name, bucket in yields["by_filing"].items():
+            print("    " + ("by filing type " + name).ljust(32) + str(bucket["records"])
+                  + " records, " + str(bucket["relationships"]) + " rel, "
+                  + cell(bucket["per_record"]) + "/record, "
+                  + str(bucket["zero"]) + " zero")
     accuracy = report.get("accuracy") or {}
     if accuracy.get("measured"):
         print("  accuracy on " + str(accuracy["labelled_chunks"]) + " labelled chunks: "
@@ -591,6 +690,7 @@ def main(argv: List[str] = None) -> int:
         row["valid_json_percent"] = percent(row.get("json_parsed", 0), row["attempted"])
         row["schema_valid_percent"] = percent(row["valid"], row["attempted"])
     report["accuracy"] = accuracy_block(args.labels)
+    report["yield"] = yield_block(load_records())
     report["files"] = {"records": shown(RECORDS_PATH),
                        "records_by_provider": shown(RECORDS_DIR),
                        "trace_lines": count_lines(TRACE_PATH),
