@@ -231,6 +231,21 @@ async def call_with_retries(run: Dict[str, Any], client: Client, prepared: Dict[
     return {"result": None, "kind": kind, "retries": retries, "error": message}
 
 
+def write_dump(path: str, run: Dict[str, Any], prepared: Dict[str, Any],
+               result: Optional[Dict[str, Any]], judged: Dict[str, Any]) -> None:
+    """The first answer that failed the schema, exactly as the model returned it."""
+    payload = {"chunk_id": prepared["chunk_id"], "provider": run["spec"]["provider"],
+               "requested_model": run["spec"]["model"],
+               "response_mode": (result or {}).get("mode", ""),
+               "reasons": judged["reasons"], "problems": judged["problems"],
+               "raw_text": (result or {}).get("raw_text"),
+               "chunk_text": prepared["text"]}
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+                      encoding="utf-8")
+
+
 async def write_empty(run: Dict[str, Any], prepared: Dict[str, Any], run_id: str,
                       settings: Dict[str, Any], reason: str) -> None:
     """An empty record for a boilerplate chunk: correct, and it costs no request."""
@@ -342,6 +357,10 @@ async def run_chunk(run: Dict[str, Any], client: Client, prepared: Dict[str, Any
     else:
         counters["schema_errors"] = counters["schema_errors"] + 1
         run["edge"]["schema_failure"] = run["edge"]["schema_failure"] + 1
+        dump = settings.get("dump_path")
+        if dump and not settings.get("dumped"):
+            settings["dumped"].append(prepared["chunk_id"])
+            write_dump(dump, run, prepared, result, judged)
         for problem in judged["problems"]:
             if "evidence is not in the chunk" in problem:
                 run["edge"]["evidence_not_verbatim"] = run["edge"]["evidence_not_verbatim"] + 1

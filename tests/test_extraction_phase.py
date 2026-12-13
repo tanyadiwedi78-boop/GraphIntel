@@ -190,7 +190,7 @@ def settings_for(tmp_path: Path, chunks: list, attempts: int = 1, provider: str 
                  global_limit: int = 16, probe: bool = False):
     """The per-provider settings step 02 builds, pointed at a temporary records file."""
     return {"global_sem": asyncio.Semaphore(global_limit),
-            "probe": probe, "ladder": not probe,
+            "probe": probe, "ladder": not probe, "dump_path": "", "dumped": [],
             "system": prompts.system_prompt(VOCABULARY), "vocabulary": VOCABULARY,
             "schema": prompts.strict_schema(VOCABULARY), "attempts": attempts,
             "prompt_version": run_step.PROMPT_VERSION,
@@ -997,7 +997,7 @@ def test_a_limit_does_not_change_the_selected_count(tmp_path):
         rows.append(chunk("c" + str(number)))
     prepared, counts = extract_step.prepare_chunks(rows)
     state = extract_step.summarise([], "chain", len(prepared), counts,
-                                   {"preflight_short": 0}, prepared[:3], set(), 3, False, 3)
+                                   {"preflight_short": 0}, prepared[:3], set(), 3, False, 3, 0)
     assert state["chunks"]["selected"] == 12
     assert state["chunks"]["prepared"] == 12
     assert state["chunks"]["for_this_run"] == 3
@@ -1090,7 +1090,7 @@ def test_the_reconciliation_line_closes_for_a_pilot_run(tmp_path):
     state = extract_step.summarise(rows, "chain", len(chunks), {"rows_read": 5,
                                                                 "preflight_short": 0,
                                                                 "checkpoint_skipped": 3},
-                                   {}, chunks, done, 0, False, 0)
+                                   {}, chunks, done, 0, False, 0, 3)
     check = state["reconciliation"]
     assert check["skipped_checkpoint"] == 3
     assert check["never_extracted"] == 2
@@ -1121,6 +1121,144 @@ def row_step_schema_ok(row: dict) -> bool:
     if row["attempted"] != 0:
         return True
     return row["schema_errors"] == 0 and row["valid"] == 0
+
+
+def test_the_skipped_count_is_scoped_to_this_run(tmp_path):
+    """Her case: an earlier run recorded more chunks than this run's limit."""
+    FakeClient.reset()
+    chunks = prepared_chunks(12)
+    trace = tmp_path / "trace.jsonl"
+    with trace.open("w", encoding="utf-8") as handle:
+        for item in chunks[:8]:
+            handle.write(json.dumps({"chunk_id": item["chunk_id"], "provider": "gemini",
+                                     "accepted": True}) + "\n")
+    done, pairs = extract_step.checkpoint_pairs(trace)
+    assert len(done) == 8
+    run_slice = chunks[:10]
+    skipped = 0
+    for item in run_slice:
+        if item["chunk_id"] in done:
+            skipped = skipped + 1
+    assert skipped == 8
+    remaining = []
+    for item in run_slice:
+        if item["chunk_id"] not in done:
+            remaining.append(item)
+    runs, trace_path = run_once(tmp_path, remaining, [spec(concurrency=1)], done=done)
+    rows = [run_step.provider_row(run) for run in runs]
+    state = extract_step.summarise(rows, "chain", len(chunks),
+                                   {"rows_read": 12, "preflight_short": 0,
+                                    "checkpoint_skipped": skipped},
+                                   {}, run_slice, done, 2, False, 10, skipped)
+    check = state["reconciliation"]
+    assert check["skipped_checkpoint"] == 8
+    assert check["records_written"] == 2
+    assert check["never_extracted"] == 0
+    assert check["in_run"] == 10
+    assert check["sum"] == 10
+    assert check["ok"] is True
+
+
+def test_a_previous_run_recording_more_chunks_than_the_limit_still_reconciles(tmp_path):
+    FakeClient.reset()
+    chunks = prepared_chunks(16)
+    trace = tmp_path / "trace.jsonl"
+    with trace.open("w", encoding="utf-8") as handle:
+        for item in chunks:
+            handle.write(json.dumps({"chunk_id": item["chunk_id"], "provider": "gemini",
+                                     "accepted": True}) + "\n")
+    done, pairs = extract_step.checkpoint_pairs(trace)
+    run_slice = chunks[:10]
+    skipped = 0
+    for item in run_slice:
+        if item["chunk_id"] in done:
+            skipped = skipped + 1
+    assert skipped == 10
+    runs, trace_path = run_once(tmp_path, [], [spec(concurrency=1)])
+    rows = [run_step.provider_row(run) for run in runs]
+    state = extract_step.summarise(rows, "chain", len(chunks),
+                                   {"rows_read": 16, "preflight_short": 0,
+                                    "checkpoint_skipped": skipped},
+                                   {}, run_slice, done, 0, False, 10, skipped)
+    check = state["reconciliation"]
+    assert check["skipped_checkpoint"] == 10
+    assert check["sum"] == 10
+    assert check["ok"] is True
+
+
+def test_the_reasons_block_prints_when_a_chunk_failed_the_schema(tmp_path, capsys):
+    state = {"mode": "chain", "run_id": "run-1",
+             "chunks": {"selected": 10, "prepared": 10, "for_this_run": 10, "limit": 0,
+                        "dropped_short": 0, "records_written": 2, "never_extracted": 3,
+                        "skipped_checkpoint": 5},
+             "reconciliation": {"skipped_checkpoint": 5, "records_written": 2,
+                                "never_extracted": 3, "sum": 10, "in_run": 10, "ok": True},
+             "preflight": {"preflight_short": 0, "boilerplate_empty": 0, "sliced_text": 0,
+                           "sanitised_text": 0, "checkpoint_skipped": 5},
+             "providers": [{"provider": "gemini", "attempted": 3, "valid": 0, "schema_errors": 3,
+                            "failed": 0, "retries": 0, "breaker_trips": 0, "latency_p50": 1.0,
+                            "latency_p95": 1.0, "input_tokens": 10, "output_tokens": 5,
+                            "status": "ran",
+                            "schema_errors_by_reason": {"entity 1 type COMPANY is not in the "
+                                                        "vocabulary": 3},
+                            "examples": {"entity 1 type COMPANY is not in the vocabulary":
+                                         "entity 1 type COMPANY is not in the vocabulary"}}]}
+    extract_step.print_summary(state)
+    printed = capsys.readouterr().out
+    assert "schema failures, with an example each:" in printed
+    assert "entity 1 type COMPANY is not in the vocabulary" in printed
+    assert "example: entity 1 type COMPANY is not in the vocabulary" in printed
+
+
+def test_the_reasons_block_says_none_when_nothing_failed(capsys):
+    state = {"mode": "chain", "run_id": "run-1",
+             "chunks": {"selected": 1, "prepared": 1, "for_this_run": 1, "limit": 0,
+                        "dropped_short": 0, "records_written": 1, "never_extracted": 0,
+                        "skipped_checkpoint": 0},
+             "reconciliation": {"skipped_checkpoint": 0, "records_written": 1,
+                                "never_extracted": 0, "sum": 1, "in_run": 1, "ok": True},
+             "preflight": {"preflight_short": 0, "boilerplate_empty": 0, "sliced_text": 0,
+                           "sanitised_text": 0, "checkpoint_skipped": 0},
+             "providers": [{"provider": "gemini", "attempted": 1, "valid": 1, "schema_errors": 0,
+                            "failed": 0, "retries": 0, "breaker_trips": 0, "latency_p50": 1.0,
+                            "latency_p95": 1.0, "input_tokens": 10, "output_tokens": 5,
+                            "status": "ran", "schema_errors_by_reason": {}, "examples": {}}]}
+    extract_step.print_summary(state)
+    printed = capsys.readouterr().out
+    assert "schema failures, with an example each:" in printed
+    assert "none" in printed
+
+
+def test_the_raw_dump_writes_one_file_for_one_chunk(tmp_path):
+    FakeClient.reset({"gemini": [result("not json at all"), result("also not json")]})
+    dump = tmp_path / "raw" / "answer.json"
+    chunks = prepared_chunks(2)
+    original_target = run_step.records_target
+    original_client = run_step.Client
+    run_step.records_target = make_records_target(tmp_path)
+    run_step.Client = FakeClient
+    writer = run_step.Writer(tmp_path / "trace.jsonl")
+    store = result_cache.FileStore(tmp_path / "cache.jsonl")
+    settings = settings_for(tmp_path, chunks)
+    settings["dump_path"] = str(dump)
+    asyncio.run(run_step.run_provider(spec(concurrency=1), chunks, "run-dump", VOCABULARY,
+                                      store, writer, "chain", settings, set()))
+    writer.close()
+    run_step.records_target = original_target
+    run_step.Client = original_client
+    assert dump.exists()
+    payload = json.loads(dump.read_text(encoding="utf-8"))
+    assert payload["chunk_id"] == "chunk-1"
+    assert payload["raw_text"] == "not json at all"
+    assert payload["provider"] == "gemini"
+    assert payload["chunk_text"]
+    assert len(settings["dumped"]) == 1
+
+
+def test_no_dump_is_written_without_the_flag(tmp_path):
+    FakeClient.reset({"gemini": [result("not json at all")]})
+    runs, trace = run_once(tmp_path, prepared_chunks(1), [spec()])
+    assert list(tmp_path.glob("**/*.json")) == []
 
 
 def test_the_report_refuses_without_a_run_state(tmp_path, monkeypatch):

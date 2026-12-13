@@ -97,6 +97,9 @@ def parse_args(argv: List[str] = None) -> argparse.Namespace:
     parser.add_argument("--no-probe-formats", dest="probe_formats", action="store_false",
                         help="skip the one probe call per provider and use the schema-first "
                              "ladder instead")
+    parser.add_argument("--dump-raw", default="",
+                        help="write the raw answer of the first chunk that fails the schema "
+                             "to this path, once, so the failure can be read")
     parser.add_argument("--limit", type=int, default=0,
                         help="extract only the first N prepared chunks (0 means all)")
     return parser.parse_args(argv)
@@ -214,7 +217,7 @@ def checkpoint_pairs(path: Path) -> Tuple[set, set]:
 def summarise(rows: List[Dict[str, Any]], mode: str, prepared_total: int,
               prep_counts: Dict[str, int], edge: Dict[str, int],
               prepared: List[Dict[str, Any]], done: set, records_written: int,
-              resumed: bool, limit: int) -> Dict[str, Any]:
+              resumed: bool, limit: int, skipped_in_run: int) -> Dict[str, Any]:
     """Everything step 03 needs, in one document.
 
     `selected` is the number of rows step 01 wrote, `prepared` is what survived the
@@ -238,13 +241,12 @@ def summarise(rows: List[Dict[str, Any]], mode: str, prepared_total: int,
                        "limit": limit,
                        "dropped_short": prep_counts.get("preflight_short", 0),
                        "dropped_other": 0,
-                       "skipped_checkpoint": prep_counts.get("checkpoint_skipped", 0),
+                       "skipped_checkpoint": skipped_in_run,
                        "records_written": records_written,
                        "never_extracted": never,
                        "by_provider": by_provider},
             "reconciliation": reconcile({"for_this_run": len(prepared),
-                                         "skipped_checkpoint":
-                                             prep_counts.get("checkpoint_skipped", 0),
+                                         "skipped_checkpoint": skipped_in_run,
                                          "records_written": records_written,
                                          "never_extracted": never}),
             "preflight": prep_counts, "providers": rows, "edge_cases": edge,
@@ -303,6 +305,21 @@ def print_summary(state: Dict[str, Any]) -> None:
               + (str(row["input_tokens"]) + "/" + str(row["output_tokens"])).rjust(16))
         if row["status"] != "ran":
             print("    " + row["status"])
+    print("")
+    print("  schema failures, with an example each:")
+    failures = 0
+    for row in state["providers"]:
+        reasons = row.get("schema_errors_by_reason") or {}
+        examples = row.get("examples") or {}
+        for reason in sorted(reasons):
+            failures = failures + reasons[reason]
+            print("    " + str(row["provider"]).ljust(11) + str(reasons[reason]).rjust(4)
+                  + " x " + reason)
+            example = examples.get(reason, "")
+            if example:
+                print("        example: " + example)
+    if failures == 0:
+        print("    none")
     print("  run state -> " + shown_path(RUN_STATE_PATH))
     print("  records   -> " + shown_path(RECORDS_PATH if state["mode"] == "chain"
                                          else RECORDS_DIR))
@@ -342,6 +359,11 @@ def main(argv: List[str] = None) -> int:
     done, pairs = checkpoint_pairs(TRACE_PATH)
     if args.mode == "compare":
         done = set()
+    skipped_in_run = 0
+    for item in prepared:
+        if item["chunk_id"] in done:
+            skipped_in_run = skipped_in_run + 1
+    prep_counts["checkpoint_skipped"] = skipped_in_run
     settings_base = {"system": system_prompt(vocabulary), "vocabulary": vocabulary,
                      "schema": strict_schema(vocabulary),
                      "attempts": max(1, args.attempts),
@@ -350,6 +372,7 @@ def main(argv: List[str] = None) -> int:
                      "response_mode": "schema, json_object on refusal",
                      "user_for": build_user_message,
                      "probe": args.probe_formats, "ladder": not args.probe_formats,
+                     "dump_path": args.dump_raw, "dumped": [],
                      "global_sem": asyncio.Semaphore(max(1, args.concurrency))}
     writer = Writer(TRACE_PATH)
     store = result_cache.FileStore(CACHE_PATH)
@@ -364,13 +387,13 @@ def main(argv: List[str] = None) -> int:
             for item in prepared:
                 if item["chunk_id"] not in done:
                     remaining.append(item)
+        # How many of this provider's chunks an earlier run had already recorded.
         skipped = len(prepared) - len(remaining)
         run = asyncio.run(run_provider(spec, remaining, run_id, vocabulary, store, writer,
                                        args.mode, settings_base, done))
         if args.mode == "chain" and skipped:
             run["counters"]["skipped_checkpoint"] = run["counters"]["skipped_checkpoint"] + skipped
             run["edge"]["checkpoint_skipped"] = run["edge"]["checkpoint_skipped"] + skipped
-            prep_counts["checkpoint_skipped"] = prep_counts.get("checkpoint_skipped", 0) + skipped
         for name, count in run["edge"].items():
             edge[name] = edge.get(name, 0) + count
         rows.append(provider_row(run))
@@ -378,9 +401,15 @@ def main(argv: List[str] = None) -> int:
             print(spec["provider"] + " stopped: " + run["breaker"]
                   + "; the chunks it did not reach go to the next provider")
     writer.close()
+    if args.dump_raw:
+        if settings_base["dumped"]:
+            print("Raw answer of chunk " + str(settings_base["dumped"][0])
+                  + " written to " + str(args.dump_raw))
+        else:
+            print("--dump-raw was set but no answer failed the schema, so nothing was written.")
     written = accepted_records(TRACE_PATH, run_id)
     state = summarise(rows, args.mode, prepared_total, prep_counts, edge, prepared, done,
-                      written, resumed, args.limit)
+                      written, resumed, args.limit, skipped_in_run)
     state["run_id"] = run_id
     state["settings"] = {"concurrency": args.concurrency, "attempts": args.attempts,
                          "temperature": TEMPERATURE, "max_output_tokens": MAX_OUTPUT_TOKENS,
