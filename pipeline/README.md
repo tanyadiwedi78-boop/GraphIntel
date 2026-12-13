@@ -68,36 +68,25 @@ Stages 05 to 08 need no Redis and no key: they read the files stage 04 wrote.
 
 ## Comparing providers on the same chunks
 
-`scripts/extract_compare.py` runs one extraction over one selected corpus with
-Gemini, Groq and OpenRouter, one provider at a time, and prints one table: chunks
-attempted, valid, schema errors by reason, empty, retried, failed, tokens, wall
-time and the two rates. The prompt builder, the JSON schema, the ontology and the
-validation are imported from the same modules stage 04 uses, so the method is
-shared rather than retyped, and the chunks come from stage 01b's own selection
-rules.
+That comparison now lives in the extraction phase, not in this pipeline:
+`app/extraction/01_select_chunks.py`, `02_extract.py`, `03_report.py`, run in
+that order. It is self-contained on purpose and imports nothing from `pipeline/`,
+so it still runs when this directory is not on the checkout. Stage 01b keeps its
+own copy of the selection rules for this pipeline, and the extraction phase
+carries a second copy; `tests/test_extraction_phase.py` compares the two on the
+same file, so they cannot drift apart silently. Do not make one import the other.
 
-```
-python scripts/extract_compare.py
-python scripts/extract_compare.py --tickers MSFT,NVDA --years 2026 --max-chunks 1200
-```
-
-It respects `live_authorized` in `configs/backend.yaml` and each provider's RPM
-from the same file, caches answers by chunk text, prompt version and model id,
-and writes `reports/extraction_compare/compare_report.json` and `.md`. One
-difference from stage 04 worth knowing: it retries a transport, rate-limit or
-server failure, but it makes no repair attempt after a schema failure, so a
-schema error here is counted rather than repaired.
-
-The model's JSON carries one field the shared schema does not: `mention_text`,
-the exact words an entity is mentioned by in the chunk, checked verbatim here.
-Evidence and confidence already exist on every entity and every relationship, so
-nothing was added there. Every other field on a record is attached after the
-call and is identical for all three providers: company, form, period, section,
-chunk id, provider, requested and served model, tokens, latency, run id, cache
-key, prompt and schema version, extraction timestamp. Because the prompt and the
-schema changed, these numbers are not comparable with her older 12,000-chunk run
-or with stage 04's report; the three providers are comparable with each other
-because they send identical text.
+The prompt it sends is the same builder stage 04 uses, plus one entity field the
+shared schema does not carry: `mention_text`, the exact words an entity is
+mentioned by in the chunk, checked verbatim. Evidence and confidence already
+exist on every entity and relationship, so nothing was added there. Every other
+field on a record is attached after the call and is identical for all three
+providers: company (the ticker), form, period, section, chunk id, provider,
+requested and served model, tokens, latency, run id, cache key, prompt and schema
+version, extraction timestamp. Because the prompt and the schema changed, those
+numbers are not comparable with her older 12,000-chunk run or with stage 04's
+report; the three providers are comparable with each other because they send
+identical text.
 
 ## Two ways in: select, or fetch
 

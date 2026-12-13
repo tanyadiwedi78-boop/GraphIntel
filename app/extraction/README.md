@@ -1,4 +1,28 @@
-# Extraction run observability
+# Extraction phase (numbered steps) and run observability
+
+## The numbered extraction phase
+
+Three numbered steps, run in order, extraction only:
+
+| step | file | what it does |
+| --- | --- | --- |
+| 01 | `01_select_chunks.py` | selects the chunks and writes `data/extraction_phase/chunks.jsonl` plus `selection_manifest.json` |
+| 02 | `02_extract.py` | runs one extraction over those chunks per provider, and writes `records.jsonl` plus `run_state.json` |
+| 03 | `03_report.py` | writes `reports/extraction_phase/report.md` and `report.json` |
+
+```
+python app/extraction/01_select_chunks.py --tickers MSFT,NVDA --years 2026
+python app/extraction/02_extract.py --providers gemini,groq,openrouter --batch-size 1
+python app/extraction/03_report.py
+```
+
+Two helpers sit beside them: `extract_answers.py` (reads an answer: parse, mention check, tokens, error classification, the twelve edge cases) and `result_cache.py` (the cache key and the local result store).
+
+**This phase is self-contained.** Nothing under `app/extraction/` imports the `pipeline` package, so it runs on a checkout where the `pipeline` directory is not there at all. `01_select_chunks.py` carries its own copy of the selection rules that stage `pipeline/01b_select_existing.py` also uses; `tests/test_extraction_phase.py` compares the two copies on the same file and fails if they ever disagree. Do not reconnect them: an import from `pipeline/` would put the dependency straight back.
+
+Because the prompt asks for `mention_text` and adds the batching wrapper, these numbers are not comparable with her older 12,000-chunk run or with stage 04.
+
+## Run observability
 
 The architecture remains extraction, separate entity resolution, then source-reviewed Neo4j loading. No graph writes happen in the extraction runner.
 

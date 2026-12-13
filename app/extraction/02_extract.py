@@ -9,11 +9,16 @@ that decides what the model is asked, or what counts as valid, is written here:
 - load_ontology() from app/graph/ontology.py;
 - JSONProvider from app/extraction/providers.py, built without a temperature;
 - Pacer from app/extraction/pacer.py, one instance per provider;
-- cache.cache_key() and cache.FileStore from pipeline/cache.py.
+- result_cache.cache_key() and result_cache.FileStore from
+  app/extraction/result_cache.py, the phase's own store.
 
 Two additions on top of the shared schema, the same for every provider: the entity
 field mention_text (the exact words an entity is mentioned by in the chunk), and
 a wrapper schema for batching that asks for one result per chunk.
+
+Nothing here imports from the pipeline package: this phase runs on a checkout
+where the `pipeline` directory is not there. The record's company field is the
+ticker, which is on every chunk, so no file outside this directory is read.
 
 No semantic cache, deliberately. The schema requires the evidence quote verbatim
 in the chunk, and a semantic cache answers a new chunk with an old chunk's quote,
@@ -49,7 +54,7 @@ from app.extraction.pipeline import (PROMPT_VERSION, build_batch_prompt, build_p
                                      common_schema, split_batch_results, validated_record)
 from app.extraction.providers import CallFailure, JSONProvider
 from app.graph.ontology import Ontology, OntologyError, load_ontology
-from pipeline import cache
+from app.extraction import result_cache
 
 DATA_DIR = REPO_ROOT / "data" / "extraction_phase"
 CHUNKS_PATH = DATA_DIR / "chunks.jsonl"
@@ -59,7 +64,6 @@ RUN_STATE_PATH = DATA_DIR / "run_state.json"
 CACHE_PATH = DATA_DIR / "cache.jsonl"
 CONFIG_PATH = REPO_ROOT / "configs" / "backend.yaml"
 ONTOLOGY_PATH = REPO_ROOT / "configs" / "ontology.json"
-CORPUS_CONFIG_PATH = REPO_ROOT / "pipeline" / "corpus.json"
 
 MENTION_INSTRUCTIONS = """
 Every entity also needs mention_text: the exact words the entity is mentioned by in the source text,
@@ -81,19 +85,8 @@ def shown_path(path: Path) -> str:
 
 def result_key(chunk: dict, model: str) -> str:
     """The cache key: chunk text, prompt version and model id, under a prefix FileStore keeps."""
-    return "extractionphase:result:" + cache.cache_key(str(chunk.get("text") or ""),
+    return "extractionphase:result:" + result_cache.cache_key(str(chunk.get("text") or ""),
                                                        PROMPT_VERSION, [model])
-
-
-def company_names() -> Dict[str, str]:
-    """ticker -> company name from pipeline/corpus.json, when it names the ticker."""
-    if not CORPUS_CONFIG_PATH.exists():
-        return {}
-    config = json.loads(CORPUS_CONFIG_PATH.read_text(encoding="utf-8"))
-    names: Dict[str, str] = {}
-    for company in config.get("companies") or []:
-        names[company["ticker"]] = company["name"]
-    return names
 
 
 def parse_args(argv: List[str] = None) -> argparse.Namespace:
@@ -194,11 +187,11 @@ async def call_with_retries(run: Dict[str, Any], client: JSONProvider, prompt: s
 
 
 def record_row(spec: Dict[str, Any], chunk: dict, run_id: str, key: str, settings: Dict[str, Any],
-               names: Dict[str, str], accepted: bool, usage: Any, latency: Optional[float],
+               accepted: bool, usage: Any, latency: Optional[float],
                mentions: List[str], served: str, mode: str) -> Dict[str, Any]:
     """One record: attached metadata, the provider's answer facts, and the mentions."""
     tokens = token_counts(usage)
-    return {"company": names.get(str(chunk.get("ticker")), chunk.get("ticker")),
+    return {"company": str(chunk.get("ticker") or ""),
             "form": chunk.get("form"), "period": chunk.get("period"),
             "section": chunk.get("item_id"), "chunk_id": chunk.get("chunk_id"),
             "provider": spec["provider"], "requested_model": spec["model"],
@@ -248,7 +241,7 @@ def judge(run: Dict[str, Any], chunk: dict, raw_text: Any, ontology: Ontology) -
     return {"accepted": accepted, "empty": empty, "reasons": reasons, "mentions": mentions}
 
 
-async def store_answer(store: cache.FileStore, key: str, judged: Dict[str, Any], run_id: str,
+async def store_answer(store: result_cache.FileStore, key: str, judged: Dict[str, Any], run_id: str,
                        served: str) -> None:
     """Keep the answer so a re-run costs nothing."""
     await store.set(key, json.dumps({"accepted": judged["accepted"], "empty": judged["empty"],
@@ -264,8 +257,8 @@ def count_mode(run: Dict[str, Any], mode: str, key: str, amount: int) -> None:
 
 
 async def run_single(run: Dict[str, Any], client: JSONProvider, chunk: dict, ontology: Ontology,
-                     schema: Dict[str, Any], store: cache.FileStore, run_id: str,
-                     attempts: int, settings: Dict[str, Any], names: Dict[str, str]) -> None:
+                     schema: Dict[str, Any], store: result_cache.FileStore, run_id: str,
+                     attempts: int, settings: Dict[str, Any]) -> None:
     """One chunk in one request: cache, call, judge, count, and keep the trace."""
     spec = run["spec"]
     counters = run["counters"]
@@ -280,7 +273,7 @@ async def run_single(run: Dict[str, Any], client: JSONProvider, chunk: dict, ont
             counters["valid"] = counters["valid"] + 1
         else:
             counters["schema_errors"] = counters["schema_errors"] + 1
-        run["records"].append(record_row(spec, chunk, run_id, key, settings, names,
+        run["records"].append(record_row(spec, chunk, run_id, key, settings,
                                          bool(cached.get("accepted")), None, None,
                                          cached.get("mention_texts") or [],
                                          str(cached.get("served_model") or spec["model"]),
@@ -299,7 +292,7 @@ async def run_single(run: Dict[str, Any], client: JSONProvider, chunk: dict, ont
         count_kind(run, outcome["kind"])
         if outcome["kind"] == "rate_limit":
             run["edge"]["rate_limit_failed"] = run["edge"]["rate_limit_failed"] + 1
-        run["records"].append(record_row(spec, chunk, run_id, key, settings, names, False, None,
+        run["records"].append(record_row(spec, chunk, run_id, key, settings, False, None,
                                          latency, [], spec["model"], "single"))
         return
     result = outcome["result"]
@@ -318,15 +311,15 @@ async def run_single(run: Dict[str, Any], client: JSONProvider, chunk: dict, ont
         count_mode(run, "single", "schema_errors", 1)
     served = served_model_of(result, spec["model"])
     await store_answer(store, key, judged, run_id, served)
-    run["records"].append(record_row(spec, chunk, run_id, key, settings, names,
+    run["records"].append(record_row(spec, chunk, run_id, key, settings,
                                      judged["accepted"], usage, latency, judged["mentions"],
                                      served, "single"))
 
 
 async def run_batch(run: Dict[str, Any], client: JSONProvider, group: List[dict],
-                    ontology: Ontology, schema: Dict[str, Any], store: cache.FileStore,
+                    ontology: Ontology, schema: Dict[str, Any], store: result_cache.FileStore,
                     run_id: str, attempts: int, settings: Dict[str, Any],
-                    names: Dict[str, str], single_schema: Dict[str, Any]) -> None:
+                    single_schema: Dict[str, Any]) -> None:
     """Several chunks in one request, judged one by one; anything missing goes single."""
     spec = run["spec"]
     counters = run["counters"]
@@ -344,7 +337,7 @@ async def run_batch(run: Dict[str, Any], client: JSONProvider, group: List[dict]
         count_kind(run, outcome["kind"])
         for chunk in group:
             run["records"].append(record_row(spec, chunk, run_id, result_key(chunk, spec["model"]),
-                                             settings, names, False, None, latency, [],
+                                             settings, False, None, latency, [],
                                              spec["model"], "batch"))
         return
     result = outcome["result"]
@@ -384,17 +377,17 @@ async def run_batch(run: Dict[str, Any], client: JSONProvider, group: List[dict]
             count_mode(run, "batch", "schema_errors", 1)
         key = result_key(chunk, spec["model"])
         await store_answer(store, key, judged, run_id, served)
-        run["records"].append(record_row(spec, chunk, run_id, key, settings, names,
+        run["records"].append(record_row(spec, chunk, run_id, key, settings,
                                          judged["accepted"], None, latency, judged["mentions"],
                                          served, "batch"))
     for chunk in missing:
         # A chunk the batch did not answer goes through the single path, which owns its retries.
         await run_single(run, client, chunk, ontology, single_schema, store, run_id, attempts,
-                         settings, names)
+                         settings)
 
 
 async def run_provider(spec: Dict[str, Any], chunks: List[dict], ontology: Ontology,
-                       store: cache.FileStore, run_id: str, attempts: int,
+                       store: result_cache.FileStore, run_id: str, attempts: int,
                        settings: Dict[str, Any], resumed: bool,
                        client: Optional[JSONProvider] = None) -> Dict[str, Any]:
     """Every chunk through one provider, alone, so a failure here cannot reach the others."""
@@ -416,7 +409,6 @@ async def run_provider(spec: Dict[str, Any], chunks: List[dict], ontology: Ontol
         return run
     single_schema = extended_schema(ontology)
     grouped_schema = batch_schema(ontology)
-    names = company_names()
     batch_size = max(1, settings["batch_size"])
     started = time.monotonic()
     for start in range(0, len(chunks), batch_size):
@@ -425,13 +417,13 @@ async def run_provider(spec: Dict[str, Any], chunks: List[dict], ontology: Ontol
             break
         if batch_size > 1 and len(group) > 1:
             await run_batch(run, client, group, ontology, grouped_schema, store, run_id,
-                            attempts, settings, names, single_schema)
+                            attempts, settings, single_schema)
             continue
         for chunk in group:
             if run["disabled"]:
                 break
             await run_single(run, client, chunk, ontology, single_schema, store, run_id,
-                             attempts, settings, names)
+                             attempts, settings)
     run["counters"]["wall_seconds"] = round(time.monotonic() - started, 2)
     counters = run["counters"]
     if counters["attempted"] > 0 and counters["valid"] == 0 and counters["failed"] > 0:
@@ -533,7 +525,7 @@ def main(argv: List[str] = None) -> int:
                 "temperature": "none: JSONProvider is built without one",
                 "cache": "SHA-256 over chunk text, prompt version and model id; no semantic "
                          "cache, because a quote from another chunk would break the evidence rule"}
-    store = cache.FileStore(CACHE_PATH)
+    store = result_cache.FileStore(CACHE_PATH)
     print("")
     print("Step 02: extract, one provider at a time: "
           + ", ".join(spec["provider"] for spec in specs))

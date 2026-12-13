@@ -1,10 +1,15 @@
 """Step 01 of the extraction phase: select the chunks every provider will be given.
 
-The selection rules are not written again here. They live in
-pipeline/01b_select_existing.py, which is imported by path and called, so the
-form filter, the ticker filter, the year filter and the cap are one
-implementation rather than two that drift apart. That file is read, never
-modified.
+This step is self-contained on purpose. It imports nothing from the pipeline
+package, so it still runs when the `pipeline` directory is not on the checkout at
+all: the form filter, the ticker filter, the year filter and the cap are written
+here, in the same order and with the same rules stage 01b uses. Stage 01b keeps
+its own copy for the ten-stage pipeline, which still needs it, and
+tests/test_extraction_phase.py checks that the two copies select the same chunks
+from the same file, so they cannot drift apart without a test failing.
+
+Do not reconnect the two later: an import from pipeline/ would make this phase
+depend on a directory the extraction path is supposed to run without.
 
 The source file is opened for reading only. What this step writes is its own
 corpus and its own manifest, under data/extraction_phase/.
@@ -16,13 +21,12 @@ Run:  python app/extraction/01_select_chunks.py
 from __future__ import annotations
 
 import argparse
-import importlib.util
+import hashlib
 import json
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from types import ModuleType
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT))
@@ -33,8 +37,9 @@ DATA_DIR = REPO_ROOT / "data" / "extraction_phase"
 CHUNKS_PATH = DATA_DIR / "chunks.jsonl"
 MANIFEST_PATH = DATA_DIR / "selection_manifest.json"
 ONTOLOGY_PATH = REPO_ROOT / "configs" / "ontology.json"
-SELECTION_STAGE_PATH = REPO_ROOT / "pipeline" / "01b_select_existing.py"
+SOURCE_PATH = REPO_ROOT / "data" / "chunks" / "chunks.jsonl"
 
+KEPT_FORMS = ("10-K", "8-K")
 TARGET_MIN_CHUNKS = 1000
 TARGET_MAX_CHUNKS = 2000
 
@@ -50,40 +55,195 @@ def shown_path(path: Path) -> str:
 def parse_args(argv: List[str] = None) -> argparse.Namespace:
     """The source file, the three filters, the cap and how much to print."""
     parser = argparse.ArgumentParser(description="Select the chunks for the extraction phase.")
-    parser.add_argument("--chunks", default=str(REPO_ROOT / "data" / "chunks" / "chunks.jsonl"),
+    parser.add_argument("--chunks", default=str(SOURCE_PATH),
                         help="the existing chunks file to select from")
     parser.add_argument("--tickers", default="", help="comma-separated tickers to keep")
     parser.add_argument("--years", default="", help="comma-separated filing years to keep")
     parser.add_argument("--max-chunks", type=int, default=TARGET_MAX_CHUNKS,
-                        help="keep at most this many chunks (default: " + str(TARGET_MAX_CHUNKS) + ")")
+                        help="keep at most this many chunks (default: "
+                             + str(TARGET_MAX_CHUNKS) + ")")
     parser.add_argument("--show", type=int, default=10, help="how many kept filings to print")
     return parser.parse_args(argv)
 
 
-def load_selection_stage(path: Path = None) -> ModuleType:
-    """Import pipeline/01b_select_existing.py by path, so its rules are reused, not copied."""
-    source = Path(path or SELECTION_STAGE_PATH)
-    module_name = "extraction_phase_selection"
-    if module_name in sys.modules:
-        return sys.modules[module_name]
-    spec = importlib.util.spec_from_file_location(module_name, source)
-    if spec is None or spec.loader is None:
-        raise SystemExit("Cannot load the selection rules from " + str(source))
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[module_name] = module
-    spec.loader.exec_module(module)
-    return module
+def split_list(value: str) -> List[str]:
+    """A comma-separated flag as a list of trimmed, non-empty values."""
+    parts = []
+    for part in str(value or "").split(","):
+        cleaned = part.strip()
+        if cleaned:
+            parts.append(cleaned)
+    return parts
 
 
-def select(selection: ModuleType, args: argparse.Namespace) -> Dict[str, Any]:
+def ticker_list(value: str) -> List[str]:
+    """Tickers as uppercase strings, so --tickers msft matches a chunk filed as MSFT."""
+    tickers = []
+    for ticker in split_list(value):
+        tickers.append(ticker.upper())
+    return tickers
+
+
+def year_list(value: str) -> List[int]:
+    """Years as integers, and a clear stop rather than a silent ignore when one is not a year."""
+    years = []
+    for part in split_list(value):
+        if not part.isdigit():
+            raise SystemExit("--years wants filing years such as 2025,2026; got '" + part + "'")
+        years.append(int(part))
+    return years
+
+
+def load_rows(path: Path) -> List[dict]:
+    """Every row of the source file, or a clear stop when it is missing or unreadable."""
+    if not Path(path).exists():
+        raise SystemExit("The chunks file to select from does not exist: " + str(path)
+                         + "\nPass --chunks with the path to your existing chunks.jsonl.")
+    rows = []
+    with Path(path).open("r", encoding="utf-8") as handle:
+        for number, line in enumerate(handle, start=1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rows.append(json.loads(line))
+            except json.JSONDecodeError as error:
+                raise SystemExit("Line " + str(number) + " of " + str(path)
+                                 + " is not valid JSON: " + str(error)) from None
+    return rows
+
+
+def form_of(chunk: Dict[str, Any]) -> str:
+    """The chunk's form, trimmed and uppercased, or an empty string when it carries none."""
+    return str(chunk.get("form") or "").strip().upper()
+
+
+def filing_year(chunk: Dict[str, Any]) -> Optional[int]:
+    """The year the filing date falls in, or None when the chunk carries no usable date."""
+    filed = str(chunk.get("filed") or "").strip()
+    if len(filed) >= 4 and filed[:4].isdigit():
+        return int(filed[:4])
+    return None
+
+
+def keep_forms(rows: List[dict]) -> Dict[str, Any]:
+    """Split the rows into the kept forms, the other forms and the rows with no form at all."""
+    kept: List[dict] = []
+    other: List[dict] = []
+    missing: List[dict] = []
+    by_form: Dict[str, int] = {}
+    for row in rows:
+        form = form_of(row)
+        if not form:
+            missing.append(row)
+            continue
+        if form in KEPT_FORMS:
+            kept.append(row)
+            by_form[form] = by_form.get(form, 0) + 1
+            continue
+        other.append(row)
+        by_form[form] = by_form.get(form, 0) + 1
+    return {"kept": kept, "other": other, "missing": missing, "by_form": by_form}
+
+
+def keep_tickers(rows: List[dict], tickers: List[str]) -> Tuple[List[dict], List[dict]]:
+    """Rows whose ticker is in the list, and the rest; no list means every ticker is kept."""
+    if not tickers:
+        return list(rows), []
+    kept: List[dict] = []
+    dropped: List[dict] = []
+    for row in rows:
+        ticker = str(row.get("ticker") or "").strip().upper()
+        if ticker in tickers:
+            kept.append(row)
+        else:
+            dropped.append(row)
+    return kept, dropped
+
+
+def keep_years(rows: List[dict], years: List[int]) -> Tuple[List[dict], List[dict]]:
+    """Rows filed in one of these years, and the rest; no list means every year is kept."""
+    if not years:
+        return list(rows), []
+    kept: List[dict] = []
+    dropped: List[dict] = []
+    for row in rows:
+        if filing_year(row) in years:
+            kept.append(row)
+        else:
+            dropped.append(row)
+    return kept, dropped
+
+
+def apply_cap(rows: List[dict], cap: int) -> Tuple[List[dict], List[dict]]:
+    """The first cap rows in file order, and the rest; a cap of 0 keeps everything."""
+    if cap <= 0:
+        return list(rows), []
+    return rows[:cap], rows[cap:]
+
+
+def duplicate_ids(rows: List[dict]) -> List[str]:
+    """Chunk ids that appear more than once, because a duplicate id breaks a citation later."""
+    seen = set()
+    repeated = []
+    for row in rows:
+        chunk_id = str(row.get("chunk_id") or "")
+        if chunk_id in seen and chunk_id not in repeated:
+            repeated.append(chunk_id)
+        seen.add(chunk_id)
+    return repeated
+
+
+def filing_order(row: Dict[str, Any]) -> Tuple[int, str, str]:
+    """10-Ks first, then by ticker and newest filing first."""
+    form_rank = 0
+    if row["form"] != "10-K":
+        form_rank = 1
+    return (form_rank, row["ticker"], str(row["filed"] or ""))
+
+
+def filing_rows(rows: List[dict]) -> List[Dict[str, Any]]:
+    """One row per kept filing, so the manifest can be read like the corpus."""
+    filings: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+    for row in rows:
+        key = (str(row.get("ticker") or ""), form_of(row), str(row.get("accession") or ""))
+        entry = filings.setdefault(key, {"ticker": key[0], "form": key[1], "accession": key[2],
+                                         "filed": row.get("filed"), "period": row.get("period"),
+                                         "fiscal_year": filing_year(row), "chunks": 0,
+                                         "est_tokens": 0})
+        entry["chunks"] = entry["chunks"] + 1
+        tokens = row.get("est_tokens")
+        if isinstance(tokens, int):
+            entry["est_tokens"] = entry["est_tokens"] + tokens
+    return sorted(filings.values(), key=filing_order)
+
+
+def ticker_counts(rows: List[dict]) -> Dict[str, int]:
+    """How many chunks each ticker holds."""
+    counts: Dict[str, int] = {}
+    for row in rows:
+        ticker = str(row.get("ticker") or "")
+        counts[ticker] = counts.get(ticker, 0) + 1
+    return counts
+
+
+def file_facts(path: Path) -> Dict[str, Any]:
+    """Size and hash of the source file, so a later run can prove what it read."""
+    data = Path(path).read_bytes()
+    return {"path": shown_path(Path(path)), "bytes": len(data),
+            "sha256": hashlib.sha256(data).hexdigest()}
+
+
+def select(args: argparse.Namespace) -> Dict[str, Any]:
     """The kept chunks and the count after every filter, in the order the filters run."""
-    rows = selection.load_rows(Path(args.chunks))
-    forms = selection.keep_forms(rows)
-    tickers = selection.ticker_list(args.tickers)
-    years = selection.year_list(args.years)
-    by_ticker, dropped_ticker = selection.keep_tickers(forms["kept"], tickers)
-    by_year, dropped_year = selection.keep_years(by_ticker, years)
-    kept, dropped_cap = selection.apply_cap(by_year, args.max_chunks)
+    source = Path(args.chunks)
+    rows = load_rows(source)
+    forms = keep_forms(rows)
+    tickers = ticker_list(args.tickers)
+    years = year_list(args.years)
+    by_ticker, dropped_ticker = keep_tickers(forms["kept"], tickers)
+    by_year, dropped_year = keep_years(by_ticker, years)
+    kept, dropped_cap = apply_cap(by_year, args.max_chunks)
     counts = {"rows_read": len(rows), "kept_by_form": len(forms["kept"]),
               "dropped_other_form": len(forms["other"]),
               "dropped_missing_form": len(forms["missing"]),
@@ -96,10 +256,10 @@ def select(selection: ModuleType, args: argparse.Namespace) -> Dict[str, Any]:
         if isinstance(value, int):
             tokens = tokens + value
     return {"chunks": kept, "counts": counts, "estimated_tokens": tokens,
-            "source": selection.file_facts(Path(args.chunks)),
+            "source": file_facts(source),
             "filters": {"tickers": tickers, "years": years, "max_chunks": args.max_chunks},
-            "by_form": forms["by_form"], "by_ticker": selection.ticker_counts(kept),
-            "filings": selection.filing_rows(kept)}
+            "by_form": forms["by_form"], "by_ticker": ticker_counts(kept),
+            "filings": filing_rows(kept)}
 
 
 def build_manifest(selected: Dict[str, Any], ontology_version: str) -> Dict[str, Any]:
@@ -146,12 +306,11 @@ def print_selection(selected: Dict[str, Any], manifest: Dict[str, Any], show: in
 
 def main(argv: List[str] = None) -> int:
     args = parse_args(argv)
-    selection = load_selection_stage()
-    selected = select(selection, args)
+    selected = select(args)
     if not selected["chunks"]:
         print("Nothing matched the filters, so nothing was written.")
         return 1
-    repeated = selection.duplicate_ids(selected["chunks"])
+    repeated = duplicate_ids(selected["chunks"])
     if repeated:
         print("Duplicate chunk ids in the selection: " + ", ".join(repeated[:5]))
         print("Two citations with one id would be ambiguous. Nothing was written.")

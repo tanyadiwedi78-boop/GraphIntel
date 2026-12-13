@@ -5,12 +5,14 @@ import asyncio
 import importlib.util
 import json
 import sys
+
+import pytest
 from pathlib import Path
 
 from app.extraction.extract_answers import EDGE_CASES
 from app.extraction.providers import CallFailure
 from app.graph.ontology import load_ontology
-from pipeline import cache
+from app.extraction import result_cache as cache
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 EXTRACTION_DIR = REPO_ROOT / "app" / "extraction"
@@ -168,6 +170,76 @@ def test_selection_refuses_duplicate_ids(tmp_path, monkeypatch):
     assert not (tmp_path / "out" / "chunks.jsonl").exists()
 
 
+def test_the_numbered_steps_import_nothing_from_the_pipeline_package():
+    names = ("01_select_chunks.py", "02_extract.py", "03_report.py", "extract_answers.py",
+             "result_cache.py")
+    for name in names:
+        text = (EXTRACTION_DIR / name).read_text(encoding="utf-8")
+        for line in text.splitlines():
+            stripped = line.strip()
+            assert not stripped.startswith("from pipeline"), name + ": " + stripped
+            assert not stripped.startswith("import pipeline"), name + ": " + stripped
+            assert "pipeline/01b" not in stripped, name + ": " + stripped
+
+
+def load_module(name: str, path: Path):
+    """Import a module from a path, once per session."""
+    module_name = "extraction_phase_" + name
+    if module_name in sys.modules:
+        return sys.modules[module_name]
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError("cannot load " + str(path))
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def stage_args(stage, source: Path, args: list) -> dict:
+    """Run stage 01b's own filter functions over the same file and return what it kept."""
+    parsed = stage.parse_args(["--chunks", str(source)] + args)
+    rows = stage.load_rows(source)
+    forms = stage.keep_forms(rows)
+    by_ticker, dropped_ticker = stage.keep_tickers(forms["kept"],
+                                                   stage.ticker_list(parsed.tickers))
+    by_year, dropped_year = stage.keep_years(by_ticker, stage.year_list(parsed.years))
+    kept, dropped_cap = stage.apply_cap(by_year, parsed.max_chunks)
+    counts = {"rows_read": len(rows), "kept_by_form": len(forms["kept"]),
+              "dropped_other_form": len(forms["other"]),
+              "dropped_missing_form": len(forms["missing"]),
+              "kept_by_ticker": len(by_ticker), "dropped_by_ticker": len(dropped_ticker),
+              "kept_by_year": len(by_year), "dropped_by_year": len(dropped_year),
+              "dropped_by_cap": len(dropped_cap)}
+    return {"ids": [row["chunk_id"] for row in kept], "counts": counts,
+            "filings": stage.filing_rows(kept)}
+
+
+def test_selection_rules_match_stage_01b_on_the_same_file(tmp_path):
+    """The extraction phase keeps its own copy of the rules; this is what stops a drift."""
+    stage_path = REPO_ROOT / "pipeline" / "01b_select_existing.py"
+    if not stage_path.exists():
+        pytest.skip("pipeline/ is not on this checkout, which is the case these rules allow")
+    stage = load_module("01b_select_existing", stage_path)
+    rows = [chunk("c1"), chunk("c2", ticker="NVDA", form="8-K"),
+            dict(chunk("c3"), form="10-Q"), dict(chunk("c4"), ticker="AMD", filed="2024-02-01"),
+            dict(chunk("c5"), form="")]
+    source = tmp_path / "source.jsonl"
+    with source.open("w", encoding="utf-8") as handle:
+        for row in rows:
+            handle.write(json.dumps(row) + "\n")
+    for args in ([], ["--tickers", "MSFT,NVDA"], ["--years", "2026"],
+                 ["--tickers", "MSFT,NVDA", "--years", "2026", "--max-chunks", "1"]):
+        mine = select_step.select(select_step.parse_args(["--chunks", str(source)] + args))
+        theirs = stage_args(stage, source, args)
+        assert [row["chunk_id"] for row in mine["chunks"]] == theirs["ids"]
+        for name in ("rows_read", "kept_by_form", "dropped_other_form",
+                     "dropped_missing_form", "kept_by_ticker", "kept_by_year",
+                     "dropped_by_cap"):
+            assert mine["counts"][name] == theirs["counts"][name], name
+        assert mine["filings"] == theirs["filings"]
+
+
 # ---------------------------------------------------------------- step 02
 
 def test_one_provider_failing_leaves_the_other_two_intact(tmp_path):
@@ -264,7 +336,7 @@ def test_every_record_carries_the_attached_metadata(tmp_path):
                   "latency_seconds", "run_id", "cache_key", "prompt_version", "schema_version",
                   "extracted_at", "mode", "mention_texts"):
         assert field in row
-    assert row["company"] == "Microsoft"
+    assert row["company"] == "MSFT"
     assert row["mode"] == "single"
     assert row["mention_texts"] == ["Acme Corp", "Widget Engine"]
 
