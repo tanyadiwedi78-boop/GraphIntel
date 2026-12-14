@@ -372,6 +372,13 @@ def walk_graph(start_ids: List[str], index: Dict[str, Any],
     return {"edges": walked, "nodes": sorted(reached)}
 
 
+def plural(count: int, singular: str, plural_form: str) -> str:
+    """A count with the word that agrees with it, so a step line reads as English."""
+    if count == 1:
+        return str(count) + " " + singular
+    return str(count) + " " + plural_form
+
+
 def edge_lines(edges: List[Dict[str, Any]], index: Dict[str, Any]) -> List[str]:
     """One readable line per edge, with the evidence the edge carries."""
     lines = []
@@ -405,8 +412,8 @@ def tool_graph_lookup(arguments: Dict[str, Any], graph: Dict[str, Any]) -> Dict[
         if chunk_id and chunk_id not in chunk_ids:
             chunk_ids.append(chunk_id)
     return {"text": "\n".join(lines), "chunk_ids": chunk_ids, "entity_ids": walked["nodes"],
-            "note": "walked " + str(len(walked["edges"])) + " edges from "
-                    + str(len(start_ids)) + " entities"}
+            "note": "walked " + plural(len(walked["edges"]), "edge", "edges") + " from "
+                    + plural(len(start_ids), "entity", "entities")}
 
 
 def cosine(left: List[float], right: List[float]) -> float:
@@ -507,7 +514,7 @@ def tool_vector_search(arguments: Dict[str, Any], searcher: Dict[str, Any]) -> D
                      + text[:MAX_EVIDENCE_CHARS])
         chunk_ids.append(chunk_id)
     return {"text": "\n".join(lines), "chunk_ids": chunk_ids, "entity_ids": [],
-            "note": "searched " + str(len(vectors)) + " chunks"}
+            "note": "searched " + plural(len(vectors), "chunk", "chunks")}
 
 
 def tool_fetch_chunk(arguments: Dict[str, Any], chunks: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:

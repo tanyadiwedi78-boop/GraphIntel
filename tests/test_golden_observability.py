@@ -16,7 +16,8 @@ from scripts import summarize_golden_run
 from scripts.run_golden_extraction import run
 
 otel = pytest.importorskip('opentelemetry')
-from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+exporter_module = pytest.importorskip('opentelemetry.sdk.trace.export.in_memory_span_exporter')
+InMemorySpanExporter = exporter_module.InMemorySpanExporter
 
 
 def base_config(tmp_path, chunks_document):

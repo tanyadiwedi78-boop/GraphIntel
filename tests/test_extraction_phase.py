@@ -2513,3 +2513,16 @@ def test_ask_says_503_with_the_reason_when_the_graph_is_not_ready(tmp_path, monk
 def not_ready():
     """The runtime builder when the graph has not been built yet."""
     return None, "no resolved entities at data/extraction_phase/entities.json; run 04 first"
+
+
+def test_a_step_line_counts_one_entity_and_two_edges_in_english():
+    assert agent_step.plural(1, "entity", "entities") == "1 entity"
+    assert agent_step.plural(2, "entity", "entities") == "2 entities"
+    assert agent_step.plural(0, "edge", "edges") == "0 edges"
+    entities = [{"canonical_id": "acme_corp", "canonical_name": "Acme Corp",
+                 "aliases": [], "type": "ORGANIZATION"}]
+    edges = [{"source_id": "acme_corp", "target_id": "widget_labs", "type": "DEPENDS_ON",
+              "evidence": QUOTE, "fiscal_year": 2026, "source_chunk_id": "c1"}]
+    graph = agent_step.graph_index(entities, edges)
+    result = agent_step.tool_graph_lookup({"entities": ["Acme Corp"], "hops": 1}, graph)
+    assert result["note"] == "walked 1 edge from 1 entity"
