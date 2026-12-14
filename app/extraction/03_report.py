@@ -281,6 +281,20 @@ def record_paths() -> List[Path]:
     return paths
 
 
+def rate_limit_rows(providers: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """One row per provider that hit a limit, so the two kinds are never added together."""
+    rows = []
+    for provider in providers:
+        waits = int(provider.get("minute_limits") or 0)
+        days = int(provider.get("daily_limits") or 0)
+        skips = int(provider.get("throttle_skips") or 0)
+        if not waits and not days and not skips:
+            continue
+        rows.append({"provider": provider.get("provider"), "minute_limits": waits,
+                     "daily_limits": days, "throttle_skips": skips})
+    return rows
+
+
 def load_records() -> List[Dict[str, Any]]:
     """Every written record, from the single file or the per-provider files."""
     records = []
@@ -588,6 +602,20 @@ def markdown_report(report: Dict[str, Any]) -> str:
     for row in report["preflight"]:
         lines.append("| " + row["rule"] + " | " + str(row["count"]) + " | " + row["outcome"] + " |")
     lines.append("")
+    limits = report.get("rate_limits") or []
+    if limits:
+        lines.append("## Rate limits by provider")
+        lines.append("")
+        lines.append("A per-minute limit clears in seconds and is waited out; a per-day limit "
+                     "waits for UTC midnight and stops that provider for the run.")
+        lines.append("")
+        lines.append("| provider | per-minute waits | daily limits | skipped for the run |")
+        lines.append("| --- | --- | --- | --- |")
+        for row in limits:
+            lines.append("| " + row["provider"] + " | " + str(row["minute_limits"]) + " | "
+                         + str(row["daily_limits"]) + " | "
+                         + ("yes" if row["throttle_skips"] else "no") + " |")
+        lines.append("")
     yields = report.get("yield") or {}
     if yields:
         lines.append("## Relationship yield, every record in the file")
@@ -737,6 +765,11 @@ def print_report(report: Dict[str, Any], show: int) -> None:
               + row["reason"])
         if row["example"]:
             print("        example: " + row["example"])
+    limits = report.get("rate_limits") or []
+    for row in limits:
+        print("  " + str(row["provider"]).ljust(12) + str(row["minute_limits"]) + " per-minute "
+              "waits, " + str(row["daily_limits"]) + " daily limits, "
+              + ("skipped for this run" if row["throttle_skips"] else "not skipped"))
     yields = report.get("yield") or {}
     if yields:
         print("  relationship yield, every record in the file")
@@ -809,6 +842,7 @@ def main(argv: List[str] = None) -> int:
         row["valid_json_percent"] = percent(row.get("json_parsed", 0), row["attempted"])
         row["schema_valid_percent"] = percent(row["valid"], row["attempted"])
     report["accuracy"] = accuracy_block(args.labels)
+    report["rate_limits"] = rate_limit_rows(report["providers"])
     records = load_records()
     report["yield"] = yield_block(records)
     report["yield_versions"] = versions_of_records(records)

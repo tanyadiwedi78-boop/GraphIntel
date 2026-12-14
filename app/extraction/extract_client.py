@@ -28,6 +28,26 @@ from app.extraction.providers import (CallFailure, JSONProvider, error_body_text
                                       transport_detail, transport_kind)
 
 SCHEMA_MODE = "schema"
+
+
+def retry_after_seconds(value: Optional[str]) -> Optional[float]:
+    """The Retry-After header as seconds, or None when it is absent or an HTTP date.
+
+    A provider that says how long to wait is obeyed; one that sends a date instead is
+    left to the ordinary backoff rather than parsed into a wrong number.
+    """
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        seconds = float(text)
+    except ValueError:
+        return None
+    if seconds < 0:
+        return None
+    return seconds
 JSON_OBJECT_MODE = "json_object"
 
 
@@ -112,7 +132,9 @@ class Client:
                 status = response.status
         except HTTPError as error:
             body_text = error_body_text(error)
-            raise CallFailure("http_failure", error.code, None,
+            raise CallFailure("http_failure", error.code,
+                              retry_after_seconds(error.headers.get("Retry-After")
+                                                  if error.headers else None),
                               provider_codes=provider_error_codes(body_text),
                               body=body_text,
                               message=provider_error_message(body_text)) from None

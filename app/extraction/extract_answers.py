@@ -52,6 +52,16 @@ COVER_MIN_MARKERS = 3
 COVER_MAX_WORDS = 200
 SLUG_STRIP = re.compile(r"[^a-z0-9]+")
 MAX_REASON_CHARS = 90
+# A 429 names which of the provider's limits was hit. The per-minute ones clear in
+# seconds, the per-day ones wait for UTC midnight, so they cannot be handled the same way.
+LIMIT_PER_DAY_MARKERS = ("requests per day", "tokens per day", "(rpd)", "(tpd)",
+                         "per day", "daily limit", "daily quota", "per-day")
+LIMIT_PER_MINUTE_MARKERS = ("requests per minute", "tokens per minute", "(rpm)", "(tpm)",
+                            "per minute", "per-minute", "too many requests", "rate limit")
+# A retry-after this long is a day-scale wait even when the body says nothing.
+RETRY_AFTER_DAILY_SECONDS = 300.0
+# How many minute-limits in a row before this provider is set aside for the rest of the run.
+MAX_MINUTE_LIMITS = 5
 MAX_SLOWDOWN = 8.0
 CHARS_PER_TOKEN = 4
 
@@ -473,6 +483,28 @@ def classify_error(error: CallFailure) -> str:
     return "other"
 
 
+def limit_type(error: CallFailure) -> str:
+    """Whether a 429 names a per-minute throttle or a per-day exhaustion.
+
+    The status alone cannot tell them apart, and treating a momentary throttle as
+    exhaustion shuts a healthy provider off for the whole run. So the body is read for
+    the limit it names, and a retry-after long enough to be a day-scale wait counts as a
+    daily limit too. With no usable signal the answer is per_minute: a wrongly retried
+    call costs one request, a wrongly tripped breaker costs the run.
+    """
+    text = (str(error.message or "") + " " + str(error.body or "")).lower()
+    for marker in LIMIT_PER_DAY_MARKERS:
+        if marker in text:
+            return "per_day"
+    for marker in LIMIT_PER_MINUTE_MARKERS:
+        if marker in text:
+            return "per_minute"
+    wait = error.retry_after
+    if isinstance(wait, (int, float)) and float(wait) >= RETRY_AFTER_DAILY_SECONDS:
+        return "per_day"
+    return "per_minute"
+
+
 def breaker_reason(error: CallFailure) -> str:
     """The reason a provider must stop for the rest of the run, or an empty string."""
     if error.status == 401:
@@ -545,10 +577,12 @@ def new_run(spec: Dict[str, Any]) -> Dict[str, Any]:
                 "breaker_trips": 0, "json_object_switches": 0, "skipped_checkpoint": 0,
                 "json_parsed": 0, "entities_total": 0, "relationships_total": 0,
                 "reused_accepted": 0, "reused_rejected": 0, "boilerplate_records": 0,
-                "generation_seconds": 0.0, "probe_requests": 0, "examples": {}}
+                "generation_seconds": 0.0, "probe_requests": 0, "examples": {},
+                "minute_limits": 0, "minute_streak": 0, "daily_limits": 0,
+                "throttle_skips": 0}
     return {"spec": spec, "counters": counters, "edge": empty_edges(), "slowdown": 1.0,
-            "breaker": "", "status": "ran", "records": 0, "requests": 0, "latencies": [],
-            "probe": "not probed"}
+            "breaker": "", "skipped": False, "status": "ran", "records": 0, "requests": 0,
+            "latencies": [], "probe": "not probed", "last_limit": ""}
 
 
 def count_reason(run: Dict[str, Any], reason: str) -> None:

@@ -21,13 +21,15 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from app.extraction import result_cache
-from app.extraction.extract_answers import (backoff_seconds, breaker_reason, classify_error,
+from app.extraction.extract_answers import (MAX_MINUTE_LIMITS, backoff_seconds, breaker_reason,
+                                            classify_error, limit_type,
                                             count_kind, count_reason, daily_cap_reached,
                                             fiscal_year_of, judge_answer, new_run,
                                             remember_example, reserved_tokens, served_model_of,
                                             slow_down, token_counts)
 from app.extraction.extract_client import Client, is_quota_message, rejects_strict_schema
-from app.extraction.extract_prompts import PROMPT_VERSION, TEMPERATURE, user_message
+from app.extraction.extract_prompts import (MAX_BACKOFF_SECONDS, PROMPT_VERSION, TEMPERATURE,
+                                            user_message)
 from app.extraction.pacer import Pacer
 from app.extraction.providers import CallFailure
 
@@ -134,7 +136,7 @@ def record_for(prepared: Dict[str, Any], judged: Dict[str, Any]) -> Dict[str, An
 def trace_row(spec: Dict[str, Any], prepared: Dict[str, Any], run_id: str, key: str,
               settings: Dict[str, Any], judged: Optional[Dict[str, Any]],
               result: Optional[Dict[str, Any]], latency: Optional[float],
-              mode: str) -> Dict[str, Any]:
+              mode: str, limit: str = "") -> Dict[str, Any]:
     """The call facts: provider, tokens, latency, cache key, and what the answer scored."""
     tokens = {"input": None, "output": None}
     served = spec["model"]
@@ -151,6 +153,7 @@ def trace_row(spec: Dict[str, Any], prepared: Dict[str, Any], run_id: str, key: 
             "accepted": bool(judged and judged["accepted"]),
             "empty": bool(judged and judged["empty"]),
             "reasons": list(judged["reasons"]) if judged else [],
+            "limit_type": limit,
             "fiscal_year": fiscal_year_of(prepared["chunk"]),
             "extracted_at": datetime.now(timezone.utc).isoformat()}
 
@@ -170,6 +173,10 @@ async def call_in_provider_slot(run: Dict[str, Any], client: Client,
         if run["breaker"]:
             # The breaker is checked again here, after waiting, because every task
             # passes the first check before the first call has even returned.
+            return {"result": None, "error": None, "stopped": True}
+        if run["skipped"]:
+            # Same reason as the breaker: a provider set aside for too many minute limits
+            # must not be asked again by the tasks already queued behind this slot.
             return {"result": None, "error": None, "stopped": True}
         await settings["pacer"].acquire(reserved_tokens(prepared["text"]))
         run["requests"] = run["requests"] + 1
@@ -223,6 +230,14 @@ async def probe_format(run: Dict[str, Any], client: Client,
         return "ladder"
 
 
+def wait_seconds(error: CallFailure, attempt: int) -> float:
+    """How long to wait before the next attempt: the provider's retry-after when it says."""
+    wait = error.retry_after
+    if isinstance(wait, (int, float)) and float(wait) > 0:
+        return min(float(wait), MAX_BACKOFF_SECONDS)
+    return backoff_seconds(attempt)
+
+
 async def call_with_retries(run: Dict[str, Any], client: Client, prepared: Dict[str, Any],
                             settings: Dict[str, Any]) -> Dict[str, Any]:
     """Attempts with jittered backoff on a refusal, and a breaker on the reasons retries cannot fix."""
@@ -233,12 +248,17 @@ async def call_with_retries(run: Dict[str, Any], client: Client, prepared: Dict[
         if run["breaker"]:
             return {"result": None, "kind": "breaker", "retries": retries,
                     "error": run["breaker"]}
+        if run["skipped"]:
+            return {"result": None, "kind": "throttled", "retries": retries,
+                    "error": run["status"]}
         outcome = await call_once(run, client, prepared, settings)
         if outcome.get("stopped"):
             run["edge"]["breaker_trip"] = run["edge"]["breaker_trip"] + 1
             return {"result": None, "kind": "breaker", "retries": retries,
                     "error": run["breaker"]}
         if outcome["error"] is None:
+            run["counters"]["minute_streak"] = 0
+            run["last_limit"] = ""
             return {"result": outcome["result"], "kind": "", "retries": retries, "error": ""}
         last = outcome["error"]
         kind = classify_error(last)
@@ -247,20 +267,43 @@ async def call_with_retries(run: Dict[str, Any], client: Client, prepared: Dict[
             run["breaker"] = reason
             run["status"] = "stopped: " + reason
             return {"result": None, "kind": kind, "retries": retries, "error": str(last)}
+        if kind == "rate_limit":
+            # A 429 names which limit was hit. A daily one waits for UTC midnight and stops
+            # this provider; a per-minute one clears in seconds and must not.
+            limit = limit_type(last)
+            run["last_limit"] = limit
+            if limit == "per_day":
+                run["counters"]["daily_limits"] = run["counters"]["daily_limits"] + 1
+                run["breaker"] = "daily limit reached"
+                run["status"] = "stopped: daily limit reached"
+                return {"result": None, "kind": kind, "retries": retries, "error": str(last)}
+            run["counters"]["minute_limits"] = run["counters"]["minute_limits"] + 1
+            run["counters"]["minute_streak"] = run["counters"]["minute_streak"] + 1
+            if run["counters"]["minute_streak"] > MAX_MINUTE_LIMITS:
+                # A provider this saturated would stall the run, so it is set aside rather
+                # than tripping the breaker: the next provider takes its chunks.
+                if not run["skipped"]:
+                    run["counters"]["throttle_skips"] = run["counters"]["throttle_skips"] + 1
+                run["skipped"] = True
+                run["status"] = ("skipped: " + str(MAX_MINUTE_LIMITS)
+                                 + " per-minute limits in a row")
+                return {"result": None, "kind": "throttled", "retries": retries,
+                        "error": str(last)}
+            run["counters"]["refusals"] = run["counters"]["refusals"] + 1
+            slow_down(run)
+            settings["pacer"].rpm = max(0.1, settings["pacer"].rpm / 2.0)
+            pause = wait_seconds(last, attempt)
+            run["counters"]["waited_seconds"] = run["counters"]["waited_seconds"] + pause
+            await asyncio.sleep(pause)
+            retries = retries + 1
+            run["counters"]["retried"] = run["counters"]["retried"] + 1
+            continue
         if is_quota_message(last):
+            # A quota or payment wall that is not a 429: no retry can fix it.
             run["breaker"] = "quota exhausted"
             run["status"] = "stopped: quota exhausted"
             return {"result": None, "kind": kind, "retries": retries, "error": str(last)}
-        if kind != "rate_limit":
-            return {"result": None, "kind": kind, "retries": retries, "error": str(last)}
-        run["counters"]["refusals"] = run["counters"]["refusals"] + 1
-        slow_down(run)
-        settings["pacer"].rpm = max(0.1, settings["pacer"].rpm / 2.0)
-        pause = backoff_seconds(attempt)
-        run["counters"]["waited_seconds"] = run["counters"]["waited_seconds"] + pause
-        await asyncio.sleep(pause)
-        retries = retries + 1
-        run["counters"]["retried"] = run["counters"]["retried"] + 1
+        return {"result": None, "kind": kind, "retries": retries, "error": str(last)}
     kind = "unknown"
     message = "no attempt was made"
     if last is not None:
@@ -331,6 +374,8 @@ async def run_chunk(run: Dict[str, Any], client: Client, prepared: Dict[str, Any
     if run["breaker"]:
         run["edge"]["breaker_trip"] = run["edge"]["breaker_trip"] + 1
         return
+    if run["skipped"]:
+        return
     if daily_cap_reached(run):
         run["breaker"] = "daily request cap reached"
         run["status"] = "stopped: daily request cap reached"
@@ -380,7 +425,8 @@ async def run_chunk(run: Dict[str, Any], client: Client, prepared: Dict[str, Any
         if outcome["kind"] == "auth":
             run["edge"]["model_rejected"] = run["edge"]["model_rejected"] + 1
         await settings["writer"].write_trace(trace_row(run["spec"], prepared, run_id, key,
-                                                       settings, None, None, latency, "failed"))
+                                                       settings, None, None, latency, "failed",
+                                                       run["last_limit"]))
         return
     result = outcome["result"]
     tokens = token_counts(result.get("usage"))
@@ -504,6 +550,9 @@ def provider_row(run: Dict[str, Any]) -> Dict[str, Any]:
             "breaker_trips": counters["breaker_trips"], "breaker_reason": run["breaker"],
             "json_object_switches": counters["json_object_switches"],
             "skipped_checkpoint": counters["skipped_checkpoint"],
+            "minute_limits": counters["minute_limits"],
+            "daily_limits": counters["daily_limits"],
+            "throttle_skips": counters["throttle_skips"],
             "input_tokens": counters["input_tokens"],
             "output_tokens": counters["output_tokens"],
             "latency_p50": latency_percentile(latencies, 50),

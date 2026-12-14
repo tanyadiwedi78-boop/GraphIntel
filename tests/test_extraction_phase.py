@@ -635,14 +635,16 @@ def test_a_401_trips_the_breaker_and_the_rest_of_the_chunks_are_not_sent(tmp_pat
     assert run["edge"]["breaker_trip"] >= 1
 
 
-def test_a_quota_message_trips_the_breaker_without_burning_retries(tmp_path):
+def test_a_429_that_names_no_period_is_a_minute_limit_not_a_wall(tmp_path):
+    # It used to trip the breaker, which is exactly the bug: a 429 with no period named
+    # is far more often a minute throttle than a day that is spent.
     FakeClient.reset({"gemini": [CallFailure("http_failure", 429, None,
                                              message="free tier quota exhausted")]})
-    runs, trace = run_once(tmp_path, prepared_chunks(3), [spec(concurrency=1)], attempts=3)
+    runs, trace = run_once(tmp_path, prepared_chunks(1), [spec(concurrency=1)], attempts=2)
     run = runs[0]
-    assert run["breaker"] == "quota exhausted"
-    assert len(FakeClient.calls) == 1
-    assert run["counters"]["retried"] == 0
+    assert run["breaker"] == ""
+    assert run["counters"]["minute_limits"] == 2
+    assert run["counters"]["retried"] == 2
 
 
 def test_the_daily_cap_stops_the_provider(tmp_path):
@@ -2755,3 +2757,106 @@ def test_without_the_flag_selection_is_unchanged(tmp_path, monkeypatch):
     manifest = json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))
     assert "sections" not in manifest["filters"]
     assert manifest["counts"]["dropped_by_section"] == 0
+
+
+# ------------------------------------------------ a 429 by the limit it names
+
+RPM_BODY = ('{"error": {"message": "Rate limit reached for model on requests per minute '
+            '(RPM): Limit 30, Used 30. Please try again in 2s."}}')
+RPD_BODY = ('{"error": {"message": "Rate limit reached for model on requests per day '
+            '(RPD): Limit 1000, Used 1000. Please try again in 1h2m."}}')
+
+
+def test_a_429_naming_a_per_minute_limit_waits_and_does_not_trip(tmp_path):
+    FakeClient.reset({"gemini": [CallFailure("http_failure", 429, 0.02, body=RPM_BODY),
+                                 result(answer("chunk-1"))]})
+    runs, trace = run_once(tmp_path, prepared_chunks(1), [spec(concurrency=1)], attempts=2)
+    run = runs[0]
+    assert run["breaker"] == ""
+    assert run["status"] == "ran"
+    assert run["counters"]["minute_limits"] == 1
+    assert run["counters"]["daily_limits"] == 0
+    assert run["counters"]["valid"] == 1
+    assert run["counters"]["waited_seconds"] >= 0.02
+
+
+def test_a_429_naming_a_per_day_limit_trips_the_breaker(tmp_path):
+    FakeClient.reset({"gemini": [CallFailure("http_failure", 429, 3600.0, body=RPD_BODY)]})
+    runs, trace = run_once(tmp_path, prepared_chunks(3), [spec(concurrency=1)], attempts=2)
+    run = runs[0]
+    assert run["breaker"] == "daily limit reached"
+    assert run["status"] == "stopped: daily limit reached"
+    assert run["counters"]["daily_limits"] == 1
+    assert run["counters"]["minute_limits"] == 0
+    assert len(FakeClient.calls) == 1
+
+
+def test_a_429_with_no_usable_body_waits_rather_than_tripping(tmp_path):
+    FakeClient.reset({"gemini": [CallFailure("http_failure", 429, None, body=""),
+                                 result(answer("chunk-1"))]})
+    runs, trace = run_once(tmp_path, prepared_chunks(1), [spec(concurrency=1)], attempts=2)
+    run = runs[0]
+    assert run["breaker"] == ""
+    assert run["counters"]["minute_limits"] == 1
+    assert run["counters"]["valid"] == 1
+
+
+def test_the_limit_type_is_read_from_the_message():
+    minute = CallFailure("http_failure", 429, None, body=RPM_BODY)
+    day = CallFailure("http_failure", 429, None, body=RPD_BODY)
+    silent = CallFailure("http_failure", 429, None, body="")
+    long_wait = CallFailure("http_failure", 429, 900.0, body="")
+    assert answers.limit_type(minute) == "per_minute"
+    assert answers.limit_type(day) == "per_day"
+    assert answers.limit_type(silent) == "per_minute"
+    assert answers.limit_type(long_wait) == "per_day"
+
+
+def test_too_many_minute_limits_in_a_row_skip_the_provider_without_tripping(tmp_path):
+    FakeClient.reset({"gemini": [CallFailure("http_failure", 429, 0.0, body=RPM_BODY)]})
+    runs, trace = run_once(tmp_path, prepared_chunks(10), [spec(concurrency=1)], attempts=1)
+    run = runs[0]
+    assert run["breaker"] == ""
+    assert run["skipped"] is True
+    assert run["status"].startswith("skipped:")
+    assert run["counters"]["throttle_skips"] == 1
+    assert run["counters"]["minute_limits"] >= answers.MAX_MINUTE_LIMITS
+    assert len(FakeClient.calls) <= len(prepared_chunks(10))
+
+
+def test_the_trace_row_records_which_limit_the_429_named(tmp_path):
+    FakeClient.reset({"gemini": [CallFailure("http_failure", 429, 0.0, body=RPD_BODY)]})
+    runs, trace = run_once(tmp_path, prepared_chunks(1), [spec(concurrency=1)], attempts=1)
+    rows = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
+    assert rows[0]["limit_type"] == "per_day"
+    assert rows[0]["accepted"] is False
+
+
+def test_the_report_counts_each_limit_type_separately():
+    state = report_state([dict(provider_row("groq"), minute_limits=2, daily_limits=0,
+                               throttle_skips=0),
+                          dict(provider_row("gemini"), minute_limits=0, daily_limits=1,
+                               throttle_skips=0)])
+    report = report_step.build_report(state)
+    report["rate_limits"] = report_step.rate_limit_rows(report["providers"])
+    markdown = report_step.markdown_report(report)
+    assert "## Rate limits by provider" in markdown
+    assert "| groq | 2 | 0 | no |" in markdown
+    assert "| gemini | 0 | 1 | no |" in markdown
+
+
+def test_the_run_prints_the_limit_line_for_a_wait_and_for_a_daily_trip(capsys):
+    waited = {"spec": {"provider": "groq"}, "status": "ran", "breaker": "", "skipped": False,
+              "counters": {"minute_limits": 2, "daily_limits": 0, "throttle_skips": 0}}
+    assert extract_step.limit_line("groq", waited) == ("  groq: 2 per-minute waits, breaker "
+                                                       "not tripped")
+    tripped = {"spec": {"provider": "groq"}, "status": "stopped: daily limit reached",
+               "breaker": "daily limit reached", "skipped": False,
+               "counters": {"minute_limits": 0, "daily_limits": 1, "throttle_skips": 0}}
+    assert extract_step.limit_line("groq", tripped) == ("  groq: 0 per-minute waits, 1 daily "
+                                                        "limit, breaker tripped (daily limit "
+                                                        "reached)")
+    skipped = {"spec": {"provider": "groq"}, "status": "skipped: 5 per-minute limits in a row",
+               "breaker": "", "skipped": True,
+               "counters": {"minute_limits": 6, "daily_limits": 0, "throttle_skips": 1}}
+    assert "provider skipped for this run" in extract_step.limit_line("groq", skipped)

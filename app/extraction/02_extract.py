@@ -375,6 +375,22 @@ def edge_count(state: Dict[str, Any], name: str) -> int:
     return int((state.get("edge_cases") or {}).get(name, 0))
 
 
+def limit_line(provider: str, run: Dict[str, Any]) -> str:
+    """One line saying which limit the provider hit, so a throttle is never read as a wall."""
+    counters = run["counters"]
+    waits = int(counters.get("minute_limits") or 0)
+    days = int(counters.get("daily_limits") or 0)
+    if run.get("skipped"):
+        return ("  " + provider + ": " + str(waits) + " per-minute limits in a row, provider "
+                "skipped for this run; its chunks go to the next provider")
+    if days:
+        return ("  " + provider + ": " + str(waits) + " per-minute waits, "
+                + str(days) + " daily limit, breaker tripped (daily limit reached)")
+    if waits == 1:
+        return "  " + provider + ": 1 per-minute wait, breaker not tripped"
+    return "  " + provider + ": " + str(waits) + " per-minute waits, breaker not tripped"
+
+
 def print_summary(state: Dict[str, Any]) -> None:
     """The numbers a person reads before trusting the run."""
     print("")
@@ -569,6 +585,8 @@ def main(argv: List[str] = None) -> int:
         if args.mode == "chain" and run["breaker"]:
             print(spec["provider"] + " stopped: " + run["breaker"]
                   + "; the chunks it did not reach go to the next provider")
+        if run["counters"].get("minute_limits") or run["counters"].get("daily_limits"):
+            print(limit_line(spec["provider"], run))
     writer.close()
     if args.export_json:
         for path in record_files():
