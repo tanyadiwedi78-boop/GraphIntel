@@ -396,6 +396,11 @@ async def run_chunk(run: Dict[str, Any], client: Client, prepared: Dict[str, Any
     stored = None
     if settings.get("use_cache", True):
         stored = await settings["store"].get(key)
+    else:
+        # The cache is bypassed, not cleared: count what was skipped so the run says so,
+        # and leave the stored answer alone for a resumed run to use later.
+        if await settings["store"].get(key) is not None:
+            counters["cache_ignored"] = counters["cache_ignored"] + 1
     if isinstance(stored, str):
         cached = json.loads(stored)
         counters["cached"] = counters["cached"] + 1
@@ -482,9 +487,12 @@ async def run_chunk(run: Dict[str, Any], client: Client, prepared: Dict[str, Any
             judged["relationships"])
         await settings["writer"].write_record(settings["record_path"],
                                               record_for(prepared, judged))
-        await settings["store"].set(key, json.dumps({"accepted": True, "empty": judged["empty"],
-                                                     "reasons": [], "entities": judged["entities"],
-                                                     "relationships": judged["relationships"]}))
+        if settings.get("use_cache", True):
+            await settings["store"].set(key, json.dumps({"accepted": True,
+                                                         "empty": judged["empty"],
+                                                         "reasons": [],
+                                                         "entities": judged["entities"],
+                                                         "relationships": judged["relationships"]}))
         settings["accepted"].add(prepared["chunk_id"])
     else:
         counters["schema_errors"] = counters["schema_errors"] + 1

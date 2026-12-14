@@ -3020,3 +3020,41 @@ def test_no_cache_really_calls_again_and_the_default_still_reuses(tmp_path):
     assert len(FakeClient.calls) == 1
     run_once(tmp_path, chunks, [spec(concurrency=1)], store=store, use_cache=False)
     assert len(FakeClient.calls) == 2
+
+
+def test_no_cache_calls_the_provider_and_writes_nothing_to_the_cache(tmp_path):
+    FakeClient.reset()
+    store = result_cache.FileStore(tmp_path / "cache.jsonl")
+    chunks = prepared_chunks(1)
+    first, trace = run_once(tmp_path, chunks, [spec(concurrency=1)], store=store)
+    assert len(FakeClient.calls) == 1
+    assert first[0]["counters"]["valid"] == 1
+    stored_before = (tmp_path / "cache.jsonl").read_text(encoding="utf-8")
+    second, trace = run_once(tmp_path, chunks, [spec(concurrency=1)], store=store)
+    assert len(FakeClient.calls) == 1
+    assert second[0]["counters"]["reused"] == 1
+    third, trace = run_once(tmp_path, chunks, [spec(concurrency=1)], store=store,
+                            use_cache=False)
+    assert len(FakeClient.calls) == 2
+    assert third[0]["counters"]["reused"] == 0
+    assert third[0]["counters"]["cache_ignored"] == 1
+    assert third[0]["counters"]["valid"] == 1
+    assert (tmp_path / "cache.jsonl").read_text(encoding="utf-8") == stored_before
+
+
+def test_a_bypassed_cache_is_printed_and_recorded(capsys):
+    state = {"mode": "chain",
+             "chunks": {"selected": 5, "prepared": 5, "for_this_run": 5, "limit": 0,
+                        "dropped_short": 0, "skipped_checkpoint": 0, "records_written": 5,
+                        "never_extracted": 0, "by_provider": {}},
+             "reconciliation": {"skipped_checkpoint": 0, "records_written": 5,
+                                "never_extracted": 0, "sum": 5, "in_run": 5, "ok": True,
+                                "difference": 0},
+             "preflight": {"boilerplate_empty": 0, "boilerplate_cover_page": 0,
+                           "boilerplate_furniture": 0},
+             "providers": [], "edge_cases": {},
+             "cache": {"bypassed": True, "ignored": 4}}
+    extract_step.print_summary(state)
+    printed = capsys.readouterr().out
+    assert "answer cache bypassed" in printed
+    assert "4 stored answers ignored, nothing written to it" in printed

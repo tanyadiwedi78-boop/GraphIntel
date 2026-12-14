@@ -622,6 +622,7 @@ def new_run(spec: Dict[str, Any]) -> Dict[str, Any]:
                 "generation_seconds": 0.0, "probe_requests": 0, "examples": {},
                 "minute_limits": 0, "minute_streak": 0, "daily_limits": 0,
                 "throttle_skips": 0, "evidence_rejected": 0, "entity_only": 0,
+                "cache_ignored": 0,
                 "failed_examples": {}}
     return {"spec": spec, "counters": counters, "edge": empty_edges(), "slowdown": 1.0,
             "breaker": "", "skipped": False, "status": "ran", "records": 0, "requests": 0,

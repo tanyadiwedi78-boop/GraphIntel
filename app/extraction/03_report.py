@@ -623,6 +623,12 @@ def markdown_report(report: Dict[str, Any]) -> str:
     for row in report["preflight"]:
         lines.append("| " + row["rule"] + " | " + str(row["count"]) + " | " + row["outcome"] + " |")
     lines.append("")
+    cache = report.get("cache") or {}
+    if cache.get("bypassed"):
+        lines.append("The answer cache was bypassed for this run: "
+                     + str(cache.get("ignored")) + " stored answers were ignored and nothing "
+                     "was written to it.")
+        lines.append("")
     zeroes = report.get("zero_relationship") or {}
     if zeroes:
         lines.append("## Where relationships went")
@@ -807,6 +813,16 @@ def print_report(report: Dict[str, Any], show: int) -> None:
               + row["reason"])
         if row["example"]:
             print("        example: " + row["example"])
+    cache = report.get("cache") or {}
+    if cache.get("bypassed"):
+        lines.append("The answer cache was bypassed for this run: "
+                     + str(cache.get("ignored")) + " stored answers were ignored and nothing "
+                     "was written to it.")
+        lines.append("")
+    cache = report.get("cache") or {}
+    if cache.get("bypassed"):
+        print("  " + "answer cache bypassed".ljust(40) + str(cache.get("ignored"))
+              + " stored answers ignored")
     zeroes = report.get("zero_relationship") or {}
     if zeroes:
         print("  " + "entities but no relationships".ljust(40) + str(zeroes["entity_only"]))
@@ -891,6 +907,7 @@ def main(argv: List[str] = None) -> int:
     report["accuracy"] = accuracy_block(args.labels)
     report["rate_limits"] = rate_limit_rows(report["providers"])
     report["zero_relationship"] = zero_relationship_rows(report["providers"])
+    report["cache"] = state.get("cache") or {}
     report["failed_bodies"] = failed_body_rows(report["providers"])
     records = load_records()
     report["yield"] = yield_block(records)

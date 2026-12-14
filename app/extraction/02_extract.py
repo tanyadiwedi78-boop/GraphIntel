@@ -443,6 +443,10 @@ def print_summary(state: Dict[str, Any]) -> None:
           + str(state["preflight"].get("boilerplate_cover_page", 0)))
     print("  " + "  furniture rule".ljust(40)
           + str(state["preflight"].get("boilerplate_furniture", 0)))
+    cache = state.get("cache") or {}
+    if cache.get("bypassed"):
+        print("  " + "answer cache bypassed".ljust(40) + str(cache.get("ignored", 0))
+              + " stored answers ignored, nothing written to it")
     print("  " + "records written".ljust(40) + str(chunks["records_written"]))
     print("  " + "chunks never extracted".ljust(40) + str(chunks["never_extracted"]))
     print("  " + "already recorded, skipped".ljust(40) + str(chunks["skipped_checkpoint"]))
@@ -630,10 +634,14 @@ def main(argv: List[str] = None) -> int:
     written = writer.written
     edge["duplicate_record_skipped"] = writer.duplicates
     pilot_yield = pilot_yield_block(writer.by_form, rows)
+    cache_ignored = 0
+    for row in rows:
+        cache_ignored = cache_ignored + int(row.get("cache_ignored") or 0)
     state = summarise(rows, args.mode, prepared_total, prep_counts, edge, prepared, done,
                       written, resumed, args.limit, skipped_in_run, pilot)
     state["run_id"] = run_id
     state["pilot_yield"] = pilot_yield
+    state["cache"] = {"bypassed": not args.use_cache, "ignored": cache_ignored}
     state["settings"] = {"concurrency": args.concurrency, "attempts": args.attempts,
                          "temperature": TEMPERATURE, "max_output_tokens": MAX_OUTPUT_TOKENS,
                          "max_entities": MAX_ENTITIES, "max_relationships": MAX_RELATIONSHIPS,
