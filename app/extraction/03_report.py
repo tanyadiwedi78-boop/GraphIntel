@@ -288,7 +288,13 @@ def zero_relationship_rows(providers: List[Dict[str, Any]]) -> Dict[str, int]:
     for provider in providers:
         entity_only = entity_only + int(provider.get("entity_only") or 0)
         evidence = evidence + int(provider.get("evidence_rejected") or 0)
-    return {"entity_only": entity_only, "evidence_rejected": evidence}
+    retried = 0
+    failed = 0
+    for provider in providers:
+        retried = retried + int(provider.get("truncated_retried") or 0)
+        failed = failed + int(provider.get("truncated_failed") or 0)
+    return {"entity_only": entity_only, "evidence_rejected": evidence,
+            "truncated_retried": retried, "truncated_failed": failed}
 
 
 def failed_body_rows(providers: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -639,6 +645,10 @@ def markdown_report(report: Dict[str, Any]) -> str:
                      + str(zeroes["entity_only"]) + " |")
         lines.append("| relationships rejected for evidence not in the chunk | "
                      + str(zeroes["evidence_rejected"]) + " |")
+        lines.append("| truncated, retried at a higher cap | "
+                     + str(zeroes["truncated_retried"]) + " |")
+        lines.append("| still truncated after the retry | "
+                     + str(zeroes["truncated_failed"]) + " |")
         lines.append("")
     failures = report.get("failed_bodies") or []
     if failures:
@@ -828,6 +838,8 @@ def print_report(report: Dict[str, Any], show: int) -> None:
         print("  " + "entities but no relationships".ljust(40) + str(zeroes["entity_only"]))
         print("  " + "relationships rejected for evidence".ljust(40)
               + str(zeroes["evidence_rejected"]))
+        print("  " + "truncated, retried at a higher cap".ljust(40)
+              + str(zeroes["truncated_retried"]))
     limits = report.get("rate_limits") or []
     for row in limits:
         print("  " + str(row["provider"]).ljust(12) + str(row["minute_limits"]) + " per-minute "

@@ -525,6 +525,32 @@ def classify_error(error: CallFailure) -> str:
     return "other"
 
 
+TRUNCATION_MARKERS = ("max completion tokens", "max_completion_tokens", "maximum output tokens",
+                      "max output tokens", "max_tokens", "output was truncated",
+                      "truncated to fit", "cut off at the output")
+TRUNCATION_REASONS = ("length", "max_tokens", "max_output_tokens", "max_tokens_reached")
+
+
+def truncated_response(result: Optional[Dict[str, Any]]) -> bool:
+    """True when the provider says it stopped at the output cap rather than finishing."""
+    if not isinstance(result, dict):
+        return False
+    return str(result.get("finish_reason") or "").strip().lower() in TRUNCATION_REASONS
+
+
+def truncated_failure(info: Dict[str, Any]) -> bool:
+    """True when a failed call failed because the answer was cut off at the cap."""
+    if not isinstance(info, dict):
+        return False
+    if str(info.get("finish_reason") or "").strip().lower() in TRUNCATION_REASONS:
+        return True
+    text = (str(info.get("message") or "") + " " + str(info.get("body_excerpt") or "")).lower()
+    for marker in TRUNCATION_MARKERS:
+        if marker in text:
+            return True
+    return False
+
+
 def limit_type(error: CallFailure) -> str:
     """Whether a 429 names a per-minute throttle or a per-day exhaustion.
 
@@ -622,7 +648,7 @@ def new_run(spec: Dict[str, Any]) -> Dict[str, Any]:
                 "generation_seconds": 0.0, "probe_requests": 0, "examples": {},
                 "minute_limits": 0, "minute_streak": 0, "daily_limits": 0,
                 "throttle_skips": 0, "evidence_rejected": 0, "entity_only": 0,
-                "cache_ignored": 0,
+                "cache_ignored": 0, "truncated_retried": 0, "truncated_failed": 0,
                 "failed_examples": {}}
     return {"spec": spec, "counters": counters, "edge": empty_edges(), "slowdown": 1.0,
             "breaker": "", "skipped": False, "status": "ran", "records": 0, "requests": 0,

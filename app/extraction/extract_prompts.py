@@ -25,7 +25,11 @@ PROMPT_VERSION = "canonical-id-v5"
 
 MAX_ENTITIES = 8
 MAX_RELATIONSHIPS = 12
-MAX_OUTPUT_TOKENS = 450
+# Sized for the shape this asks for, not copied from a screenshot: eight entities with a
+# description and aliases plus twelve relationships each carrying an evidence quote, with
+# the JSON scaffolding, runs past 1,200 tokens; 1,500 leaves room without inviting a
+# model to ramble. The entity and relationship caps stay at 8 and 12.
+MAX_OUTPUT_TOKENS = 1500
 MAX_CHUNK_CHARS = 3500
 # A chunk shorter than this is a heading or a stray line, not text that can state a
 # relationship. Digits count as words, so a financial table is never dropped for

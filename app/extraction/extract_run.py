@@ -23,7 +23,8 @@ from typing import Any, Dict, List, Optional
 from app.extraction import result_cache
 from app.extraction.extract_answers import (MAX_MINUTE_LIMITS, backoff_seconds, breaker_reason,
                                             classify_error, failure_info, limit_type,
-                                            remember_failure,
+                                            remember_failure, truncated_failure,
+                                            truncated_response,
                                             count_kind, count_reason, daily_cap_reached,
                                             fiscal_year_of, judge_answer, new_run,
                                             remember_example, reserved_tokens, served_model_of,
@@ -137,7 +138,8 @@ def record_for(prepared: Dict[str, Any], judged: Dict[str, Any]) -> Dict[str, An
 def trace_row(spec: Dict[str, Any], prepared: Dict[str, Any], run_id: str, key: str,
               settings: Dict[str, Any], judged: Optional[Dict[str, Any]],
               result: Optional[Dict[str, Any]], latency: Optional[float],
-              mode: str, limit: str = "", failure: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+              mode: str, limit: str = "", failure: Optional[Dict[str, Any]] = None,
+              cap: int = 0, escalated: bool = False) -> Dict[str, Any]:
     """The call facts: provider, tokens, latency, cache key, and what the answer scored."""
     tokens = {"input": None, "output": None}
     served = spec["model"]
@@ -155,8 +157,11 @@ def trace_row(spec: Dict[str, Any], prepared: Dict[str, Any], run_id: str, key: 
             "empty": bool(judged and judged["empty"]),
             "reasons": list(judged["reasons"]) if judged else [],
             "limit_type": limit,
+            "output_cap": cap,
+            "truncated_escalated": bool(escalated),
             "http_status": (failure or {}).get("status"),
-            "finish_reason": (failure or {}).get("finish_reason", ""),
+            "finish_reason": ((failure or {}).get("finish_reason")
+                              or str((result or {}).get("finish_reason") or "")),
             "body_excerpt": (failure or {}).get("body_excerpt", ""),
             "fiscal_year": fiscal_year_of(prepared["chunk"]),
             "extracted_at": datetime.now(timezone.utc).isoformat()}
@@ -232,6 +237,45 @@ async def probe_format(run: Dict[str, Any], client: Client,
     except CallFailure as error:
         run["probe"] = "ladder (probe failed: " + str(error)[:80] + ")"
         return "ladder"
+
+
+def truncation(outcome: Dict[str, Any]) -> bool:
+    """True when this call stopped at the output cap, whether or not text came back."""
+    if outcome.get("result") is not None:
+        return truncated_response(outcome["result"])
+    return truncated_failure(outcome.get("failure") or {})
+
+
+def failure_of_result(result: Dict[str, Any]) -> Dict[str, Any]:
+    """What a truncated answer left behind, in the shape the failure log uses."""
+    return {"kind": "truncated", "status": result.get("http_status"),
+            "finish_reason": str(result.get("finish_reason") or ""),
+            "body_excerpt": " ".join(str(result.get("raw_text") or "").split())[:300],
+            "message": "the answer was cut off at the output cap"}
+
+
+async def escalate_cap(run: Dict[str, Any], client: Client, prepared: Dict[str, Any],
+                       settings: Dict[str, Any], outcome: Dict[str, Any],
+                       cap_used: int) -> Tuple[Dict[str, Any], int, bool]:
+    """One retry at double the cap, because an answer cut off at the cap is not a bad answer.
+
+    The cap is restored afterwards, so the next chunk starts where this one did, and it
+    never goes past the provider's own ceiling.
+    """
+    original = int(getattr(client, "max_output_tokens", 0) or 0)
+    ceiling = int(settings.get("provider_ceiling") or 0)
+    target = original * 2
+    if ceiling > 0:
+        target = min(target, ceiling)
+    if original <= 0 or target <= original:
+        return outcome, cap_used, False
+    client.max_output_tokens = target
+    run["counters"]["truncated_retried"] = run["counters"]["truncated_retried"] + 1
+    try:
+        retried = await call_with_retries(run, client, prepared, settings)
+    finally:
+        client.max_output_tokens = original
+    return retried, target, True
 
 
 def wait_seconds(error: CallFailure, attempt: int) -> float:
@@ -432,10 +476,27 @@ async def run_chunk(run: Dict[str, Any], client: Client, prepared: Dict[str, Any
         return
     started = time.monotonic()
     outcome = await call_with_retries(run, client, prepared, settings)
+    cap_used = int(settings.get("output_cap") or 0)
+    escalated = False
+    if truncation(outcome):
+        outcome, cap_used, escalated = await escalate_cap(run, client, prepared, settings,
+                                                          outcome, cap_used)
     latency = round(time.monotonic() - started, 3)
     if outcome["kind"] == "breaker":
         return
     counters["attempted"] = counters["attempted"] + 1
+    if truncation(outcome):
+        # Still cut off after one bigger try: a failed call, not an answer that broke a rule.
+        info = (failure_of_result(outcome["result"]) if outcome.get("result") is not None
+                else (outcome.get("failure") or {}))
+        counters["truncated_failed"] = counters["truncated_failed"] + 1
+        counters["failed"] = counters["failed"] + 1
+        count_kind(run, "truncated")
+        remember_failure(run, "truncated", info)
+        await settings["writer"].write_trace(trace_row(run["spec"], prepared, run_id, key,
+                                                       settings, None, None, latency, "failed",
+                                                       "", info, cap_used, escalated))
+        return
     if outcome["result"] is None:
         counters["failed"] = counters["failed"] + 1
         count_kind(run, outcome["kind"])
@@ -447,7 +508,8 @@ async def run_chunk(run: Dict[str, Any], client: Client, prepared: Dict[str, Any
         await settings["writer"].write_trace(trace_row(run["spec"], prepared, run_id, key,
                                                        settings, None, None, latency, "failed",
                                                        run["last_limit"],
-                                                       outcome.get("failure") or {}))
+                                                       outcome.get("failure") or {},
+                                                       cap_used, escalated))
         return
     result = outcome["result"]
     tokens = token_counts(result.get("usage"))
@@ -511,7 +573,8 @@ async def run_chunk(run: Dict[str, Any], client: Client, prepared: Dict[str, Any
                                                      "reasons": judged["reasons"],
                                                      "entities": [], "relationships": []}))
     await settings["writer"].write_trace(trace_row(run["spec"], prepared, run_id, key, settings,
-                                                   judged, result, latency, "model"))
+                                                   judged, result, latency, "model", "",
+                                                   None, cap_used, escalated))
 
 
 async def run_provider(spec: Dict[str, Any], prepared: List[Dict[str, Any]], run_id: str,
@@ -532,6 +595,8 @@ async def run_provider(spec: Dict[str, Any], prepared: List[Dict[str, Any]], run
     accepted = set()
     settings = dict(settings_base)
     settings.update({"model": spec["model"],
+                     "output_cap": spec.get("output_cap"),
+                     "provider_ceiling": spec.get("provider_ceiling", 0),
                      "provider_sem": asyncio.Semaphore(spec["concurrency"]),
                      "pacer": Pacer(spec["rpm"], spec["tpm"]), "writer": writer,
                      "store": store,
@@ -550,6 +615,11 @@ async def run_provider(spec: Dict[str, Any], prepared: List[Dict[str, Any]], run
     for chunk_id in accepted:
         done.add(chunk_id)
     return run
+
+
+def spec_cap(run: Dict[str, Any]) -> int:
+    """The output cap this provider ran with, so a report can say which applied."""
+    return int(run["spec"].get("output_cap") or 0)
 
 
 def provider_row(run: Dict[str, Any]) -> Dict[str, Any]:

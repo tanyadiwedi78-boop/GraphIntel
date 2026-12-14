@@ -132,7 +132,8 @@ class FakeClient:
                 FakeClient.peak_in_flight = FakeClient.in_flight
         try:
             FakeClient.calls.append({"provider": self.provider, "system": system,
-                                     "user": user, "schema": schema, "mode": self.mode})
+                                     "user": user, "schema": schema, "mode": self.mode,
+                                     "max_output_tokens": self.max_output_tokens})
             if FakeClient.delay:
                 time.sleep(FakeClient.delay)
             steps = FakeClient.script.get(self.provider) or []
@@ -157,10 +158,12 @@ def chunk_id_of(user: str) -> str:
 
 
 def spec(provider: str = "gemini", model: str = "", concurrency: int = 2,
-         daily_cap: int = None, rpm: float = 60000) -> dict:
+         daily_cap: int = None, rpm: float = 60000, cap: int = 450,
+         ceiling: int = 0) -> dict:
     """One provider spec, paced fast so a test does not sleep."""
     return {"provider": provider, "model": model or (provider + "-model"),
-            "max_output_tokens": 450, "rpm": rpm, "tpm": None,
+            "max_output_tokens": cap, "output_cap": cap, "cap_source": "the test",
+            "provider_ceiling": ceiling, "rpm": rpm, "tpm": None,
             "daily_request_cap": daily_cap, "concurrency": concurrency}
 
 
@@ -3058,3 +3061,78 @@ def test_a_bypassed_cache_is_printed_and_recorded(capsys):
     printed = capsys.readouterr().out
     assert "answer cache bypassed" in printed
     assert "4 stored answers ignored, nothing written to it" in printed
+
+
+# ------------------------------------------------ truncation, and the output cap
+
+def truncated_result(text: str = '{"entities": [') -> dict:
+    """What a provider returns when it stopped at the output cap mid-JSON."""
+    return {"raw_envelope": "{}", "raw_text": text, "http_status": 200,
+            "outcome": "returned", "request_seconds": 0.01, "mode": "schema",
+            "finish_reason": "length", "usage": {"promptTokenCount": 900,
+                                                 "candidatesTokenCount": 450}}
+
+
+def test_the_output_cap_is_sized_for_the_shape_it_asks_for():
+    assert prompts.MAX_OUTPUT_TOKENS == 1500
+    assert prompts.MAX_ENTITIES == 8
+    assert prompts.MAX_RELATIONSHIPS == 12
+
+
+def test_a_truncated_answer_is_retried_once_at_double_the_cap(tmp_path):
+    FakeClient.reset({"gemini": [truncated_result(), result(answer("chunk-1"))]})
+    runs, trace = run_once(tmp_path, prepared_chunks(1), [spec(concurrency=1)])
+    run = runs[0]
+    assert len(FakeClient.calls) == 2
+    assert FakeClient.calls[0]["max_output_tokens"] == 450
+    assert FakeClient.calls[1]["max_output_tokens"] == 900
+    assert run["counters"]["truncated_retried"] == 1
+    assert run["counters"]["truncated_failed"] == 0
+    assert run["counters"]["valid"] == 1
+    rows = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
+    assert rows[-1]["truncated_escalated"] is True
+    assert rows[-1]["output_cap"] == 900
+
+
+def test_a_second_truncation_is_a_failed_call_not_a_schema_error(tmp_path):
+    FakeClient.reset({"gemini": [truncated_result(), truncated_result()]})
+    runs, trace = run_once(tmp_path, prepared_chunks(1), [spec(concurrency=1)])
+    run = runs[0]
+    assert len(FakeClient.calls) == 2
+    assert run["counters"]["truncated_failed"] == 1
+    assert run["counters"]["failed"] == 1
+    assert run["counters"]["schema_errors"] == 0
+    assert run["counters"]["by_kind"]["truncated"] == 1
+    rows = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
+    assert rows[-1]["accepted"] is False
+    assert rows[-1]["truncated_escalated"] is True
+    assert rows[-1]["finish_reason"] == "length"
+
+
+def test_a_normal_answer_is_not_retried(tmp_path):
+    FakeClient.reset()
+    runs, trace = run_once(tmp_path, prepared_chunks(1), [spec(concurrency=1)])
+    assert len(FakeClient.calls) == 1
+    assert runs[0]["counters"]["truncated_retried"] == 0
+
+
+def test_a_provider_ceiling_caps_the_escalation(tmp_path):
+    FakeClient.reset({"gemini": [truncated_result(), result(answer("chunk-1"))]})
+    runs, trace = run_once(tmp_path, prepared_chunks(1),
+                           [spec(concurrency=1, cap=450, ceiling=700)])
+    assert len(FakeClient.calls) == 2
+    assert FakeClient.calls[1]["max_output_tokens"] == 700
+
+
+def test_a_provider_error_naming_the_token_limit_is_retried_too(tmp_path):
+    FakeClient.reset({"groq": [CallFailure(
+        "http_failure", 400, None,
+        body='{"error": {"message": "max completion tokens reached before generating a valid '
+             'document"}}',
+        message="max completion tokens reached before generating a valid document"),
+        result(answer("chunk-1"))]})
+    runs, trace = run_once(tmp_path, prepared_chunks(1), [spec("groq", concurrency=1)])
+    run = runs[0]
+    assert len(FakeClient.calls) == 2
+    assert run["counters"]["truncated_retried"] == 1
+    assert run["counters"]["valid"] == 1

@@ -138,10 +138,14 @@ def build_specs(plan: Any, args: argparse.Namespace) -> List[Dict[str, Any]]:
             print("Provider " + name + " is not in configs/backend.yaml; skipping it.")
             continue
         output_limit = MAX_OUTPUT_TOKENS
+        cap_source = "the constant MAX_OUTPUT_TOKENS"
         if found.max_output_tokens and found.max_output_tokens < output_limit:
             output_limit = found.max_output_tokens
+            cap_source = "configs/backend.yaml (" + str(found.max_output_tokens) + ")"
         specs.append({"provider": found.provider, "model": found.model,
-                      "max_output_tokens": output_limit,
+                      "max_output_tokens": output_limit, "output_cap": output_limit,
+                      "cap_source": cap_source,
+                      "provider_ceiling": found.max_output_tokens or 0,
                       "rpm": max(0.1, found.rpm * args.rpm_scale), "tpm": found.tpm,
                       "daily_request_cap": found.daily_request_cap,
                       "concurrency": max(1, overrides.get(name, 1))})
@@ -471,6 +475,15 @@ def print_summary(state: Dict[str, Any]) -> None:
               + (str(row["input_tokens"]) + "/" + str(row["output_tokens"])).rjust(16))
         if row["status"] != "ran":
             print("    " + row["status"])
+    print("")
+    print("  output cap per provider")
+    for row in state["providers"]:
+        print("    " + str(row["provider"]).ljust(11) + str(row.get("output_cap", "")).ljust(8)
+              + "tokens, from " + str(row.get("cap_source", "")))
+    print("  truncated, retried at a higher cap")
+    print("    " + str(sum(int(row.get("truncated_retried") or 0) for row in state["providers"]))
+          + "   (still truncated after the retry: "
+          + str(sum(int(row.get("truncated_failed") or 0) for row in state["providers"])) + ")")
     print("")
     print("  answers with entities but no relationships")
     print("    " + str(sum(int(row.get("entity_only") or 0) for row in state["providers"]))
