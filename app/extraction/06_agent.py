@@ -85,6 +85,8 @@ STOP_EMPTY_TWICE = "tool_returned_nothing_twice"
 STOP_CONFIRMATION = "needs_confirmation"
 
 WORD_PATTERN = re.compile(r"[^a-z0-9]+")
+# A chunk id ends in its position in the document, so a neighbour is arithmetic on it.
+CHUNK_NUMBER = re.compile(r"^(?P<prefix>.*-document-)(?P<number>\d+)$")
 
 
 def shown_path(path: Path) -> str:
@@ -487,6 +489,24 @@ def chunk_vectors(chunks: Dict[str, Dict[str, Any]], cache_path: Path,
     return {"vectors": by_chunk, "embedded": len(wanted)}
 
 
+def neighbour_ids(chunk_id: str, chunks: Dict[str, Dict[str, Any]]) -> Dict[str, str]:
+    """The chunk before and after this one in its own document, by the number in its id.
+
+    A lookup, not a search: the id carries the document and the position, and a
+    neighbour is returned only when that id is one of the kept chunks.
+    """
+    match = CHUNK_NUMBER.match(chunk_id)
+    if match is None:
+        return {"previous": "", "next": ""}
+    width = len(match.group("number"))
+    number = int(match.group("number"))
+    previous_id = match.group("prefix") + str(number - 1).zfill(width)
+    next_id = match.group("prefix") + str(number + 1).zfill(width)
+    previous = previous_id if number > 0 and previous_id in chunks else ""
+    following = next_id if next_id in chunks else ""
+    return {"previous": previous, "next": following}
+
+
 def tool_vector_search(arguments: Dict[str, Any], searcher: Dict[str, Any]) -> Dict[str, Any]:
     """The chunks nearest the query, by cosine over the local vectors."""
     query = str(arguments.get("query") or "").strip()
@@ -506,15 +526,34 @@ def tool_vector_search(arguments: Dict[str, Any], searcher: Dict[str, Any]) -> D
     top = arguments.get("top")
     if not isinstance(top, int) or top < 1:
         top = TOP_CHUNKS
-    lines = []
-    chunk_ids = []
-    for score, chunk_id in scored[:top]:
+    hits = scored[:top]
+    lines: List[str] = []
+    chunk_ids: List[str] = []
+    hit_ids: List[str] = []
+    neighbour_list: List[str] = []
+    # Hits first, so a neighbour can never push a real hit out of the result.
+    for score, chunk_id in hits:
         text = str(searcher["chunks"][chunk_id].get("text") or "")
-        lines.append("chunk " + chunk_id + " (score " + str(round(score, 3)) + "): "
+        lines.append("hit " + chunk_id + " (score " + str(round(score, 3)) + "): "
                      + text[:MAX_EVIDENCE_CHARS])
         chunk_ids.append(chunk_id)
+        hit_ids.append(chunk_id)
+    for chunk_id in hit_ids:
+        neighbours = neighbour_ids(chunk_id, searcher["chunks"])
+        for side in ("previous", "next"):
+            neighbour = neighbours[side]
+            if not neighbour or neighbour in chunk_ids:
+                continue
+            text = str(searcher["chunks"][neighbour].get("text") or "")
+            lines.append("neighbour of hit " + chunk_id + ", " + side + " chunk "
+                         + neighbour + ": " + text[:MAX_EVIDENCE_CHARS])
+            chunk_ids.append(neighbour)
+            neighbour_list.append(neighbour)
     return {"text": "\n".join(lines), "chunk_ids": chunk_ids, "entity_ids": [],
-            "note": "searched " + plural(len(vectors), "chunk", "chunks")}
+            "hits": hit_ids, "neighbour_chunk_ids": neighbour_list,
+            "note": "searched " + plural(len(vectors), "chunk", "chunks") + ", "
+                    + plural(len(hit_ids), "hit", "hits") + " and "
+                    + plural(len(neighbour_list), "neighbour", "neighbours")}
 
 
 def tool_fetch_chunk(arguments: Dict[str, Any], chunks: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:

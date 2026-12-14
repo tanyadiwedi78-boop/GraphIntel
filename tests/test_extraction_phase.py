@@ -2526,3 +2526,127 @@ def test_a_step_line_counts_one_entity_and_two_edges_in_english():
     graph = agent_step.graph_index(entities, edges)
     result = agent_step.tool_graph_lookup({"entities": ["Acme Corp"], "hops": 1}, graph)
     assert result["note"] == "walked 1 edge from 1 entity"
+
+
+# ------------------------------------------------ the cap, and vector neighbours
+
+def selection_rows() -> list:
+    """Two filings whose chunks sit together, the way the source file holds them."""
+    rows = []
+    for number in range(3):
+        rows.append({"chunk_id": "aapl-document-00" + str(number), "text": body_text(),
+                     "ticker": "AAPL", "form": "10-K", "accession": "A1", "filed": "2026-01-02",
+                     "period": "2025-12-31", "est_tokens": 40})
+    for number in range(4):
+        rows.append({"chunk_id": "msft-document-00" + str(number), "text": body_text(),
+                     "ticker": "MSFT", "form": "10-K", "accession": "B1", "filed": "2026-02-03",
+                     "period": "2025-12-31", "est_tokens": 40})
+    return rows
+
+
+def test_the_cap_reports_the_filing_it_cut_in_half():
+    rows = selection_rows()
+    kept, dropped = select_step.apply_cap(rows, 5)
+    cut = select_step.cap_truncation(kept, dropped)
+    assert cut["ticker"] == "MSFT"
+    assert cut["accession"] == "B1"
+    assert cut["chunks_kept"] == 2
+    assert cut["chunks_dropped"] == 2
+    assert cut["chunks_in_filing"] == 4
+    assert cut["last_kept_chunk"] == "msft-document-001"
+
+
+def test_a_cap_on_a_filing_boundary_reports_no_truncation():
+    rows = selection_rows()
+    kept, dropped = select_step.apply_cap(rows, 3)
+    assert select_step.cap_truncation(kept, dropped) == {}
+    kept_all, dropped_all = select_step.apply_cap(rows, 0)
+    assert select_step.cap_truncation(kept_all, dropped_all) == {}
+
+
+def test_the_selection_prints_the_truncated_filing_and_records_it(tmp_path, monkeypatch, capsys):
+    source = tmp_path / "chunks.jsonl"
+    source.write_text("".join(json.dumps(row) + "\n" for row in selection_rows()),
+                      encoding="utf-8")
+    monkeypatch.setattr(select_step, "CHUNKS_PATH", tmp_path / "selected.jsonl")
+    monkeypatch.setattr(select_step, "MANIFEST_PATH", tmp_path / "manifest.json")
+    monkeypatch.setattr(select_step, "DATA_DIR", tmp_path)
+    code = select_step.main(["--chunks", str(source), "--max-chunks", "5"])
+    assert code == 0
+    printed = capsys.readouterr().out
+    assert "the cap cut a filing in half" in printed
+    assert "MSFT 10-K B1: kept 2 of 4 chunks, last kept chunk msft-document-001" in printed
+    manifest = json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["truncated_filing"]["accession"] == "B1"
+
+
+def neighbour_chunks() -> dict:
+    """Three chunks of one document, numbered in their ids as her chunker numbers them."""
+    return {"aapl-document-000": {"chunk_id": "aapl-document-000", "text": "Cover page text."},
+            "aapl-document-001": {"chunk_id": "aapl-document-001",
+                                  "text": "Apple depends on TSMC for supply."},
+            "aapl-document-002": {"chunk_id": "aapl-document-002",
+                                  "text": "The company reports segment revenue."}}
+
+
+def searcher_for(chunks: dict, scores: dict) -> dict:
+    """A searcher whose encoder gives one vector, so the ranking comes from the scores."""
+
+    def encoder(texts: list) -> list:
+        rows = []
+        for text in texts:
+            rows.append([1.0, 0.0])
+        return rows
+
+    return {"encoder": encoder, "reason": "", "chunks": chunks,
+            "vectors": {"vectors": scores}}
+
+
+def test_a_vector_hit_brings_the_chunks_beside_it():
+    chunks = neighbour_chunks()
+    searcher = searcher_for(chunks, {"aapl-document-001": [1.0, 0.0],
+                                     "aapl-document-000": [0.1, 1.0],
+                                     "aapl-document-002": [0.2, 1.0]})
+    result = agent_step.tool_vector_search({"query": "supply", "top": 1}, searcher)
+    assert result["hits"] == ["aapl-document-001"]
+    assert result["neighbour_chunk_ids"] == ["aapl-document-000", "aapl-document-002"]
+    assert result["chunk_ids"] == ["aapl-document-001", "aapl-document-000",
+                                   "aapl-document-002"]
+    assert "hit aapl-document-001" in result["text"]
+    assert ("neighbour of hit aapl-document-001, previous chunk aapl-document-000: "
+            "Cover page text.") in result["text"]
+    assert ("neighbour of hit aapl-document-001, next chunk aapl-document-002: "
+            "The company reports segment revenue.") in result["text"]
+    assert result["note"] == "searched 3 chunks, 1 hit and 2 neighbours"
+
+
+def test_a_chunk_at_the_start_of_its_document_has_no_previous_neighbour():
+    chunks = neighbour_chunks()
+    searcher = searcher_for(chunks, {"aapl-document-000": [1.0, 0.0],
+                                     "aapl-document-001": [0.1, 1.0],
+                                     "aapl-document-002": [0.2, 1.0]})
+    result = agent_step.tool_vector_search({"query": "cover", "top": 1}, searcher)
+    assert result["hits"] == ["aapl-document-000"]
+    assert result["neighbour_chunk_ids"] == ["aapl-document-001"]
+    assert "previous chunk" not in result["text"]
+
+
+def test_evidence_quoted_from_a_neighbour_passes_the_gate():
+    chunks = neighbour_chunks()
+    searcher = searcher_for(chunks, {"aapl-document-001": [1.0, 0.0],
+                                     "aapl-document-000": [0.1, 1.0],
+                                     "aapl-document-002": [0.2, 1.0]})
+
+    def vector_search(arguments: dict) -> dict:
+        return agent_step.tool_vector_search(arguments, searcher)
+
+    tools = {"vector_search": vector_search}
+    model = ScriptedModel([tool_step("vector_search", query="supply", top=1),
+                           answer_step("The company reports segment revenue.",
+                                       "aapl-document-002",
+                                       "The company reports segment revenue.")])
+    record = agent_step.run_agent("What does the company report?", model, tools, 3, [], [],
+                                  False)
+    assert record["stop_reason"] == agent_step.STOP_ACCEPTED
+    assert record["evidence_chunk_ids"] == ["aapl-document-001", "aapl-document-000",
+                                           "aapl-document-002"]

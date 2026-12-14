@@ -182,6 +182,37 @@ def apply_cap(rows: List[dict], cap: int) -> Tuple[List[dict], List[dict]]:
     return rows[:cap], rows[cap:]
 
 
+def filing_key(row: Dict[str, Any]) -> Tuple[str, str, str]:
+    """The three fields that say which filing a chunk belongs to."""
+    return (str(row.get("ticker") or ""), form_of(row), str(row.get("accession") or ""))
+
+
+def cap_truncation(kept: List[dict], dropped: List[dict]) -> Dict[str, Any]:
+    """The filing the cap cut in half, or an empty dict when it landed on a boundary.
+
+    Chunks of one filing sit together in the source file, so a cap in the middle of a
+    filing shows up as the first dropped row continuing the last kept row's filing.
+    That filing is then incomplete, which is not fatal but must never be silent.
+    """
+    if not kept or not dropped:
+        return {}
+    cut = filing_key(kept[-1])
+    if filing_key(dropped[0]) != cut:
+        return {}
+    kept_here = 0
+    for row in kept:
+        if filing_key(row) == cut:
+            kept_here = kept_here + 1
+    dropped_here = 0
+    for row in dropped:
+        if filing_key(row) == cut:
+            dropped_here = dropped_here + 1
+    return {"ticker": cut[0], "form": cut[1], "accession": cut[2],
+            "chunks_kept": kept_here, "chunks_dropped": dropped_here,
+            "chunks_in_filing": kept_here + dropped_here,
+            "last_kept_chunk": str(kept[-1].get("chunk_id") or "")}
+
+
 def duplicate_ids(rows: List[dict]) -> List[str]:
     """Chunk ids that appear more than once, because a duplicate id breaks a citation later."""
     seen = set()
@@ -244,6 +275,7 @@ def select(args: argparse.Namespace) -> Dict[str, Any]:
     by_ticker, dropped_ticker = keep_tickers(forms["kept"], tickers)
     by_year, dropped_year = keep_years(by_ticker, years)
     kept, dropped_cap = apply_cap(by_year, args.max_chunks)
+    truncated = cap_truncation(kept, dropped_cap)
     counts = {"rows_read": len(rows), "kept_by_form": len(forms["kept"]),
               "dropped_other_form": len(forms["other"]),
               "dropped_missing_form": len(forms["missing"]),
@@ -259,7 +291,7 @@ def select(args: argparse.Namespace) -> Dict[str, Any]:
             "source": file_facts(source),
             "filters": {"tickers": tickers, "years": years, "max_chunks": args.max_chunks},
             "by_form": forms["by_form"], "by_ticker": ticker_counts(kept),
-            "filings": filing_rows(kept)}
+            "filings": filing_rows(kept), "truncated_filing": truncated}
 
 
 def build_manifest(selected: Dict[str, Any], ontology_version: str) -> Dict[str, Any]:
@@ -270,6 +302,7 @@ def build_manifest(selected: Dict[str, Any], ontology_version: str) -> Dict[str,
             "by_ticker": selected["by_ticker"], "filings": selected["filings"],
             "chunks": selected["counts"]["chunks_selected"],
             "estimated_tokens": selected["estimated_tokens"],
+            "truncated_filing": selected["truncated_filing"],
             "ontology_version": ontology_version,
             "output": shown_path(CHUNKS_PATH),
             "note": ("this step cannot say why a filing is in the corpus: the source file was "
@@ -293,6 +326,15 @@ def print_selection(selected: Dict[str, Any], manifest: Dict[str, Any], show: in
     print("  " + "chunks selected".ljust(34) + str(counts["chunks_selected"]))
     print("  " + "estimated tokens".ljust(34) + str(selected["estimated_tokens"]))
     print("  " + "by ticker".ljust(34) + str(selected["by_ticker"]))
+    truncated = selected["truncated_filing"]
+    if truncated:
+        print("  the cap cut a filing in half:")
+        print("    " + truncated["ticker"] + " " + truncated["form"] + " "
+              + truncated["accession"] + ": kept " + str(truncated["chunks_kept"])
+              + " of " + str(truncated["chunks_in_filing"]) + " chunks, last kept chunk "
+              + truncated["last_kept_chunk"])
+        print("    the rest of that filing is not in the selection; raise --max-chunks to "
+              "keep it whole")
     if counts["chunks_selected"] < TARGET_MIN_CHUNKS:
         print("    below the " + str(TARGET_MIN_CHUNKS) + "-" + str(TARGET_MAX_CHUNKS)
               + " band: only " + str(counts["chunks_selected"]) + " chunks matched the filters")
