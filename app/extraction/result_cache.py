@@ -19,14 +19,22 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 
-def cache_key(text: str, prompt_version: str, model_ids: List[str]) -> str:
-    """SHA-256 over the chunk text, the prompt version and the model ids, in that order."""
+def cache_key(text: str, prompt_version: str, model_ids: List[str],
+              schema_version: str = "") -> str:
+    """SHA-256 over the chunk text, the prompt version, the model ids and the schema.
+
+    The schema version is in the key because a changed vocabulary changes the allowed
+    types without touching the prompt text, and an answer written under the old types
+    must not be read back under the new ones.
+    """
     digest = hashlib.sha256()
     digest.update(text.encode("utf-8"))
     digest.update(b"\x00")
     digest.update(prompt_version.encode("utf-8"))
     digest.update(b"\x00")
     digest.update(",".join(model_ids).encode("utf-8"))
+    digest.update(b"\x00")
+    digest.update(schema_version.encode("utf-8"))
     return digest.hexdigest()
 
 

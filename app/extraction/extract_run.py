@@ -465,16 +465,16 @@ async def write_empty(run: Dict[str, Any], prepared: Dict[str, Any], run_id: str
     run["counters"]["boilerplate_records"] = run["counters"]["boilerplate_records"] + 1
     run["counters"]["empty"] = run["counters"]["empty"] + 1
     run["edge"]["empty_but_valid"] = run["edge"]["empty_but_valid"] + 1
-    key = result_key(prepared, settings["model"])
+    key = result_key(prepared, settings["model"], settings.get("schema_version", ""))
     await settings["writer"].write_record(settings["record_path"], record_for(prepared, judged))
     await settings["writer"].write_trace(trace_row(run["spec"], prepared, run_id, key, settings,
                                                    judged, None, None, reason))
 
 
-def result_key(prepared: Dict[str, Any], model: str) -> str:
-    """The cache key: chunk text, prompt version and model id, under a prefix the store keeps."""
+def result_key(prepared: Dict[str, Any], model: str, schema_version: str = "") -> str:
+    """The cache key: chunk text, prompt version, model id and schema, under a known prefix."""
     return "extractionphase:result:" + result_cache.cache_key(
-        prepared["text"], PROMPT_VERSION, [model])
+        prepared["text"], PROMPT_VERSION, [model], schema_version)
 
 
 async def run_chunk(run: Dict[str, Any], client: Client, prepared: Dict[str, Any],
@@ -494,7 +494,7 @@ async def run_chunk(run: Dict[str, Any], client: Client, prepared: Dict[str, Any
     if prepared["empty"]:
         await write_empty(run, prepared, run_id, settings, "boilerplate")
         return
-    key = result_key(prepared, settings["model"])
+    key = result_key(prepared, settings["model"], settings.get("schema_version", ""))
     stored = None
     if settings.get("use_cache", True):
         stored = await settings["store"].get(key)

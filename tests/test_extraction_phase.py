@@ -3250,3 +3250,47 @@ def test_the_report_tabulates_server_errors_retried_separately():
     markdown = report_step.markdown_report(report)
     assert "| provider | per-minute waits | daily limits | server errors retried |" in markdown
     assert "| gemini | 1 | 0 | 3 | no |" in markdown
+
+
+# ------------------------------------------- slicing, and what the cache key covers
+
+
+def test_a_chunk_inside_the_limit_is_never_sliced():
+    text = "a" * 3500
+    assert answers.slice_text(text, 3500) == (text, False)
+
+
+def test_a_sliced_chunk_is_cut_at_a_sentence_end_not_mid_word():
+    text = "Acme Corp depends on Widget Labs for supply. " * 200
+    sliced, was_sliced = answers.slice_text(text, 3500)
+    assert was_sliced is True
+    assert len(sliced) <= 3500
+    assert sliced.endswith("supply.")
+    assert len(sliced) >= int(3500 * answers.MIN_KEPT_SHARE)
+
+
+def test_a_slice_without_a_sentence_end_falls_back_to_a_space():
+    text = "word " * 2000
+    sliced, was_sliced = answers.slice_text(text, 3500)
+    assert was_sliced is True
+    assert len(sliced) <= 3500
+    assert sliced.endswith("word")
+
+
+def test_a_slice_never_keeps_less_than_four_fifths_of_the_window():
+    # The only sentence end is far too early, so the window is kept whole rather than
+    # handing the model a few hundred characters and calling it a chunk.
+    text = "x" * 200 + ". " + "y" * 5000
+    sliced, was_sliced = answers.slice_text(text, 3500)
+    assert was_sliced is True
+    assert len(sliced) == 3500
+
+
+def test_the_cache_key_carries_the_schema_version():
+    chunk_list = prepared_chunks(1)
+    one = run_step.result_key(chunk_list[0], "gemini-model", "schema-a")
+    two = run_step.result_key(chunk_list[0], "gemini-model", "schema-b")
+    assert one != two
+    expected = "extractionphase:result:" + result_cache.cache_key(
+        chunk_list[0]["text"], prompts.PROMPT_VERSION, ["gemini-model"], "schema-a")
+    assert one == expected

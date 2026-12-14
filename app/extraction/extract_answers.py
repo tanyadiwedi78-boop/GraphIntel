@@ -19,6 +19,11 @@ from typing import Any, Dict, List, Optional, Tuple
 from app.extraction.contracts import squash_spaces
 from app.extraction.extract_prompts import (MAX_ENTITIES, MAX_RELATIONSHIPS, MAX_CHUNK_CHARS,
                                             MIN_WORDS, entity_types, relationship_types)
+
+# Where a sliced chunk may be cut: the ends of sentences first, spaces second, and only
+# if the cut keeps this much of the window, so a slice never throws away more than a fifth.
+SENTENCE_END_MARKERS = (". ", ".\n", "? ", "! ", "; ")
+MIN_KEPT_SHARE = 0.8
 from app.extraction.providers import CallFailure
 
 EDGE_CASES = ("preflight_short", "boilerplate_empty", "boilerplate_cover_page",
@@ -84,10 +89,27 @@ def sanitise(text: Any) -> Tuple[str, bool]:
 
 
 def slice_text(text: str, limit: int = MAX_CHUNK_CHARS) -> Tuple[str, bool]:
-    """The first limit characters, so one long chunk cannot make a request oversized."""
+    """The first limit characters, cut back to a sentence end when one is close by.
+
+    Only an oversized chunk is ever sliced, and a cut mid-word leaves the model a tail
+    that no verbatim evidence quote can match, so the cut lands on the last sentence end
+    inside the window, or the last space, and only if that keeps most of the window.
+    """
     if len(text) <= limit:
         return text, False
-    return text[:limit], True
+    window = text[:limit]
+    floor = int(limit * MIN_KEPT_SHARE)
+    sentence_end = -1
+    for marker in SENTENCE_END_MARKERS:
+        found = window.rfind(marker)
+        if found > sentence_end:
+            sentence_end = found
+    if sentence_end >= floor:
+        return window[:sentence_end + 1].rstrip(), True
+    space = window.rfind(" ")
+    if space >= floor:
+        return window[:space].rstrip(), True
+    return window, True
 
 
 def word_count(text: str) -> int:
