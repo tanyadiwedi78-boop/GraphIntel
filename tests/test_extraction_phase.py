@@ -1818,3 +1818,313 @@ def test_a_records_file_with_two_prompt_versions_reports_this_run_separately(tmp
     assert written["yield"]["records"] == 5
     assert written["yield_versions"] == {"canonical-id-v4": 3, "canonical-id-v5": 2}
     assert written["pilot_yield"]["records"] == 2
+
+
+# ------------------------------------------------ step 04, entity resolution
+
+resolve_step = load_step("04_resolve.py")
+graph_step = load_step("05_write_graph.py")
+
+
+def mention(chunk_id: str, name: str, kind: str = "ORGANIZATION", description: str = "",
+            ticker: str = "AAPL", record_id: str = "") -> dict:
+    """One extracted entity, as the resolver reads it out of a record."""
+    return {"chunk_id": chunk_id, "ticker": ticker,
+            "record_id": record_id or name.casefold().replace(" ", "_"),
+            "name": name, "normalised": resolve_step.normalise_name(name), "type": kind,
+            "description": description, "aliases": [],
+            "mention_id": chunk_id + "|" + record_id}
+
+
+class FakeEncoder:
+    """A deterministic encoder: a scripted vector per text, so similarity is controllable."""
+
+    def __init__(self, table: dict):
+        self.table = table
+        self.calls = []
+
+    def __call__(self, texts: list) -> list:
+        self.calls.append(list(texts))
+        rows = []
+        for text in texts:
+            rows.append(self.table.get(text, [0.0, 0.0, 1.0]))
+        return rows
+
+
+def test_the_same_company_normalises_to_one_name():
+    assert resolve_step.normalise_name("Acme Corp") == "acme"
+    assert resolve_step.normalise_name("ACME Corporation") == "acme"
+    assert resolve_step.normalise_name("The Acme, Inc.") == "acme"
+    assert resolve_step.normalise_name("Acme Ltd") == "acme"
+    assert resolve_step.normalise_name("Apple Inc.") == "apple"
+
+
+def test_blocking_keys_name_the_three_ways_a_pair_can_be_candidates():
+    one = resolve_step.mentions_of([{"metadata": {"chunk_id": "c1", "company_ticker": "AAPL"},
+                                     "entities": [{"canonical_id": "acme_corp",
+                                                   "canonical_name": "Acme Corp",
+                                                   "type": "ORGANIZATION",
+                                                   "description": "x", "aliases": []}]}])
+    keys = resolve_step.blocking_keys(one[0])
+    assert "name:acme" in keys
+    assert "token:acme" in keys
+    assert "ticker:AAPL|ORGANIZATION" in keys
+    assert "token:corp" not in keys
+    no_ticker = dict(one[0])
+    no_ticker["ticker"] = ""
+    assert "ticker:AAPL|ORGANIZATION" not in resolve_step.blocking_keys(no_ticker)
+
+
+def test_a_block_that_half_the_corpus_shares_is_skipped():
+    mentions = []
+    for number in range(450):
+        mentions.append(mention("c" + str(number), "Shared Token " + str(number)))
+    pairs = resolve_step.candidate_pairs(mentions)
+    assert pairs["keys_skipped"] >= 1
+    assert pairs["keys_used"]["name"] == 450
+    assert pairs["pairs_compared"] == 0
+
+
+def test_two_entity_types_are_never_merged_however_close_the_vectors():
+    mentions = [mention("c1", "Acme Corp", "ORGANIZATION", record_id="a"),
+                mention("c2", "Acme Corp", "REGULATION", record_id="b")]
+    same = [[1.0, 0.0], [1.0, 0.0]]
+    resolution = resolve_step.resolve_mentions(mentions, same, 0.85)
+    assert resolution["merges"] == []
+    assert len(resolution["refusals"]) == 1
+    assert resolution["refusals"][0]["left_type"] == "ORGANIZATION"
+    assert resolution["refusals"][0]["right_type"] == "REGULATION"
+
+
+def test_a_pair_merges_above_the_threshold_and_not_below():
+    mentions = [mention("c1", "Acme Corp", record_id="a"),
+                mention("c2", "Acme Corporation", record_id="b")]
+    close = [[1.0, 0.0], [0.95, 0.1]]
+    merged = resolve_step.resolve_mentions(mentions, close, 0.85)
+    assert len(merged["merges"]) == 1
+    assert merged["merges"][0]["blocking_key"] == "name:acme"
+    assert merged["merges"][0]["similarity"] > 0.85
+    far = [[1.0, 0.0], [0.2, 1.0]]
+    assert resolve_step.resolve_mentions(mentions, far, 0.85)["merges"] == []
+
+
+def test_the_vectors_are_cached_so_a_rerun_does_not_embed_again(tmp_path):
+    mentions = [mention("c1", "Acme Corp", record_id="a"),
+                mention("c2", "Acme Corporation", record_id="b")]
+    cache = tmp_path / "embeddings.json"
+    encoder = FakeEncoder({"Acme Corp": [1.0, 0.0], "Acme Corporation": [0.9, 0.1]})
+    first = resolve_step.embed_mentions(mentions, cache, encoder)
+    assert first["embedded"] == 2
+    second = resolve_step.embed_mentions(mentions, cache, encoder)
+    assert second["embedded"] == 0
+    assert second["cached"] == 2
+    assert len(encoder.calls) == 1
+    assert cache.exists()
+
+
+def test_a_missing_embedding_package_is_named_and_nothing_is_written(tmp_path, monkeypatch):
+    records_path = tmp_path / "records.jsonl"
+    row = one_record("c1", "10-K", 0)
+    row["entities"] = [{"canonical_id": "acme_corp", "canonical_name": "Acme Corp",
+                        "aliases": [], "type": "ORGANIZATION", "description": "x"}]
+    records_path.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    monkeypatch.setattr(resolve_step, "load_encoder", no_encoder)
+    entities = tmp_path / "entities.json"
+    code = resolve_step.main(["--records", str(records_path), "--entities", str(entities),
+                              "--cache", str(tmp_path / "cache.json")])
+    assert code == 1
+    assert not entities.exists()
+
+
+def no_encoder():
+    """The resolver's encoder lookup when sentence-transformers is not installed."""
+    return None, "sentence-transformers is not installed in this environment."
+
+
+def test_a_cluster_keeps_every_name_as_an_alias_and_every_chunk():
+    mentions = [mention("c1", "Acme Corp", description="A holding company.", record_id="a"),
+                mention("c2", "ACME Corporation", description="A supplier.", record_id="b")]
+    mentions[1]["aliases"] = ["Acme"]
+    vectors = [[1.0, 0.0], [0.95, 0.1]]
+    resolution = resolve_step.resolve_mentions(mentions, vectors, 0.85)
+    clusters = resolve_step.build_clusters(mentions, resolution["parents"])
+    assert len(clusters) == 1
+    cluster = clusters[0]
+    assert cluster["canonical_name"] == "Acme Corp"
+    assert cluster["canonical_id"] == "acme_corp"
+    assert cluster["type"] == "ORGANIZATION"
+    assert "ACME Corporation" in cluster["aliases"]
+    assert "Acme" in cluster["aliases"]
+    assert cluster["descriptions"] == ["A holding company.", "A supplier."]
+    assert cluster["chunk_ids"] == ["c1", "c2"]
+    assert len(cluster["mentions"]) == 2
+
+
+# ------------------------------------------------ step 05, the graph write
+
+class FakeDriver:
+    """Records every statement the writer runs, in order."""
+
+    def __init__(self):
+        self.calls = []
+        self.closed = False
+
+    def execute_query(self, statement, parameters=None):
+        self.calls.append({"statement": statement, "parameters": parameters})
+
+    def close(self):
+        self.closed = True
+
+
+def graph_inputs(tmp_path):
+    """Two resolved entities and one record that points at both of them."""
+    entities = [{"canonical_id": "acme", "canonical_name": "Acme Corp", "type": "ORGANIZATION",
+                 "aliases": ["ACME Corporation"], "descriptions": ["A holding company."],
+                 "chunk_ids": ["c1"], "mentions": [{"chunk_id": "c1", "record_id": "acme_corp",
+                                                    "name": "Acme Corp"}]},
+                {"canonical_id": "widget_labs", "canonical_name": "Widget Labs",
+                 "type": "ORGANIZATION", "aliases": [], "descriptions": [],
+                 "chunk_ids": ["c1"], "mentions": [{"chunk_id": "c1", "record_id": "widget_labs",
+                                                    "name": "Widget Labs"}]}]
+    record = {"metadata": {"chunk_id": "c1", "company_ticker": "AAPL", "filing_type": "10-K",
+                           "fiscal_year": 2026},
+              "entities": [{"canonical_id": "acme_corp", "canonical_name": "Acme Corp"},
+                           {"canonical_id": "widget_labs", "canonical_name": "Widget Labs"}],
+              "relationships": [{"source": "acme_corp", "target": "widget_labs",
+                                 "type": "DEPENDS_ON", "evidence": QUOTE, "fiscal_year": 2026,
+                                 "source_chunk_id": "c1"}]}
+    entities_path = tmp_path / "entities.json"
+    records_path = tmp_path / "records.jsonl"
+    entities_path.write_text(json.dumps(entities), encoding="utf-8")
+    records_path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+    return entities_path, records_path
+
+
+def graph_paths(tmp_path, monkeypatch):
+    """Point step 05's outputs at the test's own directory."""
+    monkeypatch.setattr(graph_step, "PLAN_PATH", tmp_path / "graph_plan.json")
+    monkeypatch.setattr(graph_step, "NODES_PATH", tmp_path / "graph_nodes.json")
+    monkeypatch.setattr(graph_step, "EDGES_PATH", tmp_path / "graph_edges.json")
+    monkeypatch.setattr(graph_step, "DATA_DIR", tmp_path)
+
+
+def refuse_driver(uri: str, user: str, password: str):
+    """A driver opener that fails the test if a dry run tries to open one."""
+    raise AssertionError("a dry run must not open a driver")
+
+
+def test_an_edge_joins_two_resolved_nodes_and_keeps_its_citation(tmp_path):
+    entities_path, records_path = graph_inputs(tmp_path)
+    entities = graph_step.load_json_list(entities_path, "entities")
+    records = graph_step.load_json_lines(records_path)
+    index = graph_step.entity_index(entities)
+    built = graph_step.build_edges(records, index, prompts.load_vocabulary())
+    assert len(built["edges"]) == 1
+    edge = built["edges"][0]
+    assert edge["source_id"] == "acme"
+    assert edge["target_id"] == "widget_labs"
+    assert edge["evidence"] == QUOTE
+    assert edge["fiscal_year"] == 2026
+    assert edge["source_chunk_id"] == "c1"
+
+
+def test_an_edge_with_a_missing_endpoint_or_a_self_loop_is_dropped():
+    entities = [{"canonical_id": "acme", "mentions": [{"chunk_id": "c1",
+                                                       "record_id": "acme_corp"}]}]
+    records = [{"metadata": {"chunk_id": "c1"},
+                "relationships": [{"source": "acme_corp", "target": "gone",
+                                   "type": "DEPENDS_ON", "evidence": "x"},
+                                  {"source": "acme_corp", "target": "acme_corp",
+                                   "type": "DEPENDS_ON", "evidence": "y"}]}]
+    built = graph_step.build_edges(records, graph_step.entity_index(entities),
+                                   prompts.load_vocabulary())
+    assert built["edges"] == []
+    assert built["missing_endpoint"] == 1
+    assert built["self_loop"] == 1
+
+
+def test_the_plan_merges_by_id_and_keeps_the_type_out_of_the_cypher():
+    assert "REQUIRE e.id IS UNIQUE" in graph_step.CONSTRAINT_STATEMENT
+    assert "MERGE (e:Entity {id: row.id})" in graph_step.NODE_STATEMENT
+    assert "MERGE (s)-[r:RELATED {type: row.type" in graph_step.EDGE_STATEMENT
+    assert "source_chunk_id: row.source_chunk_id" in graph_step.EDGE_STATEMENT
+    assert "r.evidence = row.evidence" in graph_step.EDGE_STATEMENT
+    assert "r.fiscal_year = row.fiscal_year" in graph_step.EDGE_STATEMENT
+
+
+def test_the_default_run_writes_a_plan_and_touches_no_database(tmp_path, monkeypatch):
+    entities_path, records_path = graph_inputs(tmp_path)
+    graph_paths(tmp_path, monkeypatch)
+    monkeypatch.setattr(graph_step, "open_driver", refuse_driver)
+    code = graph_step.main(["--entities", str(entities_path), "--records", str(records_path)])
+    assert code == 0
+    plan = json.loads((tmp_path / "graph_plan.json").read_text(encoding="utf-8"))
+    assert plan["written"] is False
+    assert plan["counts"]["nodes"] == 2
+    assert plan["counts"]["edges"] == 1
+    assert (tmp_path / "graph_nodes.json").exists()
+    assert (tmp_path / "graph_edges.json").exists()
+
+
+def test_write_runs_the_constraint_first_then_the_batches(tmp_path, monkeypatch):
+    entities_path, records_path = graph_inputs(tmp_path)
+    driver = FakeDriver()
+    graph_paths(tmp_path, monkeypatch)
+    monkeypatch.setattr(graph_step, "open_driver", fixed_driver(driver))
+    monkeypatch.setenv("NEO4J_PASSWORD", "not-a-real-password")
+    code = graph_step.main(["--entities", str(entities_path), "--records", str(records_path),
+                            "--write", "--batch-rows", "1"])
+    assert code == 0
+    assert driver.closed is True
+    assert driver.calls[0]["statement"] == graph_step.CONSTRAINT_STATEMENT
+    node_calls = []
+    edge_calls = []
+    for call in driver.calls:
+        if call["statement"] == graph_step.NODE_STATEMENT:
+            node_calls.append(call)
+        if call["statement"] == graph_step.EDGE_STATEMENT:
+            edge_calls.append(call)
+    assert len(node_calls) == 2
+    assert len(edge_calls) == 1
+    assert edge_calls[0]["parameters"]["rows"][0]["evidence"] == QUOTE
+    plan = json.loads((tmp_path / "graph_plan.json").read_text(encoding="utf-8"))
+    assert plan["written"] is True
+
+
+def fixed_driver(driver):
+    """A driver opener that returns the test's fake driver."""
+
+    def opener(uri: str, user: str, password: str):
+        return driver, ""
+
+    return opener
+
+
+def missing_driver(uri: str, user: str, password: str):
+    """The driver opener when the neo4j package is not installed."""
+    return None, "the neo4j package is not installed in this environment."
+
+
+def test_write_without_a_password_says_so_and_keeps_the_plan(tmp_path, monkeypatch):
+    entities_path, records_path = graph_inputs(tmp_path)
+    graph_paths(tmp_path, monkeypatch)
+    monkeypatch.setattr(graph_step, "open_driver", refuse_driver)
+    monkeypatch.delenv("NEO4J_PASSWORD", raising=False)
+    code = graph_step.main(["--entities", str(entities_path), "--records", str(records_path),
+                            "--write"])
+    assert code == 1
+    plan = json.loads((tmp_path / "graph_plan.json").read_text(encoding="utf-8"))
+    assert "NEO4J_PASSWORD" in plan["write_error"]
+
+
+def test_a_missing_neo4j_package_is_named_and_the_plan_is_still_written(tmp_path, monkeypatch):
+    entities_path, records_path = graph_inputs(tmp_path)
+    graph_paths(tmp_path, monkeypatch)
+    monkeypatch.setattr(graph_step, "open_driver", missing_driver)
+    monkeypatch.setenv("NEO4J_PASSWORD", "not-a-real-password")
+    code = graph_step.main(["--entities", str(entities_path), "--records", str(records_path),
+                            "--write"])
+    assert code == 1
+    plan = json.loads((tmp_path / "graph_plan.json").read_text(encoding="utf-8"))
+    assert "neo4j package" in plan["write_error"]
+    assert plan["written"] is False

@@ -2,19 +2,27 @@
 
 ## The numbered extraction phase
 
-Three numbered steps, run in order, extraction only:
+Five numbered steps, run in order: extract, then resolve, then write the graph.
 
 | step | file | what it does |
 | --- | --- | --- |
 | 01 | `01_select_chunks.py` | selects the chunks and writes `data/extraction_phase/chunks.jsonl` plus `selection_manifest.json` |
 | 02 | `02_extract.py` | prepares the chunks, then extracts them per provider and writes `records.jsonl`, `trace.jsonl` and `run_state.json` |
 | 03 | `03_report.py` | writes `reports/extraction_phase/report.md` and `report.json` |
+| 04 | `04_resolve.py` | merges the per-chunk entities into one entry per real entity and writes `entities.json` plus `reports/extraction_phase/resolution.md` |
+| 05 | `05_write_graph.py` | writes the plan, the node rows and the edge rows; with `--write` it writes them to Neo4j |
 
 ```
 python app/extraction/01_select_chunks.py --tickers MSFT,NVDA --years 2026
 python app/extraction/02_extract.py --concurrency 4
 python app/extraction/03_report.py
+python app/extraction/04_resolve.py
+python app/extraction/05_write_graph.py
 ```
+
+Step 04 needs `sentence-transformers` and the model `sentence-transformers/all-MiniLM-L6-v2`. The first run downloads it once, about 90 MB; after that it runs on the CPU. Vectors are cached in `data/extraction_phase/embeddings.json`, so a second run embeds only new text. If the package is missing, the step stops and names it rather than falling back to name-only matching.
+
+Step 05 is a dry run unless `--write` is passed, so nothing touches a database by accident. A dry run writes `graph_plan.json`, `graph_nodes.json` and `graph_edges.json` under `data/extraction_phase/`. `--write` reads `NEO4J_URI`, `NEO4J_USER` and `NEO4J_PASSWORD` from the environment and never asks for the password in chat. The write uses MERGE with a uniqueness constraint on the entity id, so re-running it updates the graph instead of duplicating it.
 
 For a pilot, `--per-form N` takes up to N chunks of each filing type, skipping the chunks already recorded and the boilerplate ones, so every slot in the sample is a real call and the relationship yield is split across the forms. `--limit N` instead takes the first N chunks of the file, whatever their form.
 
