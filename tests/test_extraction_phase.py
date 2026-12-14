@@ -2128,3 +2128,252 @@ def test_a_missing_neo4j_package_is_named_and_the_plan_is_still_written(tmp_path
     plan = json.loads((tmp_path / "graph_plan.json").read_text(encoding="utf-8"))
     assert "neo4j package" in plan["write_error"]
     assert plan["written"] is False
+
+
+# ------------------------------------------------ step 06, the agent loop
+
+agent_step = load_step("06_agent.py")
+
+EDGE_TEXT = ("Acme Corp --DEPENDS_ON--> Widget Labs (chunk c1, fiscal year 2026): "
+             "Acme Corp depends on Widget Labs for supply.")
+CHUNK_TEXT = "chunk c2: Apple Inc. designs its own silicon and relies on outside foundries."
+
+
+def answer_step(evidence: str, chunk_id: str, text: str = "Acme Corp depends on Widget Labs.") -> str:
+    """A model answer in the shape the loop expects."""
+    return json.dumps({"action": "answer",
+                       "claims": [{"text": text, "evidence": evidence, "chunk_id": chunk_id,
+                                   "entity_ids": []}], "used_memory": []})
+
+
+def tool_step(tool: str, **arguments) -> str:
+    """A model tool call in the shape the loop expects."""
+    return json.dumps({"action": "tool", "tool": tool, "arguments": arguments})
+
+
+class ScriptedModel:
+    """A model that returns its scripted steps in order, and records every prompt."""
+
+    def __init__(self, steps: list):
+        self.steps = steps
+        self.prompts = []
+        self.count = 0
+
+    def __call__(self, system: str, user: str) -> str:
+        self.prompts.append(user)
+        step = self.steps[min(self.count, len(self.steps) - 1)]
+        self.count = self.count + 1
+        return step
+
+
+def fake_tools(edge_text: str = EDGE_TEXT, chunk_text: str = CHUNK_TEXT) -> dict:
+    """The three read tools, returning fixed text with their ids."""
+
+    def graph_lookup(arguments: dict) -> dict:
+        return {"text": edge_text, "chunk_ids": ["c1"], "entity_ids": ["acme", "widget_labs"],
+                "note": "walked 1 edges"}
+
+    def vector_search(arguments: dict) -> dict:
+        return {"text": chunk_text, "chunk_ids": ["c2"], "entity_ids": [], "note": "searched 2"}
+
+    def fetch_chunk(arguments: dict) -> dict:
+        return {"text": chunk_text, "chunk_ids": ["c2"], "entity_ids": [], "note": "read one"}
+
+    return {"graph_lookup": graph_lookup, "vector_search": vector_search,
+            "fetch_chunk": fetch_chunk}
+
+
+def test_a_question_that_needs_the_graph_only_is_answered_and_accepted():
+    model = ScriptedModel([tool_step("graph_lookup", entities=["Acme Corp"]),
+                           answer_step("Acme Corp depends on Widget Labs for supply.", "c1")])
+    record = agent_step.run_agent("What does Acme depend on?", model, fake_tools(), 4, [], [],
+                                  False)
+    assert record["stop_reason"] == agent_step.STOP_ACCEPTED
+    assert record["steps_used"] == 2
+    assert record["answer"]["claims"][0]["chunk_id"] == "c1"
+    assert record["evidence_chunk_ids"] == ["c1"]
+    assert "widget_labs" in record["evidence_entity_ids"]
+
+
+def test_a_question_that_needs_vector_search_only_is_answered_and_accepted():
+    model = ScriptedModel([tool_step("vector_search", query="who makes Apple silicon"),
+                           answer_step("Apple Inc. designs its own silicon and relies on "
+                                       "outside foundries.", "c2",
+                                       "Apple relies on outside foundries.")])
+    record = agent_step.run_agent("Who makes Apple silicon?", model, fake_tools(), 4, [], [],
+                                  False)
+    assert record["stop_reason"] == agent_step.STOP_ACCEPTED
+    assert record["evidence_chunk_ids"] == ["c2"]
+    assert record["steps"][0]["tool"] == "vector_search"
+
+
+def test_a_question_that_needs_both_tools_in_sequence():
+    model = ScriptedModel([tool_step("graph_lookup", entities=["Acme Corp"]),
+                           tool_step("vector_search", query="foundries"),
+                           answer_step("Apple Inc. designs its own silicon and relies on "
+                                       "outside foundries.", "c2",
+                                       "Apple relies on outside foundries.")])
+    record = agent_step.run_agent("Who makes Apple silicon?", model, fake_tools(), 5, [], [],
+                                  False)
+    assert record["stop_reason"] == agent_step.STOP_ACCEPTED
+    assert record["steps_used"] == 3
+    assert record["evidence_chunk_ids"] == ["c1", "c2"]
+    assert record["steps"][0]["tool"] == "graph_lookup"
+    assert record["steps"][1]["tool"] == "vector_search"
+
+
+def test_an_answer_without_evidence_in_the_tool_text_is_rejected():
+    invented = "Acme Corp depends on Nvidia for supply."
+    model = ScriptedModel([tool_step("graph_lookup", entities=["Acme Corp"]),
+                           answer_step(invented, "c1"),
+                           answer_step(invented, "c1")])
+    record = agent_step.run_agent("What does Acme depend on?", model, fake_tools(), 3, [], [],
+                                  False)
+    assert record["answer"] is None
+    assert record["stop_reason"] == agent_step.STOP_BUDGET
+    rejected = [step for step in record["steps"] if step["action"] == "answer"]
+    assert len(rejected) == 2
+    assert rejected[0]["accepted"] is False
+    assert "evidence is not in what the tools returned" in rejected[0]["reasons"][0]
+
+
+def test_an_answer_citing_a_chunk_no_tool_returned_is_rejected():
+    model = ScriptedModel([tool_step("graph_lookup", entities=["Acme Corp"]),
+                           answer_step("Acme Corp depends on Widget Labs for supply.", "c9")])
+    record = agent_step.run_agent("What does Acme depend on?", model, fake_tools(), 2, [], [],
+                                  False)
+    assert record["answer"] is None
+    assert record["stop_reason"] == agent_step.STOP_BUDGET
+    assert "c9" in record["steps"][1]["reasons"][0]
+
+
+def test_the_step_budget_stops_the_loop_and_is_named_in_the_record():
+    model = ScriptedModel([tool_step("graph_lookup", entities=["Acme Corp"])])
+    record = agent_step.run_agent("What does Acme depend on?", model, fake_tools(), 3, [], [],
+                                  False)
+    assert record["stop_reason"] == agent_step.STOP_BUDGET
+    assert record["steps_used"] == 3
+    assert record["answer"] is None
+
+
+def test_a_tool_returning_nothing_twice_stops_the_loop():
+    empty = {"graph_lookup": lambda arguments: {"text": "", "chunk_ids": [], "entity_ids": [],
+                                                "note": "nothing"}}
+    model = ScriptedModel([tool_step("graph_lookup", entities=["Acme Corp"])])
+    record = agent_step.run_agent("What does Acme depend on?", model, empty, 8, [], [], False)
+    assert record["stop_reason"] == agent_step.STOP_EMPTY_TWICE
+    assert record["steps_used"] == 2
+    assert record["steps"][0]["empty"] is True
+
+
+def test_the_gate_refuses_a_write_until_it_is_confirmed():
+    asked = agent_step.gate_action("graph_write", False)
+    assert asked["allowed"] is False
+    assert asked["asked"] is True
+    assert "waiting for confirmation" in asked["reason"]
+    allowed = agent_step.gate_action("graph_write", True)
+    assert allowed["allowed"] is True
+    read = agent_step.gate_action("graph_lookup", False)
+    assert read["allowed"] is True
+    assert read["asked"] is False
+
+
+def test_a_write_tool_is_not_called_until_the_gate_allows_it():
+    calls = []
+
+    def graph_write(arguments: dict) -> dict:
+        calls.append(arguments)
+        return {"text": "wrote 3 nodes", "chunk_ids": [], "entity_ids": [], "note": "written"}
+
+    tools = fake_tools()
+    tools["graph_write"] = graph_write
+    blocked = ScriptedModel([tool_step("graph_write", confirm=False)])
+    record = agent_step.run_agent("Write the graph.", blocked, tools, 4, [], [], False)
+    assert calls == []
+    assert record["stop_reason"] == agent_step.STOP_EMPTY_TWICE
+    assert record["steps"][0]["gate"]["asked"] is True
+    allowed = ScriptedModel([tool_step("graph_write", confirm=True)])
+    record = agent_step.run_agent("Write the graph.", allowed, tools, 1, [], [], True)
+    assert len(calls) == 1
+    assert record["steps"][0]["note"] == "written"
+
+
+def test_a_follow_up_question_sees_the_previous_turn():
+    turns = [{"question": "What does Acme depend on?",
+              "answer": "Acme Corp depends on Widget Labs.", "stop_reason": "accepted_answer"}]
+    model = ScriptedModel([tool_step("graph_lookup", entities=["Widget Labs"]),
+                           answer_step("Acme Corp depends on Widget Labs for supply.", "c1")])
+    record = agent_step.run_agent("And its suppliers?", model, fake_tools(), 3, [], turns, False)
+    assert record["stop_reason"] == agent_step.STOP_ACCEPTED
+    assert "What does Acme depend on?" in model.prompts[0]
+    assert "Acme Corp depends on Widget Labs." in model.prompts[0]
+
+
+def test_a_step_that_is_not_json_is_rejected_and_the_loop_goes_on():
+    model = ScriptedModel(["not json at all",
+                           tool_step("graph_lookup", entities=["Acme Corp"]),
+                           answer_step("Acme Corp depends on Widget Labs for supply.", "c1")])
+    record = agent_step.run_agent("What does Acme depend on?", model, fake_tools(), 4, [], [],
+                                  False)
+    assert record["steps"][0]["action"] == "rejected_step"
+    assert record["stop_reason"] == agent_step.STOP_ACCEPTED
+    assert record["steps_used"] == 3
+
+
+def test_a_memory_fact_is_written_with_its_chunk_and_time_and_is_named_when_used(tmp_path):
+    memory_path = tmp_path / "memory.json"
+    entry = agent_step.add_memory(memory_path, "Apple depends on TSMC.", "c2")
+    assert entry["chunk_id"] == "c2"
+    assert entry["learned_at"]
+    again = agent_step.add_memory(memory_path, "Apple depends on TSMC.", "c2")
+    assert again["id"] == entry["id"]
+    facts = agent_step.load_memory(memory_path)
+    assert len(facts) == 1
+    used = json.dumps({"action": "answer",
+                       "claims": [{"text": "Apple depends on TSMC.",
+                                   "evidence": "Acme Corp depends on Widget Labs for supply.",
+                                   "chunk_id": "c1", "entity_ids": []}],
+                       "used_memory": [entry["id"]]})
+    model = ScriptedModel([tool_step("graph_lookup", entities=["Acme Corp"]), used])
+    record = agent_step.run_agent("Who supplies Apple?", model, fake_tools(), 3, facts, [],
+                                  False)
+    assert record["stop_reason"] == agent_step.STOP_ACCEPTED
+    assert record["memory_used"] == [entry["id"]]
+    assert entry["id"] in model.prompts[0]
+
+
+def test_the_conversation_keeps_only_the_last_turns(tmp_path):
+    path = tmp_path / "conversation.json"
+    for number in range(agent_step.MAX_TURNS + 3):
+        agent_step.save_turn(path, "q" + str(number), "a" + str(number), "accepted_answer")
+    conversation = agent_step.load_conversation(path)
+    assert len(conversation["turns"]) == agent_step.MAX_TURNS
+    assert conversation["turns"][0]["question"] == "q3"
+
+
+def test_every_question_appends_one_record_and_nothing_else(tmp_path):
+    path = tmp_path / "agent_runs.jsonl"
+    record = {"run_id": "agent-1", "question": "q", "stop_reason": "accepted_answer"}
+    agent_step.append_line(path, record)
+    agent_step.append_line(path, dict(record, run_id="agent-2"))
+    lines = path.read_text(encoding="utf-8").strip().splitlines()
+    assert len(lines) == 2
+    assert json.loads(lines[0])["run_id"] == "agent-1"
+
+
+def test_an_unknown_tool_is_refused_before_anything_is_called():
+    decision = agent_step.parse_decision(json.dumps({"action": "tool", "tool": "delete_all",
+                                                     "arguments": {}}))
+    assert decision["action"] == ""
+    assert "unknown tool" in decision["problems"][0]
+
+
+def test_the_edges_file_is_read_as_the_array_step_05_writes(tmp_path):
+    path = tmp_path / "graph_edges.json"
+    rows = [{"source_id": "acme", "target_id": "widget_labs", "type": "DEPENDS_ON",
+             "evidence": QUOTE, "fiscal_year": 2026, "source_chunk_id": "c1"}]
+    path.write_text(json.dumps(rows, indent=2) + "\n", encoding="utf-8")
+    assert agent_step.load_edges(path) == rows
+    lines = tmp_path / "edges.jsonl"
+    lines.write_text(json.dumps(rows[0]) + "\n", encoding="utf-8")
+    assert agent_step.load_edges(lines) == rows

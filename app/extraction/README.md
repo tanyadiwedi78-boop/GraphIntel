@@ -11,6 +11,7 @@ Five numbered steps, run in order: extract, then resolve, then write the graph.
 | 03 | `03_report.py` | writes `reports/extraction_phase/report.md` and `report.json` |
 | 04 | `04_resolve.py` | merges the per-chunk entities into one entry per real entity and writes `entities.json` plus `reports/extraction_phase/resolution.md` |
 | 05 | `05_write_graph.py` | writes the plan, the node rows and the edge rows; with `--write` it writes them to Neo4j |
+| 06 | `06_agent.py` | answers one question through a step budget: graph lookup, vector search and chunk fetch, with an evidence gate on the answer |
 
 ```
 python app/extraction/01_select_chunks.py --tickers MSFT,NVDA --years 2026
@@ -18,9 +19,12 @@ python app/extraction/02_extract.py --concurrency 4
 python app/extraction/03_report.py
 python app/extraction/04_resolve.py
 python app/extraction/05_write_graph.py
+python app/extraction/06_agent.py --question "Which companies does Apple depend on?"
 ```
 
 Step 04 needs `sentence-transformers` and the model `sentence-transformers/all-MiniLM-L6-v2`. The first run downloads it once, about 90 MB; after that it runs on the CPU. Vectors are cached in `data/extraction_phase/embeddings.json`, so a second run embeds only new text. If the package is missing, the step stops and names it rather than falling back to name-only matching.
+
+Step 06 is the agent loop. Each step the model picks graph_lookup, vector_search or fetch_chunk; every tool returns text with the chunk ids and entity ids it used. An answer is accepted only when every claim's evidence sentence appears in that text and every cited chunk id was returned by a tool, so an answer that invents evidence is rejected and the loop goes on. It stops on an accepted answer, on the step budget, or when a tool returns nothing twice, and the record names which. `gate_action` is the one gate for anything that writes or costs: without `--confirm-write` it asks instead of acting. Runs go to `agent_runs.jsonl`, append only; the last few turns go to `agent_conversation.json`; facts go to `agent_memory.json` only when added with `--remember --from-chunk`. It uses the free-tier provider already in `configs/backend.yaml` and the same local model step 04 uses for vectors.
 
 Step 05 is a dry run unless `--write` is passed, so nothing touches a database by accident. A dry run writes `graph_plan.json`, `graph_nodes.json` and `graph_edges.json` under `data/extraction_phase/`. `--write` reads `NEO4J_URI`, `NEO4J_USER` and `NEO4J_PASSWORD` from the environment and never asks for the password in chat. The write uses MERGE with a uniqueness constraint on the entity id, so re-running it updates the graph instead of duplicating it.
 
