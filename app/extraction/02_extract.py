@@ -480,6 +480,11 @@ def print_summary(state: Dict[str, Any]) -> None:
     for row in state["providers"]:
         print("    " + str(row["provider"]).ljust(11) + str(row.get("output_cap", "")).ljust(8)
               + "tokens, from " + str(row.get("cap_source", "")))
+    print("  server errors, retried")
+    print("    " + str(sum(int(row.get("server_retries") or 0) for row in state["providers"]))
+          + "   (5xx from "
+          + str(sum(int(row.get("server_errors") or 0) for row in state["providers"]))
+          + " responses; never trips the breaker)")
     print("  truncated, retried at a higher cap")
     print("    " + str(sum(int(row.get("truncated_retried") or 0) for row in state["providers"]))
           + "   (still truncated after the retry: "

@@ -62,6 +62,9 @@ LIMIT_PER_MINUTE_MARKERS = ("requests per minute", "tokens per minute", "(rpm)",
 RETRY_AFTER_DAILY_SECONDS = 300.0
 # How many minute-limits in a row before this provider is set aside for the rest of the run.
 MAX_MINUTE_LIMITS = 5
+# How many times a 5xx is retried before the chunk moves to the next provider. A 503 is a
+# provider under load, not a broken request, so it deserves the same backoff as a throttle.
+MAX_SERVER_ATTEMPTS = 3
 MAX_SLOWDOWN = 8.0
 CHARS_PER_TOKEN = 4
 
@@ -649,6 +652,7 @@ def new_run(spec: Dict[str, Any]) -> Dict[str, Any]:
                 "minute_limits": 0, "minute_streak": 0, "daily_limits": 0,
                 "throttle_skips": 0, "evidence_rejected": 0, "entity_only": 0,
                 "cache_ignored": 0, "truncated_retried": 0, "truncated_failed": 0,
+                "server_errors": 0, "server_retries": 0, "probe_failures": 0,
                 "failed_examples": {}}
     return {"spec": spec, "counters": counters, "edge": empty_edges(), "slowdown": 1.0,
             "breaker": "", "skipped": False, "status": "ran", "records": 0, "requests": 0,

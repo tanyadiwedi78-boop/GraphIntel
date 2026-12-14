@@ -315,10 +315,12 @@ def rate_limit_rows(providers: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         waits = int(provider.get("minute_limits") or 0)
         days = int(provider.get("daily_limits") or 0)
         skips = int(provider.get("throttle_skips") or 0)
-        if not waits and not days and not skips:
+        server = int(provider.get("server_retries") or 0)
+        if not waits and not days and not skips and not server:
             continue
         rows.append({"provider": provider.get("provider"), "minute_limits": waits,
-                     "daily_limits": days, "throttle_skips": skips})
+                     "daily_limits": days, "throttle_skips": skips,
+                     "server_retries": server})
     return rows
 
 
@@ -665,13 +667,16 @@ def markdown_report(report: Dict[str, Any]) -> str:
         lines.append("## Rate limits by provider")
         lines.append("")
         lines.append("A per-minute limit clears in seconds and is waited out; a per-day limit "
-                     "waits for UTC midnight and stops that provider for the run.")
+                     "waits for UTC midnight and stops that provider for the run. A 5xx is the "
+                     "provider under load: it is retried with backoff, never trips the breaker, "
+                     "and is counted on its own line.")
         lines.append("")
-        lines.append("| provider | per-minute waits | daily limits | skipped for the run |")
-        lines.append("| --- | --- | --- | --- |")
+        lines.append("| provider | per-minute waits | daily limits | server errors retried | "
+                     "skipped for the run |")
+        lines.append("| --- | --- | --- | --- | --- |")
         for row in limits:
             lines.append("| " + row["provider"] + " | " + str(row["minute_limits"]) + " | "
-                         + str(row["daily_limits"]) + " | "
+                         + str(row["daily_limits"]) + " | " + str(row["server_retries"]) + " | "
                          + ("yes" if row["throttle_skips"] else "no") + " |")
         lines.append("")
     yields = report.get("yield") or {}
@@ -844,6 +849,7 @@ def print_report(report: Dict[str, Any], show: int) -> None:
     for row in limits:
         print("  " + str(row["provider"]).ljust(12) + str(row["minute_limits"]) + " per-minute "
               "waits, " + str(row["daily_limits"]) + " daily limits, "
+              + str(row["server_retries"]) + " server errors retried, "
               + ("skipped for this run" if row["throttle_skips"] else "not skipped"))
     yields = report.get("yield") or {}
     if yields:

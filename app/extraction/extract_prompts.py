@@ -21,15 +21,15 @@ VOCABULARY_PATH = Path(__file__).resolve().parent / "vocabulary.json"
 
 # Bumped whenever the prompt text changes. It is part of the cache key, so an
 # answer produced by an older prompt can never be read back as if it were current.
-PROMPT_VERSION = "canonical-id-v5"
+PROMPT_VERSION = "canonical-id-v6"
 
 MAX_ENTITIES = 8
 MAX_RELATIONSHIPS = 12
 # Sized for the shape this asks for, not copied from a screenshot: eight entities with a
 # description and aliases plus twelve relationships each carrying an evidence quote, with
-# the JSON scaffolding, runs past 1,200 tokens; 1,500 leaves room without inviting a
-# model to ramble. The entity and relationship caps stay at 8 and 12.
-MAX_OUTPUT_TOKENS = 1500
+# the JSON scaffolding, runs past 1,200 tokens; 2,000 leaves headroom on a dense chunk
+# rather than relying on the retry below. The entity and relationship caps stay at 8 and 12.
+MAX_OUTPUT_TOKENS = 2000
 MAX_CHUNK_CHARS = 3500
 # A chunk shorter than this is a heading or a stray line, not text that can state a
 # relationship. Digits count as words, so a financial table is never dropped for
@@ -104,6 +104,7 @@ RULES:
 5. No confidence field, no scores, no metadata block, no commentary outside the JSON.
 6. If the chunk states no entity, return {"entities": [], "relationships": []}.
 7. When the filing refers to itself as "The Company", "we", "our", "us", "the Registrant" or "the issuer", that means the registrant, not a separate entity. Use the registrant's actual legal name as the entity, and never emit a self-reference phrase as an entity name or a canonical name.
+8. When two or more entities appear in the chunk, extract the relationships the chunk actually states between them. Return an empty relationships list only when the chunk states none. Never invent a relationship the text does not state, and never pad the list to look complete.
 
 """ + type_lines(vocabulary) + """
 

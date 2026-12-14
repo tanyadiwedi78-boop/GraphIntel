@@ -1703,13 +1703,15 @@ def test_a_cache_entry_from_the_old_prompt_version_is_not_reused(tmp_path):
     assert "canonical-id-v5" in json.dumps({"key": new_key}) or new_key != old_key
 
 
-def test_the_prompt_version_is_v5_and_in_the_cache_key(tmp_path):
-    assert prompts.PROMPT_VERSION == "canonical-id-v5"
+def test_the_prompt_version_is_v6_and_in_the_cache_key(tmp_path):
+    # v6 because the relationship rule changed: an answer written under v5's rule must not
+    # be read back as if this prompt had produced it.
+    assert prompts.PROMPT_VERSION == "canonical-id-v6"
     assert run_step.PROMPT_VERSION == prompts.PROMPT_VERSION
     chunk_list = prepared_chunks(1)
     key = run_step.result_key(chunk_list[0], "gemini-model")
     expected = "extractionphase:result:" + result_cache.cache_key(
-        chunk_list[0]["text"], "canonical-id-v5", ["gemini-model"])
+        chunk_list[0]["text"], "canonical-id-v6", ["gemini-model"])
     assert key == expected
 
 
@@ -1743,7 +1745,7 @@ def test_the_pilot_yield_counts_the_probe_apart_from_the_extraction_calls():
     by_form = {"10-K": {"records": 2, "relationships": 3, "zero": 0},
                "8-K": {"records": 2, "relationships": 0, "zero": 2}}
     block = extract_step.pilot_yield_block(by_form, [provider_row()])
-    assert block["prompt_version"] == "canonical-id-v5"
+    assert block["prompt_version"] == "canonical-id-v6"
     assert block["records"] == 4
     assert block["relationships"] == 3
     assert block["per_record"] == 0.75
@@ -2845,8 +2847,8 @@ def test_the_report_counts_each_limit_type_separately():
     report["rate_limits"] = report_step.rate_limit_rows(report["providers"])
     markdown = report_step.markdown_report(report)
     assert "## Rate limits by provider" in markdown
-    assert "| groq | 2 | 0 | no |" in markdown
-    assert "| gemini | 0 | 1 | no |" in markdown
+    assert "| groq | 2 | 0 | 0 | no |" in markdown
+    assert "| gemini | 0 | 1 | 0 | no |" in markdown
 
 
 def test_the_run_prints_the_limit_line_for_a_wait_and_for_a_daily_trip(capsys):
@@ -3074,7 +3076,7 @@ def truncated_result(text: str = '{"entities": [') -> dict:
 
 
 def test_the_output_cap_is_sized_for_the_shape_it_asks_for():
-    assert prompts.MAX_OUTPUT_TOKENS == 1500
+    assert prompts.MAX_OUTPUT_TOKENS == 2000
     assert prompts.MAX_ENTITIES == 8
     assert prompts.MAX_RELATIONSHIPS == 12
 
@@ -3136,3 +3138,115 @@ def test_a_provider_error_naming_the_token_limit_is_retried_too(tmp_path):
     assert len(FakeClient.calls) == 2
     assert run["counters"]["truncated_retried"] == 1
     assert run["counters"]["valid"] == 1
+
+
+# ------------------------------------- server errors, probe failures, the relationship rule
+
+
+def test_a_503_is_retried_with_backoff_and_never_trips_the_breaker(tmp_path, monkeypatch):
+    pauses = []
+
+    async def record(seconds):
+        pauses.append(seconds)
+
+    monkeypatch.setattr(run_step.asyncio, "sleep", record)
+    FakeClient.reset({"gemini": [CallFailure("http_failure", 503, None,
+                                             body='{"error": "high demand"}',
+                                             message="this model is experiencing high demand"),
+                                 result(answer("chunk-1"))]})
+    runs, trace = run_once(tmp_path, prepared_chunks(1), [spec(concurrency=1)], attempts=1)
+    run = runs[0]
+    assert run["breaker"] == ""
+    assert run["counters"]["server_errors"] == 1
+    assert run["counters"]["server_retries"] == 1
+    assert run["counters"]["valid"] == 1
+    assert len(FakeClient.calls) == 2
+    # The pacer also sleeps in tiny slices; the backoff is the pause of a second or more.
+    backoffs = [pause for pause in pauses if pause >= 1.0]
+    assert len(backoffs) == 1
+    assert backoffs[0] <= 31.0
+    assert run["counters"]["waited_seconds"] >= 1.0
+    rows = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
+    assert rows[0]["accepted"] is True
+    assert rows[0]["server_retries"] == 1
+
+
+def test_a_persistent_503_hands_the_chunk_to_the_next_provider(tmp_path, monkeypatch):
+    async def record(seconds):
+        return None
+
+    monkeypatch.setattr(run_step.asyncio, "sleep", record)
+    FakeClient.reset({"gemini": [CallFailure("http_failure", 503, None,
+                                             message="service unavailable")],
+                      "groq": [result(answer("chunk-1"))]})
+    runs, trace = run_once(tmp_path, prepared_chunks(1),
+                           [spec("gemini", concurrency=1), spec("groq", concurrency=1)],
+                           attempts=1)
+    first = runs[0]
+    assert first["breaker"] == ""
+    assert first["counters"]["server_retries"] == answers.MAX_SERVER_ATTEMPTS
+    assert first["counters"]["valid"] == 0
+    assert len([call for call in FakeClient.calls if call["provider"] == "gemini"]) == (
+        1 + answers.MAX_SERVER_ATTEMPTS)
+    assert runs[1]["counters"]["valid"] == 1
+
+
+def test_a_failed_probe_records_the_status_finish_reason_and_body(tmp_path, capsys):
+    body = "This model is currently experiencing high demand. Please try again later. " * 10
+    FakeClient.reset({"gemini": [CallFailure("http_failure", 503, detail="MAX_TOKENS",
+                                             body=body, message="high demand"),
+                                 result(answer("chunk-1"))]})
+    runs, trace = run_once(tmp_path, prepared_chunks(1), [spec(concurrency=1)], probe=True)
+    run = runs[0]
+    assert run["counters"]["probe_failures"] == 1
+    rows = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
+    probe_rows = [row for row in rows if row.get("mode") == "probe"]
+    assert len(probe_rows) == 1
+    assert probe_rows[0]["http_status"] == 503
+    assert probe_rows[0]["finish_reason"] == "MAX_TOKENS"
+    assert probe_rows[0]["body_excerpt"].startswith("This model is currently experiencing")
+    assert len(probe_rows[0]["body_excerpt"]) <= 300
+    printed = capsys.readouterr().out
+    assert "format probe failed" in printed
+    assert "http 503" in printed
+    assert "finish MAX_TOKENS" in printed
+    assert "experiencing high demand" in printed
+
+
+def test_the_prompt_asks_for_the_relationships_the_chunk_states():
+    system = prompts.system_prompt(VOCABULARY)
+    assert prompts.PROMPT_VERSION == "canonical-id-v6"
+    assert "extract the relationships the chunk actually states between them" in system
+    assert "Return an empty relationships list only when the chunk states none" in system
+    # It asks for what the text states, and never trades a reward for a longer list.
+    assert "Never invent a relationship" in system
+    assert "reward" not in system.lower()
+
+
+def test_the_summary_counts_server_errors_apart_from_rate_limits(capsys):
+    state = {"mode": "chain",
+             "chunks": {"selected": 2, "prepared": 2, "for_this_run": 2, "limit": 0,
+                        "dropped_short": 0, "skipped_checkpoint": 0, "records_written": 1,
+                        "never_extracted": 1, "by_provider": {}},
+             "reconciliation": {"skipped_checkpoint": 0, "records_written": 1,
+                                "never_extracted": 1, "sum": 2, "in_run": 2, "ok": True,
+                                "difference": 0},
+             "preflight": {"boilerplate_empty": 0, "boilerplate_cover_page": 0,
+                           "boilerplate_furniture": 0},
+             "providers": [dict(provider_row("gemini"), minute_limits=1, daily_limits=0,
+                                server_errors=4, server_retries=3)],
+             "edge_cases": {}}
+    extract_step.print_summary(state)
+    printed = capsys.readouterr().out
+    assert "server errors, retried" in printed
+    assert "3   (5xx from 4 responses; never trips the breaker)" in printed
+
+
+def test_the_report_tabulates_server_errors_retried_separately():
+    state = report_state([dict(provider_row("gemini"), minute_limits=1, daily_limits=0,
+                               server_errors=4, server_retries=3)])
+    report = report_step.build_report(state)
+    report["rate_limits"] = report_step.rate_limit_rows(report["providers"])
+    markdown = report_step.markdown_report(report)
+    assert "| provider | per-minute waits | daily limits | server errors retried |" in markdown
+    assert "| gemini | 1 | 0 | 3 | no |" in markdown

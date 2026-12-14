@@ -21,7 +21,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from app.extraction import result_cache
-from app.extraction.extract_answers import (MAX_MINUTE_LIMITS, backoff_seconds, breaker_reason,
+from app.extraction.extract_answers import (MAX_MINUTE_LIMITS, MAX_SERVER_ATTEMPTS,
+                                            backoff_seconds, breaker_reason,
                                             classify_error, failure_info, limit_type,
                                             remember_failure, truncated_failure,
                                             truncated_response,
@@ -139,7 +140,8 @@ def trace_row(spec: Dict[str, Any], prepared: Dict[str, Any], run_id: str, key: 
               settings: Dict[str, Any], judged: Optional[Dict[str, Any]],
               result: Optional[Dict[str, Any]], latency: Optional[float],
               mode: str, limit: str = "", failure: Optional[Dict[str, Any]] = None,
-              cap: int = 0, escalated: bool = False) -> Dict[str, Any]:
+              cap: int = 0, escalated: bool = False,
+              server_retries: int = 0) -> Dict[str, Any]:
     """The call facts: provider, tokens, latency, cache key, and what the answer scored."""
     tokens = {"input": None, "output": None}
     served = spec["model"]
@@ -159,6 +161,7 @@ def trace_row(spec: Dict[str, Any], prepared: Dict[str, Any], run_id: str, key: 
             "limit_type": limit,
             "output_cap": cap,
             "truncated_escalated": bool(escalated),
+            "server_retries": server_retries,
             "http_status": (failure or {}).get("status"),
             "finish_reason": ((failure or {}).get("finish_reason")
                               or str((result or {}).get("finish_reason") or "")),
@@ -208,6 +211,28 @@ async def call_in_provider_slot(run: Dict[str, Any], client: Client,
             return {"result": None, "error": error}
 
 
+async def record_probe_failure(run: Dict[str, Any], settings: Dict[str, Any],
+                               error: CallFailure) -> None:
+    """A failed probe goes on the trace with its body, and says so on the console.
+
+    A probe that reports only "unusable_response" is what cost her an evening of guessing.
+    """
+    info = failure_info(error)
+    run["counters"]["probe_failures"] = run["counters"]["probe_failures"] + 1
+    row = {"chunk_id": "format-probe", "provider": run["spec"]["provider"],
+           "requested_model": run["spec"]["model"], "served_model": run["spec"]["model"],
+           "mode": "probe", "accepted": False, "reasons": [str(error.message or str(error))],
+           "prompt_version": settings.get("prompt_version", ""),
+           "http_status": info.get("status"), "finish_reason": info.get("finish_reason"),
+           "body_excerpt": info.get("body_excerpt"),
+           "extracted_at": datetime.now(timezone.utc).isoformat()}
+    await settings["writer"].write_trace(row)
+    print("  " + str(run["spec"]["provider"]) + ": format probe failed (http "
+          + str(info.get("status"))
+          + (", finish " + str(info.get("finish_reason")) if info.get("finish_reason") else "")
+          + ", body: " + str(info.get("body_excerpt") or "(empty)") + ")")
+
+
 async def probe_format(run: Dict[str, Any], client: Client,
                        settings: Dict[str, Any]) -> str:
     """One request before the run, so the answer format is decided once, not per chunk.
@@ -225,6 +250,7 @@ async def probe_format(run: Dict[str, Any], client: Client,
         return "schema"
     except CallFailure as error:
         if not rejects_strict_schema(error):
+            await record_probe_failure(run, settings, error)
             run["probe"] = "ladder (probe failed: " + str(error)[:80] + ")"
             return "ladder"
     client.use_json_object()
@@ -235,6 +261,7 @@ async def probe_format(run: Dict[str, Any], client: Client,
         run["probe"] = "json_object"
         return "json_object"
     except CallFailure as error:
+        await record_probe_failure(run, settings, error)
         run["probe"] = "ladder (probe failed: " + str(error)[:80] + ")"
         return "ladder"
 
@@ -292,6 +319,7 @@ async def call_with_retries(run: Dict[str, Any], client: Client, prepared: Dict[
     attempts = settings["attempts"]
     last: Optional[CallFailure] = None
     retries = 0
+    server_retries = 0
     for attempt in range(attempts):
         if run["breaker"]:
             return {"result": None, "kind": "breaker", "retries": retries,
@@ -348,6 +376,36 @@ async def call_with_retries(run: Dict[str, Any], client: Client, prepared: Dict[
             retries = retries + 1
             run["counters"]["retried"] = run["counters"]["retried"] + 1
             continue
+        if kind == "server":
+            # A 503 is the provider under load, not a request that will never work. It gets
+            # its own small budget of jittered retries and never trips the breaker; once the
+            # budget is spent the chunk moves to the next provider.
+            run["counters"]["server_errors"] = run["counters"]["server_errors"] + 1
+            while server_retries < MAX_SERVER_ATTEMPTS:
+                server_retries = server_retries + 1
+                run["counters"]["server_retries"] = run["counters"]["server_retries"] + 1
+                pause = backoff_seconds(attempt)
+                run["counters"]["waited_seconds"] = run["counters"]["waited_seconds"] + pause
+                await asyncio.sleep(pause)
+                retries = retries + 1
+                run["counters"]["retried"] = run["counters"]["retried"] + 1
+                outcome = await call_once(run, client, prepared, settings)
+                if outcome.get("stopped"):
+                    run["edge"]["breaker_trip"] = run["edge"]["breaker_trip"] + 1
+                    return {"result": None, "kind": "breaker", "retries": retries,
+                            "error": run["breaker"]}
+                if outcome["error"] is None:
+                    run["counters"]["minute_streak"] = 0
+                    run["last_limit"] = ""
+                    return {"result": outcome["result"], "kind": "", "retries": retries,
+                            "error": "", "server_retries": server_retries}
+                last = outcome["error"]
+                if classify_error(last) != "server":
+                    break
+                run["counters"]["server_errors"] = run["counters"]["server_errors"] + 1
+            return {"result": None, "kind": classify_error(last), "retries": retries,
+                    "error": str(last), "failure": failure_info(last),
+                    "server_retries": server_retries}
         if is_quota_message(last):
             # A quota or payment wall that is not a 429: no retry can fix it.
             run["breaker"] = "quota exhausted"
@@ -509,7 +567,8 @@ async def run_chunk(run: Dict[str, Any], client: Client, prepared: Dict[str, Any
                                                        settings, None, None, latency, "failed",
                                                        run["last_limit"],
                                                        outcome.get("failure") or {},
-                                                       cap_used, escalated))
+                                                       cap_used, escalated,
+                                                       int(outcome.get("server_retries") or 0)))
         return
     result = outcome["result"]
     tokens = token_counts(result.get("usage"))
@@ -574,7 +633,8 @@ async def run_chunk(run: Dict[str, Any], client: Client, prepared: Dict[str, Any
                                                      "entities": [], "relationships": []}))
     await settings["writer"].write_trace(trace_row(run["spec"], prepared, run_id, key, settings,
                                                    judged, result, latency, "model", "",
-                                                   None, cap_used, escalated))
+                                                   None, cap_used, escalated,
+                                                   int(outcome.get("server_retries") or 0)))
 
 
 async def run_provider(spec: Dict[str, Any], prepared: List[Dict[str, Any]], run_id: str,
@@ -654,6 +714,9 @@ def provider_row(run: Dict[str, Any]) -> Dict[str, Any]:
             "failed_examples": dict(counters["failed_examples"]),
             "daily_limits": counters["daily_limits"],
             "throttle_skips": counters["throttle_skips"],
+            "server_errors": counters["server_errors"],
+            "server_retries": counters["server_retries"],
+            "probe_failures": counters["probe_failures"],
             "input_tokens": counters["input_tokens"],
             "output_tokens": counters["output_tokens"],
             "latency_p50": latency_percentile(latencies, 50),
