@@ -147,9 +147,15 @@ class Client:
             data = json.loads(raw)
             text = self.transport.output_text(data)
         except (ValueError, KeyError, TypeError, AttributeError):
-            return {"raw_envelope": raw, "raw_text": None, "http_status": status,
-                    "request_seconds": elapsed, "usage": None, "outcome": "unusable_response",
-                    "finish_reason": first_finish_reason(data), "mode": self.mode}
+            # No text came back at all. That is a failed call, not an answer that failed
+            # the schema, and the body is kept so the next run can name the cause.
+            reason = str(first_finish_reason(data) or "")
+            message = ("the provider returned no usable text (http " + str(status)
+                       + (", finish reason " + reason if reason else "") + ")")
+            if reason.upper() == "MAX_TOKENS":
+                message = message + "; the answer was cut off at the output token limit"
+            raise CallFailure("unusable_response", status, None, detail=reason,
+                              body=raw[:2000], message=message) from None
         return {"raw_envelope": raw, "raw_text": text, "http_status": status,
                 "request_seconds": elapsed,
                 "usage": data.get("usage") or data.get("usageMetadata"),

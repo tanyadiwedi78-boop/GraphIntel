@@ -281,6 +281,27 @@ def record_paths() -> List[Path]:
     return paths
 
 
+def zero_relationship_rows(providers: List[Dict[str, Any]]) -> Dict[str, int]:
+    """The two reasons a run can end with no relationships, counted apart."""
+    entity_only = 0
+    evidence = 0
+    for provider in providers:
+        entity_only = entity_only + int(provider.get("entity_only") or 0)
+        evidence = evidence + int(provider.get("evidence_rejected") or 0)
+    return {"entity_only": entity_only, "evidence_rejected": evidence}
+
+
+def failed_body_rows(providers: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """One row per kind of failed call, with the body that came back."""
+    rows = []
+    for provider in providers:
+        examples = provider.get("failed_examples") or {}
+        for kind in sorted(examples):
+            rows.append({"provider": str(provider.get("provider")), "kind": kind,
+                         "example": str(examples[kind])})
+    return rows
+
+
 def rate_limit_rows(providers: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """One row per provider that hit a limit, so the two kinds are never added together."""
     rows = []
@@ -602,6 +623,27 @@ def markdown_report(report: Dict[str, Any]) -> str:
     for row in report["preflight"]:
         lines.append("| " + row["rule"] + " | " + str(row["count"]) + " | " + row["outcome"] + " |")
     lines.append("")
+    zeroes = report.get("zero_relationship") or {}
+    if zeroes:
+        lines.append("## Where relationships went")
+        lines.append("")
+        lines.append("| number | value |")
+        lines.append("| --- | --- |")
+        lines.append("| answers with entities but no relationships | "
+                     + str(zeroes["entity_only"]) + " |")
+        lines.append("| relationships rejected for evidence not in the chunk | "
+                     + str(zeroes["evidence_rejected"]) + " |")
+        lines.append("")
+    failures = report.get("failed_bodies") or []
+    if failures:
+        lines.append("## Failed calls, with the body that came back")
+        lines.append("")
+        lines.append("| provider | kind | http status, finish reason, body |")
+        lines.append("| --- | --- | --- |")
+        for row in failures:
+            lines.append("| " + row["provider"] + " | " + row["kind"] + " | "
+                         + row["example"].replace("|", "/") + " |")
+        lines.append("")
     limits = report.get("rate_limits") or []
     if limits:
         lines.append("## Rate limits by provider")
@@ -765,6 +807,11 @@ def print_report(report: Dict[str, Any], show: int) -> None:
               + row["reason"])
         if row["example"]:
             print("        example: " + row["example"])
+    zeroes = report.get("zero_relationship") or {}
+    if zeroes:
+        print("  " + "entities but no relationships".ljust(40) + str(zeroes["entity_only"]))
+        print("  " + "relationships rejected for evidence".ljust(40)
+              + str(zeroes["evidence_rejected"]))
     limits = report.get("rate_limits") or []
     for row in limits:
         print("  " + str(row["provider"]).ljust(12) + str(row["minute_limits"]) + " per-minute "
@@ -843,6 +890,8 @@ def main(argv: List[str] = None) -> int:
         row["schema_valid_percent"] = percent(row["valid"], row["attempted"])
     report["accuracy"] = accuracy_block(args.labels)
     report["rate_limits"] = rate_limit_rows(report["providers"])
+    report["zero_relationship"] = zero_relationship_rows(report["providers"])
+    report["failed_bodies"] = failed_body_rows(report["providers"])
     records = load_records()
     report["yield"] = yield_block(records)
     report["yield_versions"] = versions_of_records(records)

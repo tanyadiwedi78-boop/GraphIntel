@@ -100,6 +100,9 @@ def parse_args(argv: List[str] = None) -> argparse.Namespace:
     parser.add_argument("--no-probe-formats", dest="probe_formats", action="store_false",
                         help="skip the one probe call per provider and use the schema-first "
                              "ladder instead")
+    parser.add_argument("--no-cache", dest="use_cache", action="store_false",
+                        help="ignore stored answers for this run, so a pilot after a fix "
+                             "really calls the providers again")
     parser.add_argument("--no-export-json", dest="export_json", action="store_false",
                         help="skip writing records.json at the end of the run")
     parser.add_argument("--clean-records", action="store_true",
@@ -465,6 +468,29 @@ def print_summary(state: Dict[str, Any]) -> None:
         if row["status"] != "ran":
             print("    " + row["status"])
     print("")
+    print("  answers with entities but no relationships")
+    print("    " + str(sum(int(row.get("entity_only") or 0) for row in state["providers"]))
+          + "   (the model returned no relationship for a chunk that named entities)")
+    print("  relationships rejected for evidence not in the chunk")
+    print("    " + str(sum(int(row.get("evidence_rejected") or 0)
+                          for row in state["providers"]))
+          + "   (one rejected relationship rejects its whole record)")
+    print("")
+    print("  failed calls, with the body that came back:")
+    shown = 0
+    for row in state["providers"]:
+        for kind in sorted(row.get("failed_examples") or {}):
+            shown = shown + 1
+            print("    " + str(row["provider"]).ljust(11) + kind.ljust(20)
+                  + str(row["failed_examples"][kind]))
+    if shown == 0:
+        print("    none")
+    print("")
+    print("  format probes, one decision per provider:")
+    for row in state["providers"]:
+        print("    " + str(row["provider"]).ljust(11) + str(row.get("format", "")).ljust(34)
+              + str(row.get("probe_requests", 0)) + " call(s)")
+    print("")
     print("  schema failures, with an example each:")
     failures = 0
     for row in state["providers"]:
@@ -556,6 +582,7 @@ def main(argv: List[str] = None) -> int:
                      "response_mode": "schema, json_object on refusal",
                      "user_for": build_user_message,
                      "probe": args.probe_formats, "ladder": not args.probe_formats,
+                     "use_cache": args.use_cache,
                      "dump_path": args.dump_raw, "dumped": [],
                      "global_sem": asyncio.Semaphore(max(1, args.concurrency))}
     writer = Writer(TRACE_PATH)

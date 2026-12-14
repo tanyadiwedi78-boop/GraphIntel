@@ -223,11 +223,43 @@ def slugify(name: str) -> str:
     return SLUG_STRIP.sub("_", str(name).strip().lower()).strip("_")
 
 
+# Typography a model tidies without changing a word: the chunker leaves "April 2 8 , 2022"
+# and a curly quote where the filing had a straight one, and a quote that tidies either
+# is still the same sentence. Nothing else is normalised: this stays a substring test.
+EVIDENCE_REPLACEMENTS = (("\u2019", "'"), ("\u2018", "'"), ("\u201c", '"'), ("\u201d", '"'),
+                         ("\u2013", "-"), ("\u2014", "-"), ("\u2026", "..."), ("\u00a0", " "))
+
+
+SPACE_BEFORE_PUNCTUATION = re.compile(r" (?=[,.;:)%])")
+SPACE_BETWEEN_DIGITS = re.compile(r"(?<=\d) (?=\d)")
+
+
+def evidence_form(text: Any) -> str:
+    """Text as the evidence check compares it: one space between words, ASCII quotes.
+
+    The two spacing rules are what a PDF-extracted chunk does to numbers and punctuation
+    - "April 2 8 , 2022" - and a model tidies that when it quotes, so both sides are put
+    in the same form before the substring test. The words themselves are untouched.
+    """
+    cleaned = str(text or "")
+    for source, target in EVIDENCE_REPLACEMENTS:
+        cleaned = cleaned.replace(source, target)
+    cleaned = squash_spaces(cleaned)
+    cleaned = SPACE_BEFORE_PUNCTUATION.sub("", cleaned)
+    cleaned = SPACE_BETWEEN_DIGITS.sub("", cleaned)
+    return cleaned
+
+
 def evidence_in_text(quote: str, text: str) -> bool:
-    """True when the quote appears in the chunk, ignoring whitespace differences only."""
+    """True when the quote appears in the chunk, after both sides are normalised.
+
+    The comparison is still verbatim: the words, their order and their case must match.
+    What it no longer punishes is spacing and typography that the chunker or the model
+    changed, which is what a PDF-extracted "April 2 8 , 2022" produces on both sides.
+    """
     if not quote.strip():
         return False
-    return squash_spaces(quote) in squash_spaces(text)
+    return evidence_form(quote) in evidence_form(text)
 
 
 def is_self_reference(name: str) -> bool:
@@ -361,6 +393,7 @@ def check_relationships(relationships: Any, entities: List[Dict[str, Any]], chun
     cleaned: List[Dict[str, Any]] = []
     fixes: List[str] = []
     stripped = 0
+    evidence_rejected = 0
     if not isinstance(relationships, list):
         return {"relationships": [], "problems": ["relationships is not a list"],
                 "fixes": [], "stripped": 0}
@@ -398,6 +431,7 @@ def check_relationships(relationships: Any, entities: List[Dict[str, Any]], chun
             problems.append("relationship " + str(position) + " has no evidence")
             continue
         if not evidence_in_text(evidence, text):
+            evidence_rejected = evidence_rejected + 1
             problems.append("relationship " + str(position) + " evidence is not in the chunk")
             continue
         for field in row:
@@ -416,7 +450,8 @@ def check_relationships(relationships: Any, entities: List[Dict[str, Any]], chun
                         "evidence": evidence, "fiscal_year": row_year,
                         "source_chunk_id": row_chunk})
     return {"relationships": cleaned, "problems": problems, "fixes": fixes,
-            "stripped": stripped}
+            "stripped": stripped, "evidence_rejected": evidence_rejected,
+            "proposed": len(relationships)}
 
 
 def judge_answer(raw_text: Any, chunk: dict, vocabulary: Dict[str, Any]) -> Dict[str, Any]:
@@ -425,7 +460,8 @@ def judge_answer(raw_text: Any, chunk: dict, vocabulary: Dict[str, Any]) -> Dict
     if payload is None:
         return {"accepted": False, "empty": False, "problems": ["no usable response text"],
                 "reasons": ["no usable response text"], "fixes": [], "malformed": True,
-                "entities": [], "relationships": []}
+                "entities": [], "relationships": [], "evidence_rejected": 0,
+                "relationships_proposed": 0, "entity_only": False}
     entities = check_entities(payload.get("entities"), vocabulary)
     relationships = check_relationships(payload.get("relationships"), entities["entities"],
                                        chunk, vocabulary)
@@ -449,10 +485,14 @@ def judge_answer(raw_text: Any, chunk: dict, vocabulary: Dict[str, Any]) -> Dict
                                                  str(chunk.get("ticker") or ""))
         final_entities = self_reference["entities"]
         final_relationships = self_reference["relationships"]
+    proposed = relationships["proposed"]
+    entity_only = bool(entities["entities"]) and proposed == 0
     return {"accepted": not problems, "empty": empty and not problems, "problems": problems,
             "reasons": reasons, "fixes": fixes, "malformed": False,
             "self_reference": self_reference,
-            "entities": final_entities, "relationships": final_relationships}
+            "entities": final_entities, "relationships": final_relationships,
+            "evidence_rejected": relationships["evidence_rejected"],
+            "relationships_proposed": proposed, "entity_only": entity_only}
 
 
 def reason_of(problem: str) -> str:
@@ -465,6 +505,8 @@ def reason_of(problem: str) -> str:
 
 def classify_error(error: CallFailure) -> str:
     """One word for what went wrong, because a 429, a 401 and a transport failure differ."""
+    if str(error.kind) == "unusable_response":
+        return "unusable_response"
     status = error.status
     if status == 429:
         return "rate_limit"
@@ -579,7 +621,8 @@ def new_run(spec: Dict[str, Any]) -> Dict[str, Any]:
                 "reused_accepted": 0, "reused_rejected": 0, "boilerplate_records": 0,
                 "generation_seconds": 0.0, "probe_requests": 0, "examples": {},
                 "minute_limits": 0, "minute_streak": 0, "daily_limits": 0,
-                "throttle_skips": 0}
+                "throttle_skips": 0, "evidence_rejected": 0, "entity_only": 0,
+                "failed_examples": {}}
     return {"spec": spec, "counters": counters, "edge": empty_edges(), "slowdown": 1.0,
             "breaker": "", "skipped": False, "status": "ran", "records": 0, "requests": 0,
             "latencies": [], "probe": "not probed", "last_limit": ""}
@@ -606,6 +649,26 @@ def count_kind(run: Dict[str, Any], kind: str) -> None:
     """One more failure of this kind."""
     kinds = run["counters"]["by_kind"]
     kinds[kind] = kinds.get(kind, 0) + 1
+
+
+def failure_info(error: CallFailure) -> Dict[str, Any]:
+    """What the provider actually sent back, small enough to print and enough to diagnose."""
+    body = " ".join(str(error.body or "").split())
+    return {"kind": str(error.kind), "status": error.status,
+            "finish_reason": str(error.detail or "")[:80],
+            "body_excerpt": body[:300], "message": str(error.message or "")[:200]}
+
+
+def remember_failure(run: Dict[str, Any], kind: str, info: Dict[str, Any]) -> None:
+    """The first body behind each kind of failure, so the next run names the cause."""
+    examples = run["counters"]["failed_examples"]
+    if kind in examples or not info:
+        return
+    examples[kind] = ("http " + str(info.get("status"))
+                      + (", finish " + str(info.get("finish_reason"))
+                         if info.get("finish_reason") else "")
+                      + ", body: " + str(info.get("body_excerpt") or "(empty)")
+                      + ("  " + str(info.get("message")) if info.get("message") else ""))
 
 
 def slow_down(run: Dict[str, Any]) -> None:

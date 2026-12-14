@@ -201,7 +201,7 @@ def settings_for(tmp_path: Path, chunks: list, attempts: int = 1, provider: str 
 
 def run_once(tmp_path: Path, chunks: list, providers: list, mode: str = "chain",
              attempts: int = 1, done: set = None, store=None, global_limit: int = 16,
-             probe: bool = False):
+             probe: bool = False, use_cache: bool = True):
     """Run one pass per provider against the fake clients and return the runs."""
     original_target = run_step.records_target
     original_client = run_step.Client
@@ -215,6 +215,7 @@ def run_once(tmp_path: Path, chunks: list, providers: list, mode: str = "chain",
     for row in providers:
         settings = settings_for(tmp_path, chunks, attempts, row["provider"], global_limit,
                                 probe)
+        settings["use_cache"] = use_cache
         run = asyncio.run(run_step.run_provider(row, chunks, "run-test", VOCABULARY, store,
                                                 writer, mode, settings, done))
         runs.append(run)
@@ -2860,3 +2861,162 @@ def test_the_run_prints_the_limit_line_for_a_wait_and_for_a_daily_trip(capsys):
                "breaker": "", "skipped": True,
                "counters": {"minute_limits": 6, "daily_limits": 0, "throttle_skips": 1}}
     assert "provider skipped for this run" in extract_step.limit_line("groq", skipped)
+
+
+# ------------------------------------------------ evidence form, and empty answers
+
+BROKEN_SPACING = ("Apple filed the report on April 2 8 , 2022 and depends on TSMC for "
+                  "supply of its A-series chips, which the company says is a risk.")
+
+
+def broken_chunk(chunk_id: str = "c1") -> dict:
+    """A chunk carrying the chunker's spacing artifact, long enough to pass pre-flight."""
+    return chunk(chunk_id, text=BROKEN_SPACING)
+
+
+def test_a_quote_the_model_tidied_still_matches_its_chunk():
+    assert answers.evidence_in_text("Apple filed the report on April 28, 2022 and depends "
+                                    "on TSMC", BROKEN_SPACING) is True
+    assert answers.evidence_in_text("Apple filed the report on April 2 8 , 2022 and depends "
+                                    "on TSMC", BROKEN_SPACING) is True
+
+
+def test_the_evidence_check_is_still_verbatim_in_substance():
+    assert answers.evidence_in_text("Apple filed the report on April 29, 2022 and depends "
+                                    "on TSMC", BROKEN_SPACING) is False
+    assert answers.evidence_in_text("Apple depends on Intel for supply", BROKEN_SPACING) is False
+    assert answers.evidence_in_text("apple filed the report on April 28, 2022",
+                                    BROKEN_SPACING) is False
+
+
+def test_a_tidied_quote_now_keeps_the_record_and_the_count_says_so(tmp_path):
+    record = broken_chunk()
+    tidied = ("Apple filed the report on April 28, 2022 and depends on TSMC for supply of "
+              "its A-series chips, which the company says is a risk.")
+    judged = answers.judge_answer(answer("c1", tidied), record, VOCABULARY)
+    assert judged["accepted"] is True
+    assert judged["evidence_rejected"] == 0
+    assert len(judged["relationships"]) == 1
+    wrong = answers.judge_answer(answer("c1", "Apple depends on Intel for supply."),
+                                 record, VOCABULARY)
+    assert wrong["accepted"] is False
+    assert wrong["evidence_rejected"] == 1
+
+
+def test_an_answer_with_entities_and_no_relationships_is_counted_apart(tmp_path):
+    FakeClient.reset({"gemini": [result(json.dumps({
+        "entities": [{"canonical_id": "acme_corp", "canonical_name": "Acme Corp",
+                      "aliases": [], "type": "ORGANIZATION", "description": "A company."}],
+        "relationships": []}))]})
+    runs, trace = run_once(tmp_path, prepared_chunks(1), [spec(concurrency=1)])
+    run = runs[0]
+    assert run["counters"]["valid"] == 1
+    assert run["counters"]["relationships_total"] == 0
+    assert run["counters"]["entity_only"] == 1
+    assert run["counters"]["evidence_rejected"] == 0
+
+
+class FakeResponse:
+    """A response object the client's transport can read, with a chosen body and status."""
+
+    def __init__(self, body: str, status: int = 200):
+        self.body = body.encode("utf-8")
+        self.status = status
+
+    def read(self) -> bytes:
+        return self.body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *arguments):
+        return False
+
+
+class FakeOpener:
+    """An opener that always answers with the same body, so the envelope can be tested."""
+
+    def __init__(self, body: str, status: int = 200):
+        self.body = body
+        self.status = status
+
+    def open(self, request, timeout=None):
+        return FakeResponse(self.body, self.status)
+
+
+def test_an_envelope_with_no_text_is_a_failed_call_not_a_schema_error(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "not-a-real-key")
+    client = client_step.Client("gemini", "gemini-2.0-flash", 450,
+                                opener=FakeOpener('{"choices": []}'))
+    with pytest.raises(CallFailure) as raised:
+        client.call("SYSTEM", "chunk_id: c1", {})
+    error = raised.value
+    assert error.kind == "unusable_response"
+    assert error.status == 200
+    assert '{"choices": []}' in str(error.body)
+    assert answers.classify_error(error) == "unusable_response"
+
+
+def test_a_truncated_answer_names_the_finish_reason(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "not-a-real-key")
+    body = '{"candidates": [{"finishReason": "MAX_TOKENS", "content": {"parts": []}}]}'
+    client = client_step.Client("gemini", "gemini-2.0-flash", 450, opener=FakeOpener(body))
+    with pytest.raises(CallFailure) as raised:
+        client.call("SYSTEM", "chunk_id: c1", {})
+    assert "MAX_TOKENS" in str(raised.value.message)
+    assert "cut off at the output token limit" in str(raised.value.message)
+
+
+def test_an_empty_envelope_is_counted_as_a_failure_and_its_body_is_kept(tmp_path):
+    FakeClient.reset({"gemini": [CallFailure("unusable_response", 200, None,
+                                             body='{"choices": []}',
+                                             message="the provider returned no usable text "
+                                                     "(http 200)")]})
+    runs, trace = run_once(tmp_path, prepared_chunks(1), [spec(concurrency=1)])
+    run = runs[0]
+    assert run["counters"]["schema_errors"] == 0
+    assert run["counters"]["failed"] == 1
+    assert run["counters"]["by_kind"]["unusable_response"] == 1
+    assert "choices" in run["counters"]["failed_examples"]["unusable_response"]
+    rows = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
+    assert rows[0]["http_status"] == 200
+    assert "choices" in rows[0]["body_excerpt"]
+    assert rows[0]["accepted"] is False
+
+
+def test_the_summary_prints_the_probe_and_the_two_zero_relationship_counts(capsys):
+    state = {"mode": "chain",
+             "chunks": {"selected": 5, "prepared": 5, "for_this_run": 5, "limit": 0,
+                        "dropped_short": 0, "skipped_checkpoint": 0, "records_written": 3,
+                        "never_extracted": 2, "by_provider": {}},
+             "reconciliation": {"skipped_checkpoint": 0, "records_written": 3,
+                                "never_extracted": 2, "sum": 5, "in_run": 5, "ok": True,
+                                "difference": 0},
+             "preflight": {"boilerplate_empty": 3, "boilerplate_cover_page": 0,
+                           "boilerplate_furniture": 3},
+             "providers": [dict(provider_row("gemini"), entity_only=3, evidence_rejected=0,
+                                failed_examples={"unusable_response":
+                                                 "http 200, body: {\"choices\": []}"},
+                                format="schema", probe_requests=1)],
+             "edge_cases": {}}
+    extract_step.print_summary(state)
+    printed = capsys.readouterr().out
+    assert "answers with entities but no relationships" in printed
+    assert "3   (the model returned no relationship" in printed
+    assert "relationships rejected for evidence not in the chunk" in printed
+    assert "failed calls, with the body that came back" in printed
+    assert "unusable_response" in printed
+    assert "format probes, one decision per provider" in printed
+    assert "1 call(s)" in printed
+
+
+def test_no_cache_really_calls_again_and_the_default_still_reuses(tmp_path):
+    FakeClient.reset()
+    store = result_cache.FileStore(tmp_path / "cache.jsonl")
+    chunks = prepared_chunks(1)
+    run_once(tmp_path, chunks, [spec(concurrency=1)], store=store)
+    assert len(FakeClient.calls) == 1
+    run_once(tmp_path, chunks, [spec(concurrency=1)], store=store)
+    assert len(FakeClient.calls) == 1
+    run_once(tmp_path, chunks, [spec(concurrency=1)], store=store, use_cache=False)
+    assert len(FakeClient.calls) == 2

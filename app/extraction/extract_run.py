@@ -22,7 +22,8 @@ from typing import Any, Dict, List, Optional
 
 from app.extraction import result_cache
 from app.extraction.extract_answers import (MAX_MINUTE_LIMITS, backoff_seconds, breaker_reason,
-                                            classify_error, limit_type,
+                                            classify_error, failure_info, limit_type,
+                                            remember_failure,
                                             count_kind, count_reason, daily_cap_reached,
                                             fiscal_year_of, judge_answer, new_run,
                                             remember_example, reserved_tokens, served_model_of,
@@ -136,7 +137,7 @@ def record_for(prepared: Dict[str, Any], judged: Dict[str, Any]) -> Dict[str, An
 def trace_row(spec: Dict[str, Any], prepared: Dict[str, Any], run_id: str, key: str,
               settings: Dict[str, Any], judged: Optional[Dict[str, Any]],
               result: Optional[Dict[str, Any]], latency: Optional[float],
-              mode: str, limit: str = "") -> Dict[str, Any]:
+              mode: str, limit: str = "", failure: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """The call facts: provider, tokens, latency, cache key, and what the answer scored."""
     tokens = {"input": None, "output": None}
     served = spec["model"]
@@ -154,6 +155,9 @@ def trace_row(spec: Dict[str, Any], prepared: Dict[str, Any], run_id: str, key: 
             "empty": bool(judged and judged["empty"]),
             "reasons": list(judged["reasons"]) if judged else [],
             "limit_type": limit,
+            "http_status": (failure or {}).get("status"),
+            "finish_reason": (failure or {}).get("finish_reason", ""),
+            "body_excerpt": (failure or {}).get("body_excerpt", ""),
             "fiscal_year": fiscal_year_of(prepared["chunk"]),
             "extracted_at": datetime.now(timezone.utc).isoformat()}
 
@@ -266,7 +270,8 @@ async def call_with_retries(run: Dict[str, Any], client: Client, prepared: Dict[
         if reason:
             run["breaker"] = reason
             run["status"] = "stopped: " + reason
-            return {"result": None, "kind": kind, "retries": retries, "error": str(last)}
+            return {"result": None, "kind": kind, "retries": retries, "error": str(last),
+                    "failure": failure_info(last)}
         if kind == "rate_limit":
             # A 429 names which limit was hit. A daily one waits for UTC midnight and stops
             # this provider; a per-minute one clears in seconds and must not.
@@ -276,7 +281,8 @@ async def call_with_retries(run: Dict[str, Any], client: Client, prepared: Dict[
                 run["counters"]["daily_limits"] = run["counters"]["daily_limits"] + 1
                 run["breaker"] = "daily limit reached"
                 run["status"] = "stopped: daily limit reached"
-                return {"result": None, "kind": kind, "retries": retries, "error": str(last)}
+                return {"result": None, "kind": kind, "retries": retries, "error": str(last),
+                        "failure": failure_info(last)}
             run["counters"]["minute_limits"] = run["counters"]["minute_limits"] + 1
             run["counters"]["minute_streak"] = run["counters"]["minute_streak"] + 1
             if run["counters"]["minute_streak"] > MAX_MINUTE_LIMITS:
@@ -288,7 +294,7 @@ async def call_with_retries(run: Dict[str, Any], client: Client, prepared: Dict[
                 run["status"] = ("skipped: " + str(MAX_MINUTE_LIMITS)
                                  + " per-minute limits in a row")
                 return {"result": None, "kind": "throttled", "retries": retries,
-                        "error": str(last)}
+                        "error": str(last), "failure": failure_info(last)}
             run["counters"]["refusals"] = run["counters"]["refusals"] + 1
             slow_down(run)
             settings["pacer"].rpm = max(0.1, settings["pacer"].rpm / 2.0)
@@ -302,8 +308,10 @@ async def call_with_retries(run: Dict[str, Any], client: Client, prepared: Dict[
             # A quota or payment wall that is not a 429: no retry can fix it.
             run["breaker"] = "quota exhausted"
             run["status"] = "stopped: quota exhausted"
-            return {"result": None, "kind": kind, "retries": retries, "error": str(last)}
-        return {"result": None, "kind": kind, "retries": retries, "error": str(last)}
+            return {"result": None, "kind": kind, "retries": retries, "error": str(last),
+                    "failure": failure_info(last)}
+        return {"result": None, "kind": kind, "retries": retries, "error": str(last),
+                "failure": failure_info(last)}
     kind = "unknown"
     message = "no attempt was made"
     if last is not None:
@@ -385,7 +393,9 @@ async def run_chunk(run: Dict[str, Any], client: Client, prepared: Dict[str, Any
         await write_empty(run, prepared, run_id, settings, "boilerplate")
         return
     key = result_key(prepared, settings["model"])
-    stored = await settings["store"].get(key)
+    stored = None
+    if settings.get("use_cache", True):
+        stored = await settings["store"].get(key)
     if isinstance(stored, str):
         cached = json.loads(stored)
         counters["cached"] = counters["cached"] + 1
@@ -394,7 +404,11 @@ async def run_chunk(run: Dict[str, Any], client: Client, prepared: Dict[str, Any
         judged = {"accepted": bool(cached.get("accepted")), "empty": bool(cached.get("empty")),
                   "reasons": list(cached.get("reasons") or []),
                   "entities": list(cached.get("entities") or []),
-                  "relationships": list(cached.get("relationships") or [])}
+                  "relationships": list(cached.get("relationships") or []),
+                  "evidence_rejected": 0,
+                  "entity_only": bool(cached.get("entities")) and not cached.get("relationships")}
+        if judged.get("entity_only"):
+            counters["entity_only"] = counters["entity_only"] + 1
         if judged["accepted"]:
             counters["reused_accepted"] = counters["reused_accepted"] + 1
             counters["entities_total"] = counters["entities_total"] + len(judged["entities"])
@@ -420,13 +434,15 @@ async def run_chunk(run: Dict[str, Any], client: Client, prepared: Dict[str, Any
     if outcome["result"] is None:
         counters["failed"] = counters["failed"] + 1
         count_kind(run, outcome["kind"])
+        remember_failure(run, outcome["kind"], outcome.get("failure") or {})
         if outcome["kind"] == "rate_limit":
             run["edge"]["rate_limit_failed"] = run["edge"]["rate_limit_failed"] + 1
         if outcome["kind"] == "auth":
             run["edge"]["model_rejected"] = run["edge"]["model_rejected"] + 1
         await settings["writer"].write_trace(trace_row(run["spec"], prepared, run_id, key,
                                                        settings, None, None, latency, "failed",
-                                                       run["last_limit"]))
+                                                       run["last_limit"],
+                                                       outcome.get("failure") or {}))
         return
     result = outcome["result"]
     tokens = token_counts(result.get("usage"))
@@ -438,6 +454,10 @@ async def run_chunk(run: Dict[str, Any], client: Client, prepared: Dict[str, Any
     counters["generation_seconds"] = counters["generation_seconds"] + float(
         result.get("request_seconds") or 0.0)
     judged = judge_answer(result.get("raw_text"), prepared["chunk"], settings["vocabulary"])
+    counters["evidence_rejected"] = (counters["evidence_rejected"]
+                                     + int(judged.get("evidence_rejected") or 0))
+    if judged.get("entity_only"):
+        counters["entity_only"] = counters["entity_only"] + 1
     if judged["malformed"]:
         run["edge"]["malformed_json"] = run["edge"]["malformed_json"] + 1
     else:
@@ -551,6 +571,9 @@ def provider_row(run: Dict[str, Any]) -> Dict[str, Any]:
             "json_object_switches": counters["json_object_switches"],
             "skipped_checkpoint": counters["skipped_checkpoint"],
             "minute_limits": counters["minute_limits"],
+            "evidence_rejected": counters["evidence_rejected"],
+            "entity_only": counters["entity_only"],
+            "failed_examples": dict(counters["failed_examples"]),
             "daily_limits": counters["daily_limits"],
             "throttle_skips": counters["throttle_skips"],
             "input_tokens": counters["input_tokens"],
