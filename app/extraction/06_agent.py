@@ -82,6 +82,7 @@ COSTLY_ACTIONS = ("graph_write", "paid_api_call", "database_write")
 STOP_ACCEPTED = "accepted_answer"
 STOP_BUDGET = "step_budget"
 STOP_EMPTY_TWICE = "tool_returned_nothing_twice"
+STOP_CONFIRMATION = "needs_confirmation"
 
 WORD_PATTERN = re.compile(r"[^a-z0-9]+")
 
@@ -726,14 +727,13 @@ def run_agent(question: str, model: Callable[[str, str], str],
         tool_name = decision["tool"]
         gate_result = gate(tool_name, confirmed)
         if not gate_result["allowed"]:
+            # A blocked action is a decision for the person, not an empty result: stop here
+            # and let the caller ask, rather than spending the rest of the budget on it.
             history.append({"step": step, "action": "tool", "tool": tool_name,
                             "arguments": decision["arguments"], "gate": gate_result,
                             "text": "", "empty": True})
-            empty_streak = empty_streak + 1
-            if empty_streak >= 2:
-                stop_reason = STOP_EMPTY_TWICE
-                break
-            continue
+            stop_reason = STOP_CONFIRMATION
+            break
         if tool_name not in tools:
             history.append({"step": step, "action": "tool", "tool": tool_name,
                             "arguments": decision["arguments"], "text": "",

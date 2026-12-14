@@ -12,6 +12,7 @@ Five numbered steps, run in order: extract, then resolve, then write the graph.
 | 04 | `04_resolve.py` | merges the per-chunk entities into one entry per real entity and writes `entities.json` plus `reports/extraction_phase/resolution.md` |
 | 05 | `05_write_graph.py` | writes the plan, the node rows and the edge rows; with `--write` it writes them to Neo4j |
 | 06 | `06_agent.py` | answers one question through a step budget: graph lookup, vector search and chunk fetch, with an evidence gate on the answer |
+| 07 | `07_api.py` | serves the loop over HTTP with one page: `/ask`, `/health`, `/runs/{id}`, `/confirm` |
 
 ```
 python app/extraction/01_select_chunks.py --tickers MSFT,NVDA --years 2026
@@ -20,7 +21,12 @@ python app/extraction/03_report.py
 python app/extraction/04_resolve.py
 python app/extraction/05_write_graph.py
 python app/extraction/06_agent.py --question "Which companies does Apple depend on?"
+python -m app.extraction.07_api
 ```
+
+Step 07 needs FastAPI and uvicorn, already in `requirements.txt`. The file name starts with a digit, so `uvicorn app.extraction.07_api:app` is not the way to start it: `python -m app.extraction.07_api` works because the module runs uvicorn itself on 127.0.0.1:8000. `python -m uvicorn app.extraction.07_api:app --port 8000` also works if the app is already importable in the environment.
+
+The API adds no answering logic: every route calls step 06's own functions. `POST /ask` returns the answer, the evidence chunk and entity ids, the stop reason, the steps used and the run id; an answer that failed the evidence gate, or a loop that ran out of steps, comes back as 422 with the reason rather than an empty body. `GET /health` reports five booleans with a line each: the graph file, the entity file, the chunk vectors, whether sentence-transformers imports, and whether a provider key is set. `GET /runs/{run_id}` returns one record out of `agent_runs.jsonl`. `POST /confirm` finishes a run that stopped at the gate: `/ask` returns 409 with the action it wants to take, and nothing that writes or spends runs until that confirmation arrives for the same run id. The page at `/` is one file with no framework, no build step and no CDN.
 
 Step 04 needs `sentence-transformers` and the model `sentence-transformers/all-MiniLM-L6-v2`. The first run downloads it once, about 90 MB; after that it runs on the CPU. Vectors are cached in `data/extraction_phase/embeddings.json`, so a second run embeds only new text. If the package is missing, the step stops and names it rather than falling back to name-only matching.
 

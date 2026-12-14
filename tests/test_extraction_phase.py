@@ -2290,7 +2290,7 @@ def test_a_write_tool_is_not_called_until_the_gate_allows_it():
     blocked = ScriptedModel([tool_step("graph_write", confirm=False)])
     record = agent_step.run_agent("Write the graph.", blocked, tools, 4, [], [], False)
     assert calls == []
-    assert record["stop_reason"] == agent_step.STOP_EMPTY_TWICE
+    assert record["stop_reason"] == agent_step.STOP_CONFIRMATION
     assert record["steps"][0]["gate"]["asked"] is True
     allowed = ScriptedModel([tool_step("graph_write", confirm=True)])
     record = agent_step.run_agent("Write the graph.", allowed, tools, 1, [], [], True)
@@ -2377,3 +2377,139 @@ def test_the_edges_file_is_read_as_the_array_step_05_writes(tmp_path):
     lines = tmp_path / "edges.jsonl"
     lines.write_text(json.dumps(rows[0]) + "\n", encoding="utf-8")
     assert agent_step.load_edges(lines) == rows
+
+
+# ------------------------------------------------ step 07, the API and the page
+
+api_step = load_step("07_api.py")
+from fastapi.testclient import TestClient
+
+
+def prepare_api(tmp_path, monkeypatch, steps: list, tools: dict = None) -> TestClient:
+    """Point the API at the test's files and a scripted model, and return its client."""
+    api_step.PENDING = {}
+    api_step.RUNTIME = {"model": ScriptedModel(steps), "model_name": "fake/free-tier",
+                        "tools": tools if tools is not None else fake_tools(),
+                        "facts": [], "turns": [], "budget": 4}
+    monkeypatch.setattr(api_step.AGENT, "RUNS_PATH", tmp_path / "agent_runs.jsonl")
+    monkeypatch.setattr(api_step.AGENT, "CONVERSATION_PATH", tmp_path / "conversation.json")
+    return TestClient(api_step.app)
+
+
+def test_ask_returns_the_answer_its_evidence_and_the_stop_reason(tmp_path, monkeypatch):
+    client = prepare_api(tmp_path, monkeypatch,
+                         [tool_step("graph_lookup", entities=["Acme Corp"]),
+                          answer_step("Acme Corp depends on Widget Labs for supply.", "c1")])
+    response = client.post("/ask", json={"question": "What does Acme depend on?"})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["stop_reason"] == agent_step.STOP_ACCEPTED
+    assert body["answer"][0]["text"] == "Acme Corp depends on Widget Labs."
+    assert body["evidence"]["chunk_ids"] == ["c1"]
+    assert body["evidence"]["entity_ids"] == ["acme", "widget_labs"]
+    assert body["run_id"]
+    assert body["steps_used"] == 2
+
+
+def test_a_rejected_answer_comes_back_with_its_reason_not_an_empty_body(tmp_path, monkeypatch):
+    invented = "Acme Corp depends on Nvidia for supply."
+    client = prepare_api(tmp_path, monkeypatch,
+                         [tool_step("graph_lookup", entities=["Acme Corp"]),
+                          answer_step(invented, "c1")])
+    response = client.post("/ask", json={"question": "What does Acme depend on?"})
+    assert response.status_code == 422
+    detail = response.json()["detail"]
+    assert detail["stop_reason"] == agent_step.STOP_BUDGET
+    assert detail["rejections"]
+    assert "evidence is not in what the tools returned" in detail["rejections"][0]
+    assert detail["run_id"]
+
+
+def test_health_reports_a_missing_graph_as_false(tmp_path, monkeypatch):
+    monkeypatch.setattr(api_step.AGENT, "EDGES_PATH", tmp_path / "absent_edges.json")
+    monkeypatch.setattr(api_step.AGENT, "ENTITIES_PATH", tmp_path / "absent_entities.json")
+    monkeypatch.setattr(api_step.AGENT, "VECTORS_PATH", tmp_path / "absent_vectors.json")
+    client = TestClient(api_step.app)
+    body = client.get("/health").json()
+    assert body["graph_file"]["ok"] is False
+    assert "graph_lookup has nothing to walk" in body["graph_file"]["means"]
+    assert body["entity_file"]["ok"] is False
+    assert body["chunk_vectors"]["ok"] is False
+    assert "means" in body["sentence_transformers"]
+    assert "means" in body["provider_key"]
+
+
+def test_a_run_can_be_read_back_by_id(tmp_path, monkeypatch):
+    client = prepare_api(tmp_path, monkeypatch,
+                         [tool_step("graph_lookup", entities=["Acme Corp"]),
+                          answer_step("Acme Corp depends on Widget Labs for supply.", "c1")])
+    run_id = client.post("/ask", json={"question": "What does Acme depend on?"}).json()["run_id"]
+    record = client.get("/runs/" + run_id)
+    assert record.status_code == 200
+    assert record.json()["run_id"] == run_id
+    assert record.json()["stop_reason"] == agent_step.STOP_ACCEPTED
+    missing = client.get("/runs/agent-nope")
+    assert missing.status_code == 404
+
+
+def test_a_write_is_blocked_until_the_confirmation_round_trip(tmp_path, monkeypatch):
+    calls = []
+
+    def graph_write(arguments: dict) -> dict:
+        calls.append(arguments)
+        return {"text": "wrote 3 nodes", "chunk_ids": [], "entity_ids": [], "note": "written"}
+
+    tools = fake_tools()
+    tools["graph_write"] = graph_write
+    client = prepare_api(tmp_path, monkeypatch,
+                         [tool_step("graph_write", confirm=True),
+                          tool_step("graph_lookup", entities=["Acme Corp"]),
+                          answer_step("Acme Corp depends on Widget Labs for supply.", "c1")],
+                         tools)
+    blocked = client.post("/ask", json={"question": "Write the graph."})
+    assert blocked.status_code == 409
+    waiting = blocked.json()["needs_confirmation"]
+    assert waiting["action"] == "graph_write"
+    assert calls == []
+    run_id = blocked.json()["run_id"]
+    # A confirmation starts the loop again from its first step, so the model starts over.
+    api_step.RUNTIME["model"] = ScriptedModel(
+        [tool_step("graph_write", confirm=True),
+         tool_step("graph_lookup", entities=["Acme Corp"]),
+         answer_step("Acme Corp depends on Widget Labs for supply.", "c1")])
+    allowed = client.post("/confirm", json={"run_id": run_id})
+    assert allowed.status_code == 200
+    assert len(calls) == 1
+    assert allowed.json()["confirmed_from"] == run_id
+    again = client.post("/confirm", json={"run_id": run_id})
+    assert again.status_code == 404
+
+
+def test_the_page_is_served_with_its_input(tmp_path, monkeypatch):
+    client = prepare_api(tmp_path, monkeypatch, [answer_step(EDGE_TEXT, "c1")])
+    response = client.get("/")
+    assert response.status_code == 200
+    assert 'id="question"' in response.text
+    assert 'id="ask"' in response.text
+    assert "fetch(\"/ask\"" in response.text
+
+
+def test_an_empty_question_is_refused(tmp_path, monkeypatch):
+    client = prepare_api(tmp_path, monkeypatch, [answer_step(EDGE_TEXT, "c1")])
+    assert client.post("/ask", json={"question": "   "}).status_code == 422
+
+
+def test_ask_says_503_with_the_reason_when_the_graph_is_not_ready(tmp_path, monkeypatch):
+    api_step.PENDING = {}
+    api_step.RUNTIME = None
+    monkeypatch.setattr(api_step, "build_runtime",
+                        not_ready)
+    client = TestClient(api_step.app)
+    response = client.post("/ask", json={"question": "What does Acme depend on?"})
+    assert response.status_code == 503
+    assert "no resolved entities" in response.json()["detail"]
+
+
+def not_ready():
+    """The runtime builder when the graph has not been built yet."""
+    return None, "no resolved entities at data/extraction_phase/entities.json; run 04 first"
