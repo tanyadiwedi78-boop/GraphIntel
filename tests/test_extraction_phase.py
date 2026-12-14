@@ -2650,3 +2650,108 @@ def test_evidence_quoted_from_a_neighbour_passes_the_gate():
     assert record["stop_reason"] == agent_step.STOP_ACCEPTED
     assert record["evidence_chunk_ids"] == ["aapl-document-001", "aapl-document-000",
                                            "aapl-document-002"]
+
+
+# ------------------------------------------------ the section filter in step 01
+
+def sectioned_rows() -> list:
+    """Chunks with the section values her records actually show."""
+    rows = []
+    for number in range(2):
+        rows.append({"chunk_id": "aapl-1-" + str(number), "text": body_text(), "ticker": "AAPL",
+                     "form": "10-K", "accession": "A1", "item_id": "1", "filed": "2026-01-02",
+                     "period": "2025-12-31", "est_tokens": 40})
+    for number in range(3):
+        rows.append({"chunk_id": "aapl-1a-" + str(number), "text": body_text(), "ticker": "AAPL",
+                     "form": "10-K", "accession": "A1", "item_id": "1A", "filed": "2026-01-02",
+                     "period": "2025-12-31", "est_tokens": 40})
+    for number in range(2):
+        rows.append({"chunk_id": "aapl-cover-" + str(number), "text": body_text(),
+                     "ticker": "AAPL", "form": "8-K", "accession": "A2", "item_id": "DOCUMENT",
+                     "filed": "2026-02-03", "period": "2025-12-31", "est_tokens": 40})
+    return rows
+
+
+def select_paths(tmp_path, monkeypatch) -> None:
+    """Point step 01's outputs at the test's own directory."""
+    monkeypatch.setattr(select_step, "CHUNKS_PATH", tmp_path / "selected.jsonl")
+    monkeypatch.setattr(select_step, "MANIFEST_PATH", tmp_path / "manifest.json")
+    monkeypatch.setattr(select_step, "DATA_DIR", tmp_path)
+
+
+def write_source(tmp_path) -> Path:
+    source = tmp_path / "chunks.jsonl"
+    source.write_text("".join(json.dumps(row) + "\n" for row in sectioned_rows()),
+                      encoding="utf-8")
+    return source
+
+
+def test_list_sections_counts_each_value_per_form_and_writes_nothing(tmp_path, monkeypatch,
+                                                                    capsys):
+    select_paths(tmp_path, monkeypatch)
+    source = write_source(tmp_path)
+    code = select_step.main(["--chunks", str(source), "--list-sections"])
+    assert code == 0
+    printed = capsys.readouterr().out
+    assert "10-K" in printed and "1A" in printed
+    assert "DOCUMENT" in printed
+    assert "chunks with no section value" in printed
+    assert "what the target list in TARGET_SECTIONS would keep" in printed
+    assert "nothing was written" in printed
+    assert not (tmp_path / "selected.jsonl").exists()
+    assert not (tmp_path / "manifest.json").exists()
+
+
+def test_the_section_filter_keeps_only_the_rows_it_names(tmp_path, monkeypatch):
+    select_paths(tmp_path, monkeypatch)
+    source = write_source(tmp_path)
+    code = select_step.main(["--chunks", str(source), "--sections", "1a"])
+    assert code == 0
+    kept = []
+    for line in (tmp_path / "selected.jsonl").read_text(encoding="utf-8").strip().splitlines():
+        kept.append(json.loads(line))
+    assert len(kept) == 3
+    for row in kept:
+        assert row["item_id"] == "1A"
+
+
+def test_a_section_filter_that_matches_nothing_stops_and_writes_no_selection(tmp_path,
+                                                                           monkeypatch, capsys):
+    select_paths(tmp_path, monkeypatch)
+    source = write_source(tmp_path)
+    code = select_step.main(["--chunks", str(source), "--sections", "Item 7"])
+    assert code == 1
+    printed = capsys.readouterr().out
+    assert "The section filter removed every chunk" in printed
+    assert "--list-sections" in printed
+    assert not (tmp_path / "selected.jsonl").exists()
+
+
+def test_the_cap_applies_to_what_the_section_filter_left(tmp_path, monkeypatch):
+    select_paths(tmp_path, monkeypatch)
+    source = write_source(tmp_path)
+    code = select_step.main(["--chunks", str(source), "--sections", "1A",
+                             "--max-chunks", "2"])
+    assert code == 0
+    kept = []
+    for line in (tmp_path / "selected.jsonl").read_text(encoding="utf-8").strip().splitlines():
+        kept.append(json.loads(line))
+    assert len(kept) == 2
+    manifest = json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["counts"]["kept_by_section"] == 3
+    assert manifest["counts"]["chunks_selected"] == 2
+    assert manifest["filters"]["sections"] == ["1A"]
+
+
+def test_without_the_flag_selection_is_unchanged(tmp_path, monkeypatch):
+    select_paths(tmp_path, monkeypatch)
+    source = write_source(tmp_path)
+    code = select_step.main(["--chunks", str(source)])
+    assert code == 0
+    kept = []
+    for line in (tmp_path / "selected.jsonl").read_text(encoding="utf-8").strip().splitlines():
+        kept.append(json.loads(line))
+    assert len(kept) == len(sectioned_rows())
+    manifest = json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))
+    assert "sections" not in manifest["filters"]
+    assert manifest["counts"]["dropped_by_section"] == 0

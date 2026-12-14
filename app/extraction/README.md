@@ -34,6 +34,8 @@ Step 06 is the agent loop. Each step the model picks graph_lookup, vector_search
 
 Step 05 is a dry run unless `--write` is passed, so nothing touches a database by accident. A dry run writes `graph_plan.json`, `graph_nodes.json` and `graph_edges.json` under `data/extraction_phase/`. `--write` reads `NEO4J_URI`, `NEO4J_USER` and `NEO4J_PASSWORD` from the environment and never asks for the password in chat. The write uses MERGE with a uniqueness constraint on the entity id, so re-running it updates the graph instead of duplicating it.
 
+`--list-sections` prints every distinct section value with its count, per filing type, plus how many chunks carry no section value, and then what the target list in `TARGET_SECTIONS` (10-K items 1, 1A, 7 and 8-K items 1.01, 2.02) would keep. It reads only and writes nothing, so it is the first command to run when the section labels are unknown. `--sections` takes a comma list of those values, matched exactly against the chunk's `item_id` after trimming and case folding, and filters before the cap so the cap applies to what survives. With no `--sections` the selection is exactly what it was before.
+
 `--max-chunks` keeps whole chunks in file order, so it can stop partway through a filing. When it does, step 01 prints which filing it cut and at which chunk, and records the same in `selection_manifest.json` as `truncated_filing`; a half filing is visible rather than silent.
 
 For a pilot, `--per-form N` takes up to N chunks of each filing type, skipping the chunks already recorded and the boilerplate ones, so every slot in the sample is a real call and the relationship yield is split across the forms. `--limit N` instead takes the first N chunks of the file, whatever their form.

@@ -40,6 +40,10 @@ ONTOLOGY_PATH = REPO_ROOT / "configs" / "ontology.json"
 SOURCE_PATH = REPO_ROOT / "data" / "chunks" / "chunks.jsonl"
 
 KEPT_FORMS = ("10-K", "8-K")
+# The sections that carry structure, per form. The section value is the chunk's own
+# item_id, so this list is matched against that field and never against chunk text.
+# Adjust here: nothing else reads these names.
+TARGET_SECTIONS = {"10-K": ("1", "1A", "7"), "8-K": ("1.01", "2.02")}
 TARGET_MIN_CHUNKS = 1000
 TARGET_MAX_CHUNKS = 2000
 
@@ -62,6 +66,12 @@ def parse_args(argv: List[str] = None) -> argparse.Namespace:
     parser.add_argument("--max-chunks", type=int, default=TARGET_MAX_CHUNKS,
                         help="keep at most this many chunks (default: "
                              + str(TARGET_MAX_CHUNKS) + ")")
+    parser.add_argument("--sections", default="",
+                        help="comma-separated section values to keep, matched exactly against "
+                             "the chunk's item_id after trimming and case folding")
+    parser.add_argument("--list-sections", action="store_true", dest="list_sections",
+                        help="print every section value with its count per filing type and "
+                             "write nothing")
     parser.add_argument("--show", type=int, default=10, help="how many kept filings to print")
     return parser.parse_args(argv)
 
@@ -124,6 +134,53 @@ def filing_year(chunk: Dict[str, Any]) -> Optional[int]:
     if len(filed) >= 4 and filed[:4].isdigit():
         return int(filed[:4])
     return None
+
+
+def section_of(row: Dict[str, Any]) -> str:
+    """The section value a chunk carries, from the field the chunker writes it in."""
+    for field in ("item_id", "section"):
+        value = row.get(field)
+        if value is not None and str(value).strip():
+            return str(value).strip()
+    return ""
+
+
+def section_key(value: str) -> str:
+    """A section value as the filter compares it: trimmed and case folded."""
+    return str(value or "").strip().casefold()
+
+
+def section_list(value: str) -> List[str]:
+    """The --sections flag as a list of trimmed, non-empty values."""
+    return split_list(value)
+
+
+def section_counts(rows: List[dict]) -> Dict[Tuple[str, str], int]:
+    """How many chunks carry each section value, per filing type."""
+    counts: Dict[Tuple[str, str], int] = {}
+    for row in rows:
+        form = form_of(row) or "(no form)"
+        value = section_of(row) or "(no section)"
+        key = (form, value)
+        counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+def keep_sections(rows: List[dict], wanted: List[str]) -> Tuple[List[dict], List[dict]]:
+    """Rows whose section value is one of these, and the rest; no list keeps everything."""
+    if not wanted:
+        return list(rows), []
+    keys = set()
+    for value in wanted:
+        keys.add(section_key(value))
+    kept: List[dict] = []
+    dropped: List[dict] = []
+    for row in rows:
+        if section_key(section_of(row)) in keys:
+            kept.append(row)
+        else:
+            dropped.append(row)
+    return kept, dropped
 
 
 def keep_forms(rows: List[dict]) -> Dict[str, Any]:
@@ -274,22 +331,30 @@ def select(args: argparse.Namespace) -> Dict[str, Any]:
     years = year_list(args.years)
     by_ticker, dropped_ticker = keep_tickers(forms["kept"], tickers)
     by_year, dropped_year = keep_years(by_ticker, years)
-    kept, dropped_cap = apply_cap(by_year, args.max_chunks)
+    by_section, dropped_section = keep_sections(by_year, section_list(args.sections))
+    kept, dropped_cap = apply_cap(by_section, args.max_chunks)
     truncated = cap_truncation(kept, dropped_cap)
     counts = {"rows_read": len(rows), "kept_by_form": len(forms["kept"]),
               "dropped_other_form": len(forms["other"]),
               "dropped_missing_form": len(forms["missing"]),
               "kept_by_ticker": len(by_ticker), "dropped_by_ticker": len(dropped_ticker),
               "kept_by_year": len(by_year), "dropped_by_year": len(dropped_year),
+              "kept_by_section": len(by_section),
+              "dropped_by_section": len(dropped_section),
               "dropped_by_cap": len(dropped_cap), "chunks_selected": len(kept)}
     tokens = 0
     for row in kept:
         value = row.get("est_tokens")
         if isinstance(value, int):
             tokens = tokens + value
+    filters: Dict[str, Any] = {"tickers": tickers, "years": years,
+                               "max_chunks": args.max_chunks}
+    if section_list(args.sections):
+        # Left out when unused, so a run without the flag writes the same manifest as before.
+        filters["sections"] = section_list(args.sections)
     return {"chunks": kept, "counts": counts, "estimated_tokens": tokens,
             "source": file_facts(source),
-            "filters": {"tickers": tickers, "years": years, "max_chunks": args.max_chunks},
+            "filters": filters,
             "by_form": forms["by_form"], "by_ticker": ticker_counts(kept),
             "filings": filing_rows(kept), "truncated_filing": truncated}
 
@@ -310,6 +375,46 @@ def build_manifest(selected: Dict[str, Any], ontology_version: str) -> Dict[str,
                      "can give")}
 
 
+def print_sections(rows: List[dict]) -> None:
+    """Every section value with its count per filing type, then what the target list would keep."""
+    counts = section_counts(rows)
+    print("")
+    print("Step 01: sections in the corpus")
+    print("  " + "rows read".ljust(34) + str(len(rows)))
+    print("  " + "distinct section values".ljust(34) + str(len(counts)))
+    print("")
+    print("  " + "form".ljust(10) + "section".ljust(24) + "chunks".rjust(8))
+    ordered = sorted(counts, key=counts_sort_key(counts))
+    for key in ordered:
+        print("  " + key[0].ljust(10) + key[1].ljust(24) + str(counts[key]).rjust(8))
+    missing = 0
+    for key in counts:
+        if key[1] == "(no section)":
+            missing = missing + counts[key]
+    print("")
+    print("  " + "chunks with no section value".ljust(34) + str(missing))
+    print("")
+    print("  what the target list in TARGET_SECTIONS would keep:")
+    for form in sorted(TARGET_SECTIONS):
+        for value in TARGET_SECTIONS[form]:
+            found = 0
+            for row in rows:
+                if form_of(row) == form and section_key(section_of(row)) == section_key(value):
+                    found = found + 1
+            print("    " + form.ljust(8) + "section " + str(value).ljust(8)
+                  + str(found).rjust(6) + " chunks")
+    print("  nothing was written: --list-sections only reads.")
+
+
+def counts_sort_key(counts: Dict[Tuple[str, str], int]) -> Any:
+    """Sort sections by form, then by count descending, then by name, so output is stable."""
+
+    def key(item: Tuple[str, str]) -> Tuple[str, int, str]:
+        return (item[0], -counts[item], item[1])
+
+    return key
+
+
 def print_selection(selected: Dict[str, Any], manifest: Dict[str, Any], show: int) -> None:
     """Every count, then the kept filings, so the corpus is visible before any call is made."""
     counts = selected["counts"]
@@ -322,6 +427,9 @@ def print_selection(selected: Dict[str, Any], manifest: Dict[str, Any], show: in
     print("  " + "dropped, no form field".ljust(34) + str(counts["dropped_missing_form"]))
     print("  " + "kept after ticker filter".ljust(34) + str(counts["kept_by_ticker"]))
     print("  " + "kept after year filter".ljust(34) + str(counts["kept_by_year"]))
+    if counts.get("kept_by_section") is not None and selected["filters"].get("sections"):
+        print("  " + "kept after section filter".ljust(34) + str(counts["kept_by_section"]))
+        print("  " + "dropped, other section".ljust(34) + str(counts["dropped_by_section"]))
     print("  " + "dropped by the cap".ljust(34) + str(counts["dropped_by_cap"]))
     print("  " + "chunks selected".ljust(34) + str(counts["chunks_selected"]))
     print("  " + "estimated tokens".ljust(34) + str(selected["estimated_tokens"]))
@@ -348,9 +456,19 @@ def print_selection(selected: Dict[str, Any], manifest: Dict[str, Any], show: in
 
 def main(argv: List[str] = None) -> int:
     args = parse_args(argv)
+    if args.list_sections:
+        print_sections(load_rows(Path(args.chunks)))
+        return 0
     selected = select(args)
     if not selected["chunks"]:
         print("Nothing matched the filters, so nothing was written.")
+        wanted = section_list(args.sections)
+        if wanted:
+            print("")
+            print("The section filter removed every chunk: no row has a section value in "
+                  + str(wanted) + ".")
+            print("Run --list-sections to see the values this corpus actually uses, then pass "
+                  "those exact values to --sections.")
         return 1
     repeated = duplicate_ids(selected["chunks"])
     if repeated:
