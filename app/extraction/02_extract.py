@@ -188,6 +188,45 @@ def prepare_chunk(chunk: dict, counts: Dict[str, int]) -> Optional[Dict[str, Any
     return prepared
 
 
+def tail_segment(chunk: dict, head: Dict[str, Any],
+                 counts: Dict[str, int]) -> Optional[Dict[str, Any]]:
+    """The text past the slice, as its own request with its own chunk id.
+
+    Her chunker keeps some chunks whole, and those are the only ones long enough to be
+    cut, so the tail used to be lost. It gets a "#tail" id: an entity that appears in
+    both halves is then two records for two windows, never one entity counted twice.
+    """
+    source, _ = sanitise(chunk.get("text"))
+    if len(source) <= len(head["text"]):
+        return None
+    rest = source[len(head["text"]):].lstrip()
+    if not rest:
+        return None
+    tail_text, cut_again = slice_text(rest, MAX_CHUNK_CHARS)
+    if cut_again:
+        # A chunk over twice the limit still loses text; counted so it is never silent.
+        counts["tail_cut_again"] = counts["tail_cut_again"] + 1
+    checked = preflight(tail_text)
+    if not checked["ok"]:
+        counts["tail_dropped_short"] = counts["tail_dropped_short"] + 1
+        return None
+    rule = boilerplate_rule(tail_text)
+    empty = rule != ""
+    if empty:
+        counts["boilerplate_empty"] = counts["boilerplate_empty"] + 1
+        name = "boilerplate_" + rule
+        counts[name] = counts.get(name, 0) + 1
+    counts["tail_chunks"] = counts["tail_chunks"] + 1
+    tail_id = head["chunk_id"] + "#tail"
+    tail_chunk = dict(chunk)
+    tail_chunk["chunk_id"] = tail_id
+    tail_chunk["text"] = tail_text
+    metadata = metadata_block(chunk)
+    metadata["chunk_id"] = tail_id
+    return {"chunk": tail_chunk, "chunk_id": tail_id, "text": tail_text,
+            "metadata": metadata, "empty": empty, "tail": True}
+
+
 def prepare_chunks(chunks: List[dict]) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
     """Prepare every chunk once, so no provider pays the screening twice.
 
@@ -197,13 +236,17 @@ def prepare_chunks(chunks: List[dict]) -> Tuple[List[Dict[str, Any]], Dict[str, 
     """
     counts = {"rows_read": len(chunks), "preflight_short": 0, "sliced_text": 0,
               "sanitised_text": 0, "boilerplate_empty": 0, "boilerplate_cover_page": 0,
-              "boilerplate_furniture": 0, "kept": 0}
+              "boilerplate_furniture": 0, "kept": 0, "tail_chunks": 0,
+              "tail_dropped_short": 0, "tail_cut_again": 0}
     prepared = []
     for chunk in chunks:
         item = prepare_chunk(chunk, counts)
         if item is None:
             continue
         prepared.append(item)
+        tail = tail_segment(chunk, item, counts)
+        if tail is not None:
+            prepared.append(tail)
     counts["kept"] = len(prepared)
     return prepared, counts
 
@@ -284,16 +327,18 @@ def pilot_yield_block(by_form: Dict[str, Dict[str, int]],
     schema_valid = 0
     empty = 0
     probe_requests = 0
+    tail_requests = 0
     for row in rows:
         extraction_calls = extraction_calls + int(row.get("attempted") or 0)
         schema_valid = schema_valid + int(row.get("valid") or 0)
         empty = empty + int(row.get("empty") or 0)
         probe_requests = probe_requests + int(row.get("probe_requests") or 0)
+        tail_requests = tail_requests + int(row.get("tail_requests") or 0)
     return {"prompt_version": PROMPT_VERSION, "records": records,
             "relationships": relationships, "per_record": ratio(relationships, records),
             "by_form": forms, "extraction_calls": extraction_calls,
             "schema_valid": schema_valid, "empty": empty,
-            "probe_requests": probe_requests}
+            "probe_requests": probe_requests, "tail_requests": tail_requests}
 
 
 def checkpoint_pairs(path: Path) -> Tuple[set, set]:
@@ -343,7 +388,8 @@ def summarise(rows: List[Dict[str, Any]], mode: str, prepared_total: int,
         if item["chunk_id"] not in done:
             never = never + 1
     for name in ("preflight_short", "boilerplate_empty", "boilerplate_cover_page",
-                 "boilerplate_furniture", "sliced_text", "sanitised_text"):
+                 "boilerplate_furniture", "sliced_text", "sanitised_text",
+                 "tail_chunks", "tail_dropped_short", "tail_cut_again"):
         edge[name] = prep_counts.get(name, 0)
     return {"step": "02_extract", "built_at": datetime.now(timezone.utc).isoformat(),
             "mode": mode,
@@ -406,9 +452,10 @@ def print_summary(state: Dict[str, Any]) -> None:
     print("  " + "chunks selected".ljust(40) + str(chunks["selected"]))
     print("  " + ("dropped, under " + str(MIN_WORDS) + " words").ljust(40)
           + str(chunks["dropped_short"]))
+    tails = int((state.get("preflight") or {}).get("tail_chunks") or 0)
     print("  " + "chunks prepared".ljust(40) + str(chunks["prepared"])
           + "   (= " + str(chunks["selected"]) + " read - " + str(chunks["dropped_short"])
-          + " dropped)")
+          + " dropped + " + str(tails) + " tails)")
     if chunks["limit"]:
         print("  " + "limit applied".ljust(40) + str(chunks["limit"])
               + "   (this run used " + str(chunks["for_this_run"]) + ")")
@@ -435,6 +482,9 @@ def print_summary(state: Dict[str, Any]) -> None:
         print("    " + "empty but valid".ljust(32) + str(pilot_yield["empty"]))
         print("    " + "relationships per record".ljust(32)
               + shown_ratio(pilot_yield["per_record"]))
+        print("    " + "of those, tail requests".ljust(32)
+              + str(pilot_yield.get("tail_requests", 0))
+              + "   (the text past the cut, one extra call each)")
         for form in sorted(pilot_yield["by_form"]):
             bucket = pilot_yield["by_form"][form]
             print("    " + ("form " + form).ljust(32) + str(bucket["records"])

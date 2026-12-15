@@ -722,6 +722,8 @@ def markdown_report(report: Dict[str, Any]) -> str:
         lines.append("| --- | --- |")
         lines.append("| extraction calls | " + str(pilot_yield.get("extraction_calls")) + " |")
         lines.append("| format probe calls | " + str(pilot_yield.get("probe_requests")) + " |")
+        lines.append("| of the extraction calls, tail requests | "
+                     + str(pilot_yield.get("tail_requests", 0)) + " |")
         lines.append("| records written | " + str(pilot_yield.get("records")) + " |")
         lines.append("| schema valid | " + str(pilot_yield.get("schema_valid")) + " |")
         lines.append("| empty but valid | " + str(pilot_yield.get("empty")) + " |")
@@ -880,6 +882,8 @@ def print_report(report: Dict[str, Any], show: int) -> None:
         print("    " + "records written".ljust(32) + str(pilot_yield.get("records")))
         print("    " + "schema valid".ljust(32) + str(pilot_yield.get("schema_valid")))
         print("    " + "empty but valid".ljust(32) + str(pilot_yield.get("empty")))
+        print("    " + "of those, tail requests".ljust(32)
+              + str(pilot_yield.get("tail_requests", 0)))
         print("    " + "relationships per record".ljust(32)
               + cell(pilot_yield.get("per_record")))
         for name, bucket in (pilot_yield.get("by_form") or {}).items():

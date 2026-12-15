@@ -532,6 +532,8 @@ async def run_chunk(run: Dict[str, Any], client: Client, prepared: Dict[str, Any
         if judged["accepted"]:
             settings["accepted"].add(prepared["chunk_id"])
         return
+    if prepared.get("tail"):
+        counters["tail_requests"] = counters["tail_requests"] + 1
     started = time.monotonic()
     outcome = await call_with_retries(run, client, prepared, settings)
     cap_used = int(settings.get("output_cap") or 0)
@@ -717,6 +719,7 @@ def provider_row(run: Dict[str, Any]) -> Dict[str, Any]:
             "server_errors": counters["server_errors"],
             "server_retries": counters["server_retries"],
             "probe_failures": counters["probe_failures"],
+            "tail_requests": counters["tail_requests"],
             "input_tokens": counters["input_tokens"],
             "output_tokens": counters["output_tokens"],
             "latency_p50": latency_percentile(latencies, 50),

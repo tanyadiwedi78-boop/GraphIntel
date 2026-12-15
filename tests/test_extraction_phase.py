@@ -3294,3 +3294,85 @@ def test_the_cache_key_carries_the_schema_version():
     expected = "extractionphase:result:" + result_cache.cache_key(
         chunk_list[0]["text"], prompts.PROMPT_VERSION, ["gemini-model"], "schema-a")
     assert one == expected
+
+
+# ------------------------------------------------ the tail of an oversized chunk
+
+
+def long_chunk_text(sentences: int) -> str:
+    """Varied sentences long enough to run past the 3,500-character slice.
+
+    Varied on purpose: a repeated sentence trips the boilerplate rules, which would
+    leave the tail as an empty record and never a call.
+    """
+    parts = []
+    for number in range(1, sentences + 1):
+        parts.append("Segment " + str(number) + " reports revenue of " + str(number * 10)
+                     + " million from Acme Corp and Widget Labs in fiscal " + str(2000 + number) + ".")
+    return " ".join(parts)
+
+
+def test_an_oversized_chunk_gets_a_tail_with_its_own_id():
+    long_text = long_chunk_text(60)
+    prepared, counts = extract_step.prepare_chunks([chunk("c1", text=long_text)])
+    assert [item["chunk_id"] for item in prepared] == ["c1", "c1#tail"]
+    assert counts["sliced_text"] == 1
+    assert counts["tail_chunks"] == 1
+    assert counts["tail_cut_again"] == 0
+    head = prepared[0]
+    tail = prepared[1]
+    assert tail["tail"] is True
+    assert head.get("tail") is None
+    assert tail["metadata"]["chunk_id"] == "c1#tail"
+    assert tail["metadata"]["doc_id"] == head["metadata"]["doc_id"]
+    assert tail["metadata"]["page_number"] == head["metadata"]["page_number"]
+    # No overlap and nothing lost: the head and the tail are the source text in order.
+    assert (head["text"] + " " + tail["text"]).split() == long_text.split()
+
+
+def test_a_chunk_that_fits_gets_no_tail():
+    prepared, counts = extract_step.prepare_chunks([chunk("c1", text=body_text())])
+    assert [item["chunk_id"] for item in prepared] == ["c1"]
+    assert counts["tail_chunks"] == 0
+
+
+def test_a_tail_too_short_to_hold_a_relationship_is_dropped_and_counted():
+    text = ("word " * 700) + "short tail"
+    prepared, counts = extract_step.prepare_chunks([chunk("c1", text=text)])
+    assert [item["chunk_id"] for item in prepared] == ["c1"]
+    assert counts["sliced_text"] == 1
+    assert counts["tail_dropped_short"] == 1
+    assert counts["tail_chunks"] == 0
+
+
+def test_a_chunk_over_twice_the_limit_says_its_tail_was_cut_again():
+    text = long_chunk_text(200)
+    prepared, counts = extract_step.prepare_chunks([chunk("c1", text=text)])
+    assert counts["tail_cut_again"] == 1
+    assert len(prepared) == 2
+    assert len(prepared[1]["text"]) <= 3500
+
+
+def test_a_tail_is_its_own_call_and_is_counted_apart(tmp_path):
+    long_text = long_chunk_text(60)
+    prepared, counts = extract_step.prepare_chunks([chunk("c1", text=long_text)])
+
+    def answer_for_window(user):
+        window = user.split("\n\n", 1)[1]
+        quote = " ".join(window.split()[:6])
+        return result(answer(chunk_id_of(user), quote))
+
+    FakeClient.reset({"gemini": [answer_for_window]})
+    runs, trace = run_once(tmp_path, prepared, [spec(concurrency=1)])
+    run = runs[0]
+    assert len(FakeClient.calls) == 2
+    assert run["counters"]["attempted"] == 2
+    assert run["counters"]["tail_requests"] == 1
+    assert run["counters"]["valid"] == 2
+    rows = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
+    assert sorted(row["chunk_id"] for row in rows) == ["c1", "c1#tail"]
+    written = (tmp_path / "chain-gemini.jsonl").read_text(encoding="utf-8").splitlines()
+    ids = [json.loads(line)["metadata"]["chunk_id"] for line in written if line.strip()]
+    assert sorted(ids) == ["c1", "c1#tail"]
+    block = extract_step.pilot_yield_block({}, [run_step.provider_row(run)])
+    assert block["tail_requests"] == 1
