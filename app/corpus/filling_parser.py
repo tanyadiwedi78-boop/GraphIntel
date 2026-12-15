@@ -9,13 +9,18 @@ from typing import Mapping, Optional, Sequence, Tuple
 import yaml
 from bs4 import BeautifulSoup, NavigableString ,Tag
 
-PARSER_VERSION = "p2"  # bump when block extraction or normalization changes
+PARSER_VERSION = "p3"  # bump when block extraction or normalization changes
 WHOLE_DOCUMENT = "DOCUMENT"
 MIN_ITEMS_FOR_SPLIT = 3
 CAPTION_MAX_CHARS = 300
 PAGE_FOOTER_MAX_CHARS = 60
 PAGE_FOOTER_FORM = re.compile(r"^.*\|\s*\d{4}\s+form\s+(10-K|10-Q|8-K)\s*\|\s*\d+\s*$", re.IGNORECASE)
 FOOTNOTE_MARKER = re.compile(r"^\s*(\(\d{1,2}\)|\([a-z]\)|[*\u2020\u2021#])\s")
+# Tags a browser reads as part of the running text, and tags that end a line. Anything
+# else is a block, and a block boundary is the only place a space is owed.
+INLINE_TAGS = frozenset(("a", "abbr", "b", "big", "cite", "code", "em", "font", "i",
+                         "mark", "q", "s", "small", "span", "strong", "sub", "sup", "u"))
+LINE_BREAK_TAGS = frozenset(("br", "hr"))
 
 
 class ParseError(ValueError):
@@ -125,6 +130,34 @@ def _clean(text: str) -> str:
     return re.sub(r"\s+", " ", text.replace("\xa0", " "))
 
 
+def _text_of(tag: Tag) -> str:
+    """The tag's text as a browser reads it: inline children joined, blocks spaced.
+
+    get_text(" ") put a space between every text node, which is where "April 2 8 , 2022"
+    came from: a date split across inline spans became a space at every split. Inline
+    children now join with nothing and only a block boundary earns a space, so the
+    whitespace that is in the filing survives and nothing else is invented.
+    """
+    pieces = []
+    for child in tag.children:
+        if type(child) is NavigableString:
+            pieces.append(str(child))
+            continue
+        if not isinstance(child, Tag):
+            continue
+        name = (child.name or "").lower()
+        if name in LINE_BREAK_TAGS:
+            pieces.append(" ")
+            continue
+        if name in INLINE_TAGS:
+            pieces.append(_text_of(child))
+            continue
+        pieces.append(" " + _text_of(child) + " ")
+    # Not stripped here: a leading space belongs to the text around it, and stripping
+    # inside the recursion is what turns "April 28, 2022" back into "April 28,2022".
+    return _clean("".join(pieces))
+
+
 def _unwrap_layout_table(tag: Tag) -> Tag:
     current = tag
     while True:
@@ -138,8 +171,8 @@ def _unwrap_layout_table(tag: Tag) -> Tag:
         if inner is None:
             return current
         # unwrap only when the cell carries nothing but the inner table
-        cell_text = _clean(cells[0].get_text(" ", strip=True))
-        inner_text = _clean(inner.get_text(" ", strip=True))
+        cell_text = _text_of(cells[0]).strip()
+        inner_text = _text_of(inner).strip()
         if cell_text != inner_text:
             return current
         current = inner
@@ -161,7 +194,7 @@ def _walk(element: Tag, items: list) -> None:
         elif child.find(["table", "p", "div", "h1", "h2", "h3", "h4", "h5", "h6"]):
             _walk(child, items)
         else:
-            text = _clean(child.get_text(" ", strip=True))
+            text = _text_of(child).strip()
             if text:
                 items.append(("paragraph", text))
 
@@ -176,7 +209,7 @@ def _html_table(tag: Tag) -> Optional[Tuple[Tuple[str, ...], Tuple[Tuple[str, ..
             cell_tags = tr.find_all(["td", "th"])
         cells = []
         for cell_tag in cell_tags:
-            cells.append(_clean(cell_tag.get_text(" ", strip=True)))
+            cells.append(_text_of(cell_tag).strip())
         has_text = False
         for cell in cells:
             if cell:

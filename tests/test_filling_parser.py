@@ -148,3 +148,36 @@ def test_plain_text_fixed_width_table_becomes_a_table_block():
 def test_chunking_version_comes_from_config():
     version = load_chunking_version(Path("configs/filling_sections.yaml"))
     assert version == "v1"
+
+
+# ------------------------------------- inline markup must not invent word breaks
+
+
+def test_a_date_split_across_inline_spans_reads_as_one_date():
+    # Her chunker used to turn "April 28, 2022" into "April 2 8 , 2022", because every
+    # text node was joined with a space. The evidence check then could not match the
+    # page, and the filing read as if it had been typed by a machine with a stuck key.
+    html = ("<html><body><p>For the fiscal year ended <span>April 2</span><span>8</span>"
+            "<span>,</span><span> 2022</span>.</p></body></html>")
+    blocks, text = to_blocks(html, ".htm")
+    assert "April 28, 2022" in text
+    assert "April 2 8 , 2022" not in text
+
+
+def test_inline_words_join_the_way_a_browser_reads_them():
+    html = "<html><body><p><b>Net</b>income rose.</p></body></html>"
+    blocks, text = to_blocks(html, ".htm")
+    assert "Netincome rose." in text
+
+
+def test_a_block_boundary_inside_a_cell_still_gets_a_space():
+    html = ("<html><body><table><tr><td><p>Revenue</p><p>Cost of revenue</p></td></tr>"
+            "</table></body></html>")
+    blocks, text = to_blocks(html, ".htm")
+    assert "Revenue Cost of revenue" in text
+
+
+def test_a_line_break_still_separates_two_words():
+    html = "<html><body><p>Line one<br/>Line two</p></body></html>"
+    blocks, text = to_blocks(html, ".htm")
+    assert "Line one Line two" in text
