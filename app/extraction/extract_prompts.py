@@ -21,7 +21,7 @@ VOCABULARY_PATH = Path(__file__).resolve().parent / "vocabulary.json"
 
 # Bumped whenever the prompt text changes. It is part of the cache key, so an
 # answer produced by an older prompt can never be read back as if it were current.
-PROMPT_VERSION = "canonical-id-v6"
+PROMPT_VERSION = "canonical-id-v7"
 
 MAX_ENTITIES = 8
 MAX_RELATIONSHIPS = 12
@@ -108,12 +108,31 @@ RULES:
 
 """ + type_lines(vocabulary) + """
 
-The JSON object has this shape:
-{"entities": [{"canonical_id": "example_org", "canonical_name": "Example Org",
-"aliases": [], "type": "ORGANIZATION", "description": "One sentence."}],
-"relationships": [{"source": "example_org", "target": "another_org",
-"type": "DEPENDS_ON", "evidence": "Example Org depends on Another Org for supply.",
-"fiscal_year": 2026, "source_chunk_id": "the chunk id from the user message"}]}"""
+The JSON object has this shape. The chunk below is a worked example: it names three
+things and states two relationships, and every source and target is copied from the
+entities list above it.
+
+Chunk: "Acme Corp designs and sells the Widget Engine. Northwind LLC accounted for 22% of
+Acme Corp's revenue in fiscal 2025. Acme Corp depends on Northwind LLC for distribution in
+Europe."
+
+{"entities": [{"canonical_id": "acme_corp", "canonical_name": "Acme Corp", "aliases": [],
+"type": "ORGANIZATION", "description": "The registrant, which designs and sells the Widget Engine."},
+{"canonical_id": "northwind_llc", "canonical_name": "Northwind LLC", "aliases": [],
+"type": "ORGANIZATION", "description": "A customer that accounted for 22% of revenue and distributes the product in Europe."},
+{"canonical_id": "widget_engine", "canonical_name": "Widget Engine", "aliases": [],
+"type": "PRODUCT", "description": "The product Acme Corp designs and sells."}],
+"relationships": [{"source": "acme_corp", "target": "widget_engine", "type": "DEVELOPS",
+"evidence": "Acme Corp designs and sells the Widget Engine.", "fiscal_year": 2025,
+"source_chunk_id": "the chunk id from the user message"},
+{"source": "acme_corp", "target": "northwind_llc", "type": "DEPENDS_ON",
+"evidence": "Acme Corp depends on Northwind LLC for distribution in Europe.",
+"fiscal_year": 2025, "source_chunk_id": "the chunk id from the user message"}]}
+
+The registrant is an entity in its own right, so list it, and a relationship may point at
+any entity type, not only at another organization. Before returning, read each relationship
+back: if its source or target is not one of the canonical_id values in your entities list,
+either correct it to the right id or add the missing entity."""
 
 
 def user_message(chunk: Dict[str, Any], text: str) -> str:
