@@ -640,9 +640,17 @@ def token_counts(usage: Any) -> Dict[str, Optional[int]]:
             "output": output if isinstance(output, int) else None}
 
 
-def reserved_tokens(text: str) -> int:
-    """A rough prompt size for the pacer's token window, rounded up."""
-    return int(len(text) / CHARS_PER_TOKEN) + 1
+def reserved_tokens(text: str, system_text: str = "", output_cap: int = 0) -> int:
+    """What one request may cost the provider's token window, rounded up.
+
+    The chunk alone is not the cost: the system prompt goes with every request, and a
+    provider counts the answer against the same minute, so the output cap is reserved
+    too. Without them the window under-counts a request by roughly two thousand tokens.
+    """
+    prompt = int(len(text) / CHARS_PER_TOKEN) + 1
+    if system_text:
+        prompt = prompt + int(len(system_text) / CHARS_PER_TOKEN) + 1
+    return prompt + max(0, int(output_cap))
 
 
 def backoff_seconds(attempt: int, cap: float = 30.0) -> float:
@@ -675,7 +683,7 @@ def new_run(spec: Dict[str, Any]) -> Dict[str, Any]:
                 "throttle_skips": 0, "evidence_rejected": 0, "entity_only": 0,
                 "cache_ignored": 0, "truncated_retried": 0, "truncated_failed": 0,
                 "server_errors": 0, "server_retries": 0, "probe_failures": 0,
-                "tail_requests": 0,
+                "tail_requests": 0, "token_waits": 0, "token_wait_seconds": 0.0,
                 "failed_examples": {}}
     return {"spec": spec, "counters": counters, "edge": empty_edges(), "slowdown": 1.0,
             "breaker": "", "skipped": False, "status": "ran", "records": 0, "requests": 0,

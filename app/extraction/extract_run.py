@@ -190,7 +190,22 @@ async def call_in_provider_slot(run: Dict[str, Any], client: Client,
             # Same reason as the breaker: a provider set aside for too many minute limits
             # must not be asked again by the tasks already queued behind this slot.
             return {"result": None, "error": None, "stopped": True}
-        await settings["pacer"].acquire(reserved_tokens(prepared["text"]))
+        cap = int(getattr(client, "max_output_tokens", 0) or settings.get("output_cap") or 0)
+        try:
+            paused = await settings["pacer"].acquire(
+                reserved_tokens(prepared["text"], settings.get("system", ""), cap))
+        except ValueError as error:
+            # A request bigger than the whole window can never be paced into it, so the
+            # provider stops with the reason rather than waiting for a window that will
+            # never be big enough, and the next provider takes its chunks.
+            run["breaker"] = str(error)
+            run["status"] = "stopped: " + str(error)
+            print("  " + str(run["spec"]["provider"]) + " stopped: " + str(error))
+            return {"result": None, "error": None, "stopped": True}
+        if paused and paused > 0:
+            run["counters"]["token_waits"] = run["counters"]["token_waits"] + 1
+            run["counters"]["token_wait_seconds"] = (run["counters"]["token_wait_seconds"]
+                                                     + float(paused))
         run["requests"] = run["requests"] + 1
         try:
             # The transport blocks, so it runs in a worker thread: without this the
@@ -720,6 +735,8 @@ def provider_row(run: Dict[str, Any]) -> Dict[str, Any]:
             "server_retries": counters["server_retries"],
             "probe_failures": counters["probe_failures"],
             "tail_requests": counters["tail_requests"],
+            "token_waits": counters["token_waits"],
+            "token_wait_seconds": round(counters["token_wait_seconds"], 2),
             "input_tokens": counters["input_tokens"],
             "output_tokens": counters["output_tokens"],
             "latency_p50": latency_percentile(latencies, 50),

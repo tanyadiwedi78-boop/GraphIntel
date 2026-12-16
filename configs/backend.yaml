@@ -39,7 +39,9 @@ backend:
       max_output_tokens: 8192
       # Replace rpm and daily_request_cap with the numbers on her AI Studio rate-limits page.
       rpm: 5
-      tpm: null
+      # Her figure, 16 Dec: 250,000 tokens a minute on the free tier. The pacer keeps 15%
+      # of it in hand, so it paces against 212,500. Set null to leave this provider unpaced.
+      tpm: 250000
       daily_request_cap: 100
     - provider: openrouter
       # Primary: the free catalogue entry that advertises structured_outputs
@@ -52,6 +54,8 @@ backend:
         - nvidia/nemotron-3.5-super-vl:free
       max_output_tokens: 4096
       rpm: 20
+      # No tokens-a-minute figure she has for this provider, so it stays unpaced on tokens
+      # and is paced on requests only. Fill this in when the number is known.
       tpm: null
       # Free tier: 50 requests per day under $10 lifetime credits; retries count.
       daily_request_cap: 50
@@ -63,7 +67,9 @@ backend:
       # Groq free tier: 30 requests/min, 8000 tokens/min, 1000 requests/day,
       # 200000 tokens/day. 2 rpm keeps a ~3.2k-token call under the token cap.
       rpm: 2
-      tpm: null
+      # 8,000 tokens a minute on the free tier, as the comment above says. The pacer keeps
+      # 15% in hand, so it paces against 6,800.
+      tpm: 8000
       # The 200k tokens/day tier cap binds first (~60 calls); 55 leaves room.
       daily_request_cap: 55
   breaker:

@@ -671,6 +671,12 @@ def markdown_report(report: Dict[str, Any]) -> str:
                      "provider under load: it is retried with backoff, never trips the breaker, "
                      "and is counted on its own line.")
         lines.append("")
+        waits = sum(int(provider.get("token_waits") or 0) for provider in report["providers"])
+        held = round(sum(float(provider.get("token_wait_seconds") or 0.0)
+                         for provider in report["providers"]), 1)
+        lines.append("Token-window waits: " + str(waits) + " request(s), " + str(held)
+                     + " seconds held back by the tokens-a-minute budget.")
+        lines.append("")
         lines.append("| provider | per-minute waits | daily limits | server errors retried | "
                      "skipped for the run |")
         lines.append("| --- | --- | --- | --- | --- |")

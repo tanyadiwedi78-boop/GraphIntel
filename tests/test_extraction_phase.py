@@ -3376,3 +3376,37 @@ def test_a_tail_is_its_own_call_and_is_counted_apart(tmp_path):
     assert sorted(ids) == ["c1", "c1#tail"]
     block = extract_step.pilot_yield_block({}, [run_step.provider_row(run)])
     assert block["tail_requests"] == 1
+
+
+# ------------------------------------------ the token window on the extraction path
+
+
+def test_a_provider_whose_window_cannot_fit_one_request_stops_with_the_reason(tmp_path, capsys):
+    FakeClient.reset()
+    runs, trace = run_once(tmp_path, prepared_chunks(2),
+                           [dict(spec(concurrency=1), tpm=10)], attempts=1)
+    run = runs[0]
+    assert run["breaker"].startswith("one request needs")
+    assert run["status"].startswith("stopped:")
+    assert len(FakeClient.calls) == 0
+    printed = capsys.readouterr().out
+    assert "gemini stopped: one request needs" in printed
+    assert "configs/backend.yaml" in printed
+
+
+def test_the_summary_says_when_the_token_window_held_requests_back(capsys):
+    state = {"mode": "chain",
+             "chunks": {"selected": 2, "prepared": 2, "for_this_run": 2, "limit": 0,
+                        "dropped_short": 0, "skipped_checkpoint": 0, "records_written": 2,
+                        "never_extracted": 0, "by_provider": {}},
+             "reconciliation": {"skipped_checkpoint": 0, "records_written": 2,
+                                "never_extracted": 0, "sum": 2, "in_run": 2, "ok": True,
+                                "difference": 0},
+             "preflight": {"boilerplate_empty": 0, "boilerplate_cover_page": 0,
+                           "boilerplate_furniture": 0},
+             "providers": [dict(provider_row("gemini"), token_waits=2, token_wait_seconds=12.5)],
+             "edge_cases": {}}
+    extract_step.print_summary(state)
+    printed = capsys.readouterr().out
+    assert "token window waits" in printed
+    assert "2   (12.5 seconds held back by the tokens-a-minute budget)" in printed

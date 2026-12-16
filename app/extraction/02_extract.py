@@ -530,6 +530,12 @@ def print_summary(state: Dict[str, Any]) -> None:
     for row in state["providers"]:
         print("    " + str(row["provider"]).ljust(11) + str(row.get("output_cap", "")).ljust(8)
               + "tokens, from " + str(row.get("cap_source", "")))
+    print("  token window waits")
+    print("    " + str(sum(int(row.get("token_waits") or 0) for row in state["providers"]))
+          + "   ("
+          + str(round(sum(float(row.get("token_wait_seconds") or 0.0)
+                          for row in state["providers"]), 1))
+          + " seconds held back by the tokens-a-minute budget)")
     print("  server errors, retried")
     print("    " + str(sum(int(row.get("server_retries") or 0) for row in state["providers"]))
           + "   (5xx from "
