@@ -37,6 +37,7 @@ from typing import Any, Dict, List, Optional, Tuple
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT))
 
+from app.extraction.extract_answers import read_json_lines, say_unreadable
 from app.extraction.extract_prompts import load_vocabulary
 
 DATA_DIR = REPO_ROOT / "data" / "extraction_phase"
@@ -110,12 +111,8 @@ def load_json_lines(path: Path) -> List[Dict[str, Any]]:
     if not Path(path).exists():
         raise SystemExit("The records file does not exist: " + str(path)
                          + "\nRun python app/extraction/02_extract.py first.")
-    rows = []
-    with Path(path).open("r", encoding="utf-8") as handle:
-        for line in handle:
-            line = line.strip()
-            if line:
-                rows.append(json.loads(line))
+    rows, bad = read_json_lines(Path(path))
+    say_unreadable(Path(path), bad)
     return rows
 
 

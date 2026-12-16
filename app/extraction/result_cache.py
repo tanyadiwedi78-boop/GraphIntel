@@ -15,8 +15,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT))
+
+from app.extraction.extract_answers import read_json_lines, say_unreadable
 
 
 def cache_key(text: str, prompt_version: str, model_ids: List[str],
@@ -50,13 +56,12 @@ class FileStore:
         """Read the saved answers, keeping the newest value for each key."""
         if not self.path.exists():
             return
-        with self.path.open("r", encoding="utf-8") as handle:
-            for line in handle:
-                line = line.strip()
-                if not line:
-                    continue
-                row = json.loads(line)
-                self.values[row["key"]] = row["value"]
+        rows, bad = read_json_lines(self.path)
+        say_unreadable(self.path, bad)
+        for row in rows:
+            key = row.get("key")
+            if key:
+                self.values[str(key)] = row.get("value")
 
     def append(self, key: str, value: str) -> None:
         """Keep one saved answer on disk, so a later run reuses it."""

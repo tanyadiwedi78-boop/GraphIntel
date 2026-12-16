@@ -406,6 +406,10 @@ async def call_with_retries(run: Dict[str, Any], client: Client, prepared: Dict[
                 run["counters"]["server_retries"] = run["counters"]["server_retries"] + 1
                 pause = backoff_seconds(attempt)
                 run["counters"]["waited_seconds"] = run["counters"]["waited_seconds"] + pause
+                print("  " + str(run["spec"]["provider"]) + ": http " + str(last.status)
+                      + " from the provider, retrying in " + str(round(pause, 1))
+                      + "s (retry " + str(server_retries) + " of "
+                      + str(MAX_SERVER_ATTEMPTS) + ")")
                 await asyncio.sleep(pause)
                 retries = retries + 1
                 run["counters"]["retried"] = run["counters"]["retried"] + 1

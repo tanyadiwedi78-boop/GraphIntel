@@ -43,7 +43,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT))
 
-from app.extraction.extract_answers import slugify
+from app.extraction.extract_answers import read_json_lines, say_unreadable, slugify
 from app.extraction.extract_prompts import load_vocabulary
 
 DATA_DIR = REPO_ROOT / "data" / "extraction_phase"
@@ -100,17 +100,8 @@ def load_records(path: Path) -> List[Dict[str, Any]]:
     if not Path(path).exists():
         raise SystemExit("The records file to resolve does not exist: " + str(path)
                          + "\nRun python app/extraction/02_extract.py first.")
-    records = []
-    with Path(path).open("r", encoding="utf-8") as handle:
-        for number, line in enumerate(handle, start=1):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                records.append(json.loads(line))
-            except json.JSONDecodeError as error:
-                raise SystemExit("Line " + str(number) + " of " + str(path)
-                                 + " is not valid JSON: " + str(error)) from None
+    records, bad = read_json_lines(Path(path))
+    say_unreadable(Path(path), bad)
     return records
 
 

@@ -3425,3 +3425,48 @@ def test_the_prompt_shows_a_worked_example_whose_ids_are_copied():
     assert "Acme Corp designs and sells the Widget Engine." in system
     assert "The registrant is an entity in its own right" in system
     assert "example_org" not in system
+
+
+# ------------------------------------------- a 503 that retries, and a half-written line
+
+
+def test_a_503_retry_says_so_on_the_console(tmp_path, monkeypatch, capsys):
+    async def no_sleep(seconds):
+        return None
+
+    monkeypatch.setattr(run_step.asyncio, "sleep", no_sleep)
+    FakeClient.reset({"gemini": [CallFailure("http_failure", 503, None, message="high demand"),
+                                 result(answer("chunk-1"))]})
+    runs, trace = run_once(tmp_path, prepared_chunks(1), [spec(concurrency=1)], attempts=1)
+    printed = capsys.readouterr().out
+    assert "gemini: http 503 from the provider, retrying in" in printed
+    assert "retry 1 of 3" in printed
+    assert runs[0]["counters"]["valid"] == 1
+
+
+def test_a_half_written_record_line_does_not_break_the_next_run(tmp_path, capsys):
+    records = tmp_path / "records.jsonl"
+    good = json.dumps({"metadata": {"chunk_id": "c1"}, "entities": [], "relationships": []})
+    records.write_text(good + "\n" + '{"metadata": {"chunk_id": "c2"', encoding="utf-8")
+    assert run_step.recorded_ids(records) == {"c1"}
+    rows, bad = answers.read_json_lines(records)
+    assert bad == 1
+    assert len(rows) == 1
+    answers.say_unreadable(records, bad)
+    assert "1 unreadable line(s) skipped" in capsys.readouterr().out
+
+
+def test_a_half_written_trace_line_does_not_stop_the_checkpoint(tmp_path):
+    trace = tmp_path / "trace.jsonl"
+    trace.write_text(json.dumps({"chunk_id": "c1", "accepted": True}) + "\n"
+                     + '{"chunk_id": "c2"', encoding="utf-8")
+    done, pairs = extract_step.checkpoint_pairs(trace)
+    assert done == {"c1"}
+
+
+def test_a_half_written_cache_line_is_skipped(tmp_path):
+    cache_path = tmp_path / "cache.jsonl"
+    cache_path.write_text(json.dumps({"key": "k1", "value": "v1"}) + "\n" + '{"key": "k2"',
+                          encoding="utf-8")
+    store = result_cache.FileStore(cache_path)
+    assert store.values == {"k1": "v1"}

@@ -37,6 +37,8 @@ from typing import Any, Dict, List, Optional
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT))
 
+from app.extraction.extract_answers import read_json_lines, say_unreadable
+
 DATA_DIR = REPO_ROOT / "data" / "extraction_phase"
 RUN_STATE_PATH = DATA_DIR / "run_state.json"
 RECORDS_PATH = DATA_DIR / "records.jsonl"
@@ -328,11 +330,9 @@ def load_records() -> List[Dict[str, Any]]:
     """Every written record, from the single file or the per-provider files."""
     records = []
     for path in record_paths():
-        with path.open("r", encoding="utf-8") as handle:
-            for line in handle:
-                line = line.strip()
-                if line:
-                    records.append(json.loads(line))
+        rows, bad = read_json_lines(path)
+        say_unreadable(path, bad)
+        records = records + rows
     return records
 
 

@@ -43,7 +43,8 @@ sys.path.insert(0, str(REPO_ROOT))
 from app.extraction import result_cache
 from app.extraction.backend_config import BackendConfigError, load_backend_config
 from app.extraction.extract_answers import (boilerplate_rule, empty_edges, metadata_block,
-                                            preflight, sanitise, slice_text)
+                                            preflight, read_json_lines, sanitise,
+                                            say_unreadable, slice_text)
 from app.extraction.extract_prompts import (MAX_ATTEMPTS, MAX_CHUNK_CHARS, MAX_ENTITIES,
                                             MAX_OUTPUT_TOKENS, MAX_RELATIONSHIPS, MIN_WORDS,
                                             TEMPERATURE, load_vocabulary, strict_schema,
@@ -349,23 +350,18 @@ def checkpoint_pairs(path: Path) -> Tuple[set, set]:
     """
     chunks_done = set()
     pairs = set()
-    if not path.exists():
-        return chunks_done, pairs
-    with path.open("r", encoding="utf-8") as handle:
-        for line in handle:
-            line = line.strip()
-            if not line:
-                continue
-            row = json.loads(line)
-            chunk_id = str(row.get("chunk_id") or "")
-            if not chunk_id:
-                chunk_id = str((row.get("metadata") or {}).get("chunk_id") or "")
-            if not chunk_id:
-                continue
-            if row.get("accepted") is False:
-                continue
-            chunks_done.add(chunk_id)
-            pairs.add((str(row.get("provider") or ""), chunk_id))
+    rows, bad = read_json_lines(path)
+    say_unreadable(path, bad)
+    for row in rows:
+        chunk_id = str(row.get("chunk_id") or "")
+        if not chunk_id:
+            chunk_id = str((row.get("metadata") or {}).get("chunk_id") or "")
+        if not chunk_id:
+            continue
+        if row.get("accepted") is False:
+            continue
+        chunks_done.add(chunk_id)
+        pairs.add((str(row.get("provider") or ""), chunk_id))
     return chunks_done, pairs
 
 
@@ -799,17 +795,13 @@ def export_records_json(path: Path) -> int:
     """
     newest: Dict[str, Dict[str, Any]] = {}
     order: List[str] = []
-    if path.exists():
-        with path.open("r", encoding="utf-8") as handle:
-            for line in handle:
-                line = line.strip()
-                if not line:
-                    continue
-                row = json.loads(line)
-                chunk_id = str((row.get("metadata") or {}).get("chunk_id") or "")
-                if chunk_id not in newest:
-                    order.append(chunk_id)
-                newest[chunk_id] = row
+    rows, bad = read_json_lines(path)
+    say_unreadable(path, bad)
+    for row in rows:
+        chunk_id = str((row.get("metadata") or {}).get("chunk_id") or "")
+        if chunk_id not in newest:
+            order.append(chunk_id)
+        newest[chunk_id] = row
     records = []
     for chunk_id in order:
         row = newest[chunk_id]

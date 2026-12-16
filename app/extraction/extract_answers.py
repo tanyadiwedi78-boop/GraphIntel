@@ -640,6 +640,42 @@ def token_counts(usage: Any) -> Dict[str, Optional[int]]:
             "output": output if isinstance(output, int) else None}
 
 
+def read_json_lines(path: Path) -> Tuple[List[Dict[str, Any]], int]:
+    """Every JSON object in a file, and how many lines would not parse.
+
+    A run that is killed mid-write can leave half a line at the end of a file. One
+    unreadable line must not cost a whole resumed run, and it must not be silent either,
+    so the count comes back for the caller to print.
+    """
+    rows: List[Dict[str, Any]] = []
+    bad = 0
+    if not path.exists():
+        return rows, bad
+    with path.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                bad = bad + 1
+                continue
+            if not isinstance(row, dict):
+                bad = bad + 1
+                continue
+            rows.append(row)
+    return rows, bad
+
+
+def say_unreadable(path: Path, bad: int) -> None:
+    """One line when a file held lines that would not parse, so it is never silent."""
+    if bad <= 0:
+        return
+    print("  " + str(path) + ": " + str(bad) + " unreadable line(s) skipped, most likely a "
+          "run that was killed mid-write")
+
+
 def reserved_tokens(text: str, system_text: str = "", output_cap: int = 0) -> int:
     """What one request may cost the provider's token window, rounded up.
 
