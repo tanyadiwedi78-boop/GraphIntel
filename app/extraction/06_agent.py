@@ -83,6 +83,9 @@ STOP_ACCEPTED = "accepted_answer"
 STOP_BUDGET = "step_budget"
 STOP_EMPTY_TWICE = "tool_returned_nothing_twice"
 STOP_CONFIRMATION = "needs_confirmation"
+STOP_NO_STEP = "no_usable_step"
+STOP_NO_EVIDENCE = "no_evidence_retrieved"
+STOP_ANSWER_REJECTED = "answer_rejected"
 
 WORD_PATTERN = re.compile(r"[^a-z0-9]+")
 # A chunk id ends in its position in the document, so a neighbour is arithmetic on it.
@@ -332,6 +335,27 @@ def graph_index(entities: List[Dict[str, Any]],
     return {"by_name": by_name, "by_id": by_id, "adjacency": adjacency}
 
 
+def names_starting_with(normalised: str, index: Dict[str, Any]) -> List[str]:
+    """Ids of graph names whose words begin with the asked words, whole words only.
+
+    A question says "Microsoft" and the graph holds "Microsoft Corp"; that is the same
+    company and the walk should reach it. Two names starting the same way is a genuine
+    ambiguity, so nothing is resolved rather than one of them being picked.
+    """
+    found: List[str] = []
+    if not normalised:
+        return found
+    for graph_name in sorted(index["by_name"]):
+        if graph_name == normalised:
+            continue
+        if not graph_name.startswith(normalised + " "):
+            continue
+        canonical_id = index["by_name"][graph_name]
+        if canonical_id not in found:
+            found.append(canonical_id)
+    return found
+
+
 def resolve_names(names: List[str], index: Dict[str, Any]) -> List[str]:
     """Entity ids for the names a tool call asked about, dropping the ones not in the graph."""
     found: List[str] = []
@@ -340,9 +364,29 @@ def resolve_names(names: List[str], index: Dict[str, Any]) -> List[str]:
         canonical_id = index["by_name"].get(normalised, "")
         if not canonical_id and normalised in index["by_id"]:
             canonical_id = normalised
+        if not canonical_id:
+            candidates = names_starting_with(normalised, index)
+            if len(candidates) == 1:
+                canonical_id = candidates[0]
         if canonical_id and canonical_id not in found:
             found.append(canonical_id)
     return found
+
+
+def graph_names_text(graph: Dict[str, Any], limit: int = 8) -> str:
+    """A few names the graph does hold, so an empty lookup says what it could have matched."""
+    names: List[str] = []
+    for canonical_id in sorted(graph["by_id"]):
+        entity = graph["by_id"][canonical_id] or {}
+        name = str(entity.get("canonical_name") or canonical_id)
+        if name and name not in names:
+            names.append(name)
+    if not names:
+        return "no entities"
+    shown = names[:limit]
+    if len(names) > limit:
+        shown.append("and " + str(len(names) - limit) + " more")
+    return ", ".join(shown)
 
 
 def walk_graph(start_ids: List[str], index: Dict[str, Any],
@@ -396,16 +440,20 @@ def edge_lines(edges: List[Dict[str, Any]], index: Dict[str, Any]) -> List[str]:
     return lines
 
 
-def tool_graph_lookup(arguments: Dict[str, Any], graph: Dict[str, Any]) -> Dict[str, Any]:
-    """Walk the resolved graph from the entities the question or the call names."""
+def tool_graph_lookup(arguments: Dict[str, Any], graph: Dict[str, Any],
+                      question: str = "") -> Dict[str, Any]:
+    """Walk the resolved graph from the entities the call names, or the question names."""
     names = [str(name) for name in arguments.get("entities") or []]
     hops = arguments.get("hops")
     if not isinstance(hops, int) or hops < 1:
         hops = GRAPH_HOPS
     start_ids = resolve_names(names, graph)
+    if not start_ids and question:
+        start_ids = match_entities(question, list(graph["by_id"].values()))
     if not start_ids:
         return {"text": "", "chunk_ids": [], "entity_ids": [],
-                "note": "no entity in the graph matches " + str(names)}
+                "note": "no entity in the graph matches " + str(names) + "; the graph has "
+                        + graph_names_text(graph)}
     walked = walk_graph(start_ids, graph, min(hops, GRAPH_HOPS))
     lines = edge_lines(walked["edges"], graph)
     chunk_ids: List[str] = []
@@ -568,11 +616,12 @@ def tool_fetch_chunk(arguments: Dict[str, Any], chunks: Dict[str, Dict[str, Any]
 
 
 def build_tools(chunks: Dict[str, Dict[str, Any]], graph: Dict[str, Any],
-                searcher: Dict[str, Any]) -> Dict[str, Callable[[Dict[str, Any]], Dict[str, Any]]]:
+                searcher: Dict[str, Any],
+                question: str = "") -> Dict[str, Callable[[Dict[str, Any]], Dict[str, Any]]]:
     """The read tools the loop may call, each taking the arguments the model supplied."""
 
     def graph_lookup(arguments: Dict[str, Any]) -> Dict[str, Any]:
-        return tool_graph_lookup(arguments, graph)
+        return tool_graph_lookup(arguments, graph, question)
 
     def vector_search(arguments: Dict[str, Any]) -> Dict[str, Any]:
         return tool_vector_search(arguments, searcher)
@@ -686,6 +735,8 @@ def parse_decision(raw_text: str) -> Dict[str, Any]:
     if not isinstance(decision, dict):
         return {"action": "", "problems": ["the step was not a JSON object"]}
     action = str(decision.get("action") or "")
+    if not action:
+        return {"action": "", "problems": ["the step has no action field"]}
     if action == "answer":
         claims = decision.get("claims")
         if not isinstance(claims, list) or not claims:
@@ -748,6 +799,10 @@ def run_agent(question: str, model: Callable[[str, str], str],
     retrieved_chunks: List[str] = []
     retrieved_entities: List[str] = []
     empty_streak = 0
+    rejected_steps = 0
+    rejected_answers = 0
+    last_answer_problem = ""
+    first_step_problem = ""
     stop_reason = STOP_BUDGET
     answer: Optional[Dict[str, Any]] = None
     steps_used = 0
@@ -756,6 +811,9 @@ def run_agent(question: str, model: Callable[[str, str], str],
         raw = model(system_prompt(), user_message(question, facts, turns, history, step, budget))
         decision = parse_decision(raw)
         if decision["problems"]:
+            rejected_steps = rejected_steps + 1
+            if not first_step_problem:
+                first_step_problem = "; ".join(decision["problems"])
             history.append({"step": step, "action": "rejected_step",
                             "reasons": decision["problems"]})
             continue
@@ -769,6 +827,8 @@ def run_agent(question: str, model: Callable[[str, str], str],
                           "used_memory": decision["used_memory"]}
                 stop_reason = STOP_ACCEPTED
                 break
+            rejected_answers = rejected_answers + 1
+            last_answer_problem = "; ".join(check["reasons"])
             continue
         tool_name = decision["tool"]
         gate_result = gate(tool_name, confirmed)
@@ -814,9 +874,19 @@ def run_agent(question: str, model: Callable[[str, str], str],
     memory_used = []
     if answer is not None:
         memory_used = answer["used_memory"]
+    # Running out of steps is three different failures, and the record has to say which.
+    if stop_reason == STOP_BUDGET and steps_used:
+        if rejected_steps == steps_used:
+            stop_reason = STOP_NO_STEP
+        elif not retrieved_chunks:
+            stop_reason = STOP_NO_EVIDENCE
+        elif rejected_answers:
+            stop_reason = STOP_ANSWER_REJECTED
     return {"run_id": run_id, "question": question, "started_at": started,
             "finished_at": now_iso(), "model": model_name, "budget": budget,
             "steps_used": steps_used, "stop_reason": stop_reason,
+            "first_step_problem": first_step_problem,
+            "last_answer_problem": last_answer_problem,
             "answer": answer, "steps": history,
             "evidence_chunk_ids": retrieved_chunks,
             "evidence_entity_ids": retrieved_entities,
@@ -834,6 +904,23 @@ def answer_text(record: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def no_answer_reason(record: Dict[str, Any]) -> str:
+    """One plain line saying which failure stopped the loop, so it is not guessed at."""
+    if record.get("stop_reason") == STOP_NO_STEP:
+        return ("every step the model returned was rejected; first reason: "
+                + str(record.get("first_step_problem") or "(not recorded)"))
+    if record.get("stop_reason") == STOP_ANSWER_REJECTED:
+        return ("the model answered and the evidence gate refused it every time; last "
+                "reason: " + str(record.get("last_answer_problem") or "(not recorded)"))
+    steps = record.get("steps") or []
+    tool_steps = [step for step in steps if step.get("action") == "tool"]
+    if not tool_steps:
+        return ("the model never called a tool, and an answer with no retrieved evidence "
+                "is refused")
+    return ("the tools were called " + plural(len(tool_steps), "time", "times")
+            + " and returned nothing usable; the steps name what was asked for")
+
+
 def print_record(record: Dict[str, Any], show_steps: bool) -> None:
     """The answer, the stop reason, and optionally every step."""
     print("")
@@ -848,6 +935,9 @@ def print_record(record: Dict[str, Any], show_steps: bool) -> None:
     print("  " + "evidence entities".ljust(30)
           + str(len(record.get("evidence_entity_ids") or [])))
     print("  " + "memory facts used".ljust(30) + str(record.get("memory_used")))
+    if record.get("stop_reason") in (STOP_NO_STEP, STOP_NO_EVIDENCE, STOP_ANSWER_REJECTED):
+        print("  " + "why there is no answer".ljust(30)
+              + no_answer_reason(record))
     if show_steps:
         print("")
         print("  steps:")
@@ -879,11 +969,15 @@ def provider_model(plan: Any) -> Tuple[Optional[Callable[[str, str], str]], str,
         client.ready()
     except ValueError as error:
         return None, "", str(error)
+    # A step is either a tool call or an answer, and a strict schema cannot express that
+    # choice; the empty schema this used to send pinned the model to an empty object, so
+    # every step came back as {} and was rejected. Ask for JSON and let the prompt carry
+    # the shape, which is what the worked examples are for.
+    client.use_json_object()
 
     def ask(system: str, user: str) -> str:
-        schema = {"type": "object", "properties": {}}
         try:
-            result = client.call(system, user, schema)
+            result = client.call(system, user, {})
         except CallFailure as error:
             raise SystemExit("the model call failed: " + str(error)) from None
         return str(result.get("raw_text") or "")
@@ -898,6 +992,78 @@ def build_searcher(chunks: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
         return {"encoder": None, "reason": reason, "vectors": {"vectors": {}}, "chunks": chunks}
     return {"encoder": encoder, "reason": "", "chunks": chunks,
             "vectors": chunk_vectors(chunks, VECTORS_PATH, encoder)}
+
+
+def most_first(item: Tuple[str, int]) -> Tuple[int, str]:
+    """Biggest count first, then the name, so the order never depends on dict order."""
+    return (-item[1], item[0])
+
+
+def graph_inventory(entities: List[Dict[str, Any]], edges: List[Dict[str, Any]],
+                    limit: int = 8) -> List[str]:
+    """The entities with the most edges and the edge types, so a run says what it can answer."""
+    graph = graph_index(entities, edges)
+    counts: Dict[str, int] = {}
+    for canonical_id in graph["adjacency"]:
+        counts[canonical_id] = len(graph["adjacency"][canonical_id])
+    lines: List[str] = []
+    shown: List[str] = []
+    for canonical_id, count in sorted(counts.items(), key=most_first):
+        entity = graph["by_id"].get(canonical_id) or {}
+        name = str(entity.get("canonical_name") or canonical_id)
+        if name in shown:
+            continue
+        shown.append(name)
+        lines.append(name + ": " + plural(count, "edge", "edges"))
+        if len(lines) >= limit:
+            break
+    type_counts: Dict[str, int] = {}
+    for edge in edges:
+        kind = str(edge.get("type") or "")
+        if kind:
+            type_counts[kind] = type_counts.get(kind, 0) + 1
+    if type_counts:
+        parts: List[str] = []
+        for kind, count in sorted(type_counts.items(), key=most_first):
+            parts.append(kind + " " + str(count))
+        lines.append("edge types: " + ", ".join(parts))
+    return lines
+
+
+def print_inventory(chunks: Dict[str, Dict[str, Any]], entities: List[Dict[str, Any]],
+                    edges: List[Dict[str, Any]], searcher: Dict[str, Any]) -> None:
+    """What this run loaded and from where, printed before the loop spends a single step."""
+    print("")
+    print("  " + "chunks".ljust(10) + str(len(chunks)).rjust(5) + "  " + shown_path(CHUNKS_PATH))
+    print("  " + "entities".ljust(10) + str(len(entities)).rjust(5) + "  "
+          + shown_path(ENTITIES_PATH))
+    print("  " + "edges".ljust(10) + str(len(edges)).rjust(5) + "  " + shown_path(EDGES_PATH))
+    print("  " + "vectors".ljust(10)
+          + str(len(searcher["vectors"]["vectors"])).rjust(5) + "  " + shown_path(VECTORS_PATH))
+    if not edges:
+        print("  warning: there are no edges, so graph_lookup has nothing to walk and only")
+        print("  vector_search can answer. Run python app/extraction/05_write_graph.py first.")
+        return
+    print("  most connected entities:")
+    for line in graph_inventory(entities, edges):
+        print("    " + line)
+    print("")
+
+
+def index_problems(chunks: Dict[str, Dict[str, Any]], entities: List[Dict[str, Any]],
+                   searcher: Dict[str, Any]) -> List[str]:
+    """Everything that would make the tools return nothing, with the path each one needs."""
+    problems: List[str] = []
+    if not chunks:
+        problems.append("no kept chunks at " + shown_path(CHUNKS_PATH)
+                        + "; run python app/extraction/01_select_chunks.py first")
+    if not entities:
+        problems.append("no resolved entities at " + shown_path(ENTITIES_PATH)
+                        + "; run python app/extraction/04_resolve.py first")
+    if searcher.get("encoder") is None:
+        problems.append("vector_search cannot run: "
+                        + str(searcher.get("reason") or "no embedding model available"))
+    return problems
 
 
 def main(argv: List[str] = None) -> int:
@@ -935,18 +1101,18 @@ def main(argv: List[str] = None) -> int:
         print("No model available: " + reason)
         return 1
     chunks = load_chunks(CHUNKS_PATH)
-    if not chunks:
-        print("No kept chunks at " + shown_path(CHUNKS_PATH) + ".")
-        print("Run python app/extraction/01_select_chunks.py first.")
-        return 1
     entities = load_entities(ENTITIES_PATH)
-    if not entities:
-        print("No resolved entities at " + shown_path(ENTITIES_PATH) + ".")
-        print("Run python app/extraction/04_resolve.py first.")
+    searcher = build_searcher(chunks)
+    problems = index_problems(chunks, entities, searcher)
+    if problems:
+        print("Cannot answer yet; the index is not ready:")
+        for problem in problems:
+            print("  " + problem)
         return 1
     edges = load_edges(EDGES_PATH)
+    print_inventory(chunks, entities, edges, searcher)
     graph = graph_index(entities, edges)
-    tools = build_tools(chunks, graph, build_searcher(chunks))
+    tools = build_tools(chunks, graph, searcher, question)
     facts = load_memory(MEMORY_PATH)
     conversation = load_conversation(CONVERSATION_PATH)
     budget = args.budget

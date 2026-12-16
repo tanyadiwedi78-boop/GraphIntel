@@ -2240,7 +2240,8 @@ def test_an_answer_without_evidence_in_the_tool_text_is_rejected():
     record = agent_step.run_agent("What does Acme depend on?", model, fake_tools(), 3, [], [],
                                   False)
     assert record["answer"] is None
-    assert record["stop_reason"] == agent_step.STOP_BUDGET
+    assert record["stop_reason"] == agent_step.STOP_ANSWER_REJECTED
+    assert "evidence is not in what the tools returned" in record["last_answer_problem"]
     rejected = [step for step in record["steps"] if step["action"] == "answer"]
     assert len(rejected) == 2
     assert rejected[0]["accepted"] is False
@@ -2253,7 +2254,7 @@ def test_an_answer_citing_a_chunk_no_tool_returned_is_rejected():
     record = agent_step.run_agent("What does Acme depend on?", model, fake_tools(), 2, [], [],
                                   False)
     assert record["answer"] is None
-    assert record["stop_reason"] == agent_step.STOP_BUDGET
+    assert record["stop_reason"] == agent_step.STOP_ANSWER_REJECTED
     assert "c9" in record["steps"][1]["reasons"][0]
 
 
@@ -2429,7 +2430,7 @@ def test_a_rejected_answer_comes_back_with_its_reason_not_an_empty_body(tmp_path
     response = client.post("/ask", json={"question": "What does Acme depend on?"})
     assert response.status_code == 422
     detail = response.json()["detail"]
-    assert detail["stop_reason"] == agent_step.STOP_BUDGET
+    assert detail["stop_reason"] == agent_step.STOP_ANSWER_REJECTED
     assert detail["rejections"]
     assert "evidence is not in what the tools returned" in detail["rejections"][0]
     assert detail["run_id"]
@@ -3628,3 +3629,142 @@ def test_resolution_reads_one_generation_of_a_mixed_records_file(tmp_path, monke
     assert len(clusters) == 1
     assert clusters[0]["mention_count"] == 1
     assert clusters[0]["descriptions"] == ["new"]
+
+
+# ------------------------------------------------ why a run produces no answer
+
+def microsoft_graph() -> dict:
+    """A graph whose company name is longer than the word the question uses."""
+    entities = [{"canonical_id": "microsoft_corp", "canonical_name": "Microsoft Corp",
+                 "aliases": [], "type": "ORGANIZATION"},
+                {"canonical_id": "azure", "canonical_name": "Azure", "aliases": [],
+                 "type": "PRODUCT"}]
+    edges = [{"source_id": "microsoft_corp", "target_id": "azure", "type": "DEVELOPS",
+              "evidence": "Microsoft Corp develops Azure.", "fiscal_year": 2026,
+              "source_chunk_id": "c1"}]
+    return agent_step.graph_index(entities, edges)
+
+
+def test_a_shorter_name_reaches_the_longer_graph_name():
+    result = agent_step.tool_graph_lookup({"entities": ["Microsoft"], "hops": 1},
+                                          microsoft_graph())
+    assert result["note"] == "walked 1 edge from 1 entity"
+    assert result["chunk_ids"] == ["c1"]
+
+
+def test_two_names_starting_the_same_way_are_not_guessed():
+    entities = [{"canonical_id": "apple_inc", "canonical_name": "Apple Inc.", "aliases": []},
+                {"canonical_id": "apple_hospitality", "canonical_name": "Apple Hospitality",
+                 "aliases": []}]
+    edges = [{"source_id": "apple_inc", "target_id": "tsmc", "type": "DEPENDS_ON",
+              "evidence": "Apple Inc. depends on TSMC.", "source_chunk_id": "c1"},
+             {"source_id": "apple_hospitality", "target_id": "marriott", "type": "DEPENDS_ON",
+              "evidence": "Apple Hospitality depends on Marriott.", "source_chunk_id": "c2"}]
+    graph = agent_step.graph_index(entities, edges)
+    result = agent_step.tool_graph_lookup({"entities": ["Apple"]}, graph)
+    assert result["text"] == ""
+    assert "no entity in the graph matches" in result["note"]
+    assert "Apple Inc." in result["note"]
+
+
+def test_the_question_seeds_the_walk_when_the_call_names_nothing():
+    result = agent_step.tool_graph_lookup({}, microsoft_graph(),
+                                          "What does Microsoft Corp develop?")
+    assert result["note"] == "walked 1 edge from 1 entity"
+    assert result["entity_ids"] == ["azure", "microsoft_corp"]
+
+
+def test_a_run_where_every_step_is_rejected_names_that_reason(tmp_path, capsys):
+    model = ScriptedModel(["{}"])
+    record = agent_step.run_agent("What does Acme depend on?", model, fake_tools(), 3, [], [],
+                                  False)
+    assert record["stop_reason"] == agent_step.STOP_NO_STEP
+    assert record["steps_used"] == 3
+    assert "the step has no action field" in record["first_step_problem"]
+    agent_step.print_record(record, False)
+    printed = capsys.readouterr().out
+    assert "every step the model returned was rejected" in printed
+
+
+def test_a_run_that_never_calls_a_tool_names_that_reason(capsys):
+    model = ScriptedModel([answer_step("Acme Corp depends on Widget Labs for supply.", "c1")])
+    record = agent_step.run_agent("Who supplies Acme?", model, fake_tools(), 3, [], [], False)
+    assert record["stop_reason"] == agent_step.STOP_NO_EVIDENCE
+    assert record["evidence_chunk_ids"] == []
+    agent_step.print_record(record, False)
+    printed = capsys.readouterr().out
+    assert "the model never called a tool" in printed
+
+
+def test_a_run_whose_tool_calls_all_missed_says_how_many_times(capsys):
+    record = {"stop_reason": agent_step.STOP_NO_EVIDENCE,
+              "steps": [{"action": "tool", "tool": "graph_lookup"},
+                        {"action": "rejected_step", "reasons": ["the step was not JSON"]},
+                        {"action": "tool", "tool": "vector_search"}]}
+    reason = agent_step.no_answer_reason(record)
+    assert reason.startswith("the tools were called 2 times")
+
+
+def test_the_provider_is_asked_for_json_without_an_empty_schema(monkeypatch):
+    asked = {}
+
+    class FakeClient:
+        """A client that records the mode and the schema it was handed."""
+
+        def __init__(self, provider, model, max_output_tokens, **kwargs):
+            self.provider = provider
+            self.model = model
+            self.mode = "schema"
+            asked["client"] = self
+
+        def ready(self):
+            return None
+
+        def use_json_object(self):
+            self.mode = "json_object"
+
+        def call(self, system, user, schema):
+            asked["mode"] = self.mode
+            asked["schema"] = schema
+            return {"raw_text": "{}"}
+
+    class ProviderSpec:
+        """One provider from configs/backend.yaml, as the plan holds it."""
+
+        provider = "gemini"
+        model = "gemini-4-hydrogen"
+
+    class Plan:
+        """The config the model callable is built from."""
+
+        providers = [ProviderSpec()]
+
+    monkeypatch.setattr(agent_step, "Client", FakeClient)
+
+    model, model_name, reason = agent_step.provider_model(Plan())
+    assert model is not None and reason == ""
+    assert model_name == "gemini/gemini-4-hydrogen"
+    assert model("system", "user") == "{}"
+    assert asked["mode"] == "json_object"
+    assert asked["schema"] == {}
+
+
+def test_the_inventory_says_which_entities_and_edges_the_graph_holds():
+    entities = [{"canonical_id": "acme_corp", "canonical_name": "Acme Corp", "aliases": []},
+                {"canonical_id": "widget_labs", "canonical_name": "Widget Labs", "aliases": []}]
+    edges = [{"source_id": "acme_corp", "target_id": "widget_labs", "type": "DEPENDS_ON",
+              "evidence": QUOTE, "source_chunk_id": "c1"}]
+    lines = agent_step.graph_inventory(entities, edges)
+    assert "Acme Corp: 1 edge" in lines
+    assert "Widget Labs: 1 edge" in lines
+    assert "edge types: DEPENDS_ON 1" in lines
+
+
+def test_a_missing_embedding_model_stops_the_run_before_the_loop():
+    problems = agent_step.index_problems({"c1": {"chunk_id": "c1"}},
+                                         [{"canonical_id": "acme_corp"}],
+                                         {"encoder": None, "reason": "no model here"})
+    assert len(problems) == 1
+    assert "vector_search cannot run: no model here" in problems[0]
+    assert agent_step.index_problems({"c1": {}}, [{"canonical_id": "acme_corp"}],
+                                     {"encoder": lambda texts: [], "reason": ""}) == []
