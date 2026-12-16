@@ -3413,3 +3413,15 @@ def test_the_summary_says_when_the_token_window_held_requests_back(capsys):
     assert "4   (48.0 seconds held back by the requests-a-minute limit)" in printed
     assert "token window waits" in printed
     assert "2   (12.5 seconds held back by the tokens-a-minute budget)" in printed
+
+
+def test_the_prompt_shows_a_worked_example_whose_ids_are_copied():
+    # The pilot's four empty relationship lists came from a prompt that asked in a rule
+    # and showed one invented example. The example is the change, so it is pinned here.
+    system = prompts.system_prompt(VOCABULARY)
+    assert "worked example" in system
+    assert '"source": "acme_corp", "target": "widget_engine"' in system
+    assert '"source": "acme_corp", "target": "northwind_llc"' in system
+    assert "Acme Corp designs and sells the Widget Engine." in system
+    assert "The registrant is an entity in its own right" in system
+    assert "example_org" not in system
