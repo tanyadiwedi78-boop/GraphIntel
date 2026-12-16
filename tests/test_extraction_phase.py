@@ -3521,3 +3521,62 @@ def test_a_name_without_a_ticker_still_needs_the_vectors():
     assert resolve_step.resolve_mentions(mentions, far, 0.85)["merges"] == []
     close = [[1.0, 0.0], [1.0, 0.0]]
     assert len(resolve_step.resolve_mentions(mentions, close, 0.85)["merges"]) == 1
+
+
+def far_vectors(count: int) -> list:
+    """One orthogonal unit vector per mention, so no pair is close by similarity."""
+    vectors = []
+    for position in range(count):
+        vector = [0.0] * count
+        vector[position] = 1.0
+        vectors.append(vector)
+    return vectors
+
+
+def test_a_ticker_named_mention_joins_its_company():
+    # Her graph carried AAPL and Apple Inc. as two ORGANIZATION nodes.
+    mentions = [mention("c1", "Apple Inc.", record_id="a"),
+                mention("c2", "Apple Inc.", record_id="b"),
+                mention("c3", "AAPL", record_id="c")]
+    resolution = resolve_step.resolve_mentions(mentions, far_vectors(3), 0.85)
+    clusters = resolve_step.build_clusters(mentions, resolution["parents"])
+    assert len(clusters) == 1
+    assert clusters[0]["canonical_name"] == "Apple Inc."
+    assert "AAPL" in clusters[0]["aliases"]
+    assert resolution["ticker_merges"] == 1
+
+
+def test_a_ticker_never_joins_a_company_of_another_ticker():
+    mentions = [mention("c1", "Microsoft Corp", record_id="a", ticker="MSFT"),
+                mention("c2", "AAPL", record_id="b", ticker="MSFT")]
+    resolution = resolve_step.resolve_mentions(mentions, far_vectors(2), 0.85)
+    assert len(resolve_step.build_clusters(mentions, resolution["parents"])) == 2
+    assert resolution["ticker_merges"] == 0
+
+
+def test_a_name_with_words_added_merges_into_the_other():
+    # COVID-19 and COVID-19 pandemic were two RISK nodes in her run.
+    mentions = [mention("c1", "COVID-19", "RISK", record_id="a"),
+                mention("c2", "COVID-19 pandemic", "RISK", record_id="b")]
+    resolution = resolve_step.resolve_mentions(mentions, far_vectors(2), 0.85)
+    assert len(resolution["merges"]) == 1
+    assert resolution["merges"][0]["rule"] == "one name is the other with words added"
+    assert resolution["variant_merges"] == 1
+    clusters = resolve_step.build_clusters(mentions, resolution["parents"])
+    assert len(clusters) == 1
+    assert clusters[0]["canonical_name"] == "COVID-19"
+
+
+def test_a_single_word_never_swallows_a_longer_name():
+    mentions = [mention("c1", "Apple", record_id="a"),
+                mention("c2", "Apple Hospitality", record_id="b")]
+    resolution = resolve_step.resolve_mentions(mentions, far_vectors(2), 0.85)
+    assert resolution["merges"] == []
+    assert resolution["variant_merges"] == 0
+
+
+def test_a_variant_across_two_tickers_is_not_merged():
+    mentions = [mention("c1", "COVID-19", "RISK", record_id="a", ticker="AAPL"),
+                mention("c2", "COVID-19 pandemic", "RISK", record_id="b", ticker="MSFT")]
+    resolution = resolve_step.resolve_mentions(mentions, far_vectors(2), 0.85)
+    assert resolution["merges"] == []

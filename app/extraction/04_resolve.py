@@ -62,6 +62,9 @@ SIMILARITY_THRESHOLD = 0.85
 MAX_BLOCK_MEMBERS = 400
 MAX_LARGEST_SHOWN = 10
 MAX_DESCRIPTIONS = 8
+# The shortest name that may merge into a longer one by being its prefix or suffix. Two
+# words is the floor: one word would let "Apple" swallow "Apple Hospitality".
+MIN_VARIANT_TOKENS = 2
 
 LEADING_ARTICLES = ("the",)
 LEGAL_SUFFIXES = ("inc", "incorporated", "corp", "corporation", "ltd", "limited", "llc",
@@ -329,6 +332,14 @@ def merge_clusters(parents: Dict[int, int], left: int, right: int) -> bool:
     return True
 
 
+def same_ticker(left: Dict[str, Any], right: Dict[str, Any]) -> bool:
+    """True when both mentions come from filings of the same company."""
+    ticker = str(left.get("ticker") or "").strip().lower()
+    if not ticker:
+        return False
+    return ticker == str(right.get("ticker") or "").strip().lower()
+
+
 def same_identity(left: Dict[str, Any], right: Dict[str, Any]) -> bool:
     """True when the mentions agree on name, type and issuer, without asking the vectors.
 
@@ -340,10 +351,32 @@ def same_identity(left: Dict[str, Any], right: Dict[str, Any]) -> bool:
         return False
     if not left["normalised"] or left["normalised"] != right["normalised"]:
         return False
-    ticker = str(left.get("ticker") or "").strip().lower()
-    if not ticker:
+    return same_ticker(left, right)
+
+
+def is_name_variant(left: Dict[str, Any], right: Dict[str, Any]) -> bool:
+    """True when one name is the other with words added on one end.
+
+    "COVID-19" and "COVID-19 pandemic" are the same idea written twice, and leaving them
+    apart splits every edge that mentions it. The shorter name must be at least two words,
+    so a single word never swallows a longer name that merely starts with it, and the two
+    must share the type and the filing company.
+    """
+    if left["type"] != right["type"]:
         return False
-    return ticker == str(right.get("ticker") or "").strip().lower()
+    if not same_ticker(left, right):
+        return False
+    left_tokens = left["normalised"].split()
+    right_tokens = right["normalised"].split()
+    if not left_tokens or not right_tokens or left_tokens == right_tokens:
+        return False
+    if len(left_tokens) < len(right_tokens):
+        shorter, longer = left_tokens, right_tokens
+    else:
+        shorter, longer = right_tokens, left_tokens
+    if len(shorter) < MIN_VARIANT_TOKENS:
+        return False
+    return longer[:len(shorter)] == shorter or longer[-len(shorter):] == shorter
 
 
 def resolve_mentions(mentions: List[Dict[str, Any]], vectors: List[List[float]],
@@ -369,6 +402,20 @@ def resolve_mentions(mentions: List[Dict[str, Any]], vectors: List[List[float]],
                                  "right_type": mentions[right]["type"],
                                  "similarity": round(similarity, 4), "blocking_key": key,
                                  "rule": "different entity types are never merged"})
+            continue
+        if is_name_variant(mentions[left], mentions[right]):
+            # The same idea written with one word more, in the same company's filings.
+            joined = merge_clusters(parents, left, right)
+            if joined:
+                above_threshold = above_threshold + 1
+                merges.append({"left": mentions[left]["name"],
+                               "right": mentions[right]["name"],
+                               "left_chunk": mentions[left]["chunk_id"],
+                               "right_chunk": mentions[right]["chunk_id"],
+                               "type": mentions[left]["type"],
+                               "similarity": round(similarity, 4),
+                               "blocking_key": key,
+                               "rule": "one name is the other with words added"})
             continue
         if same_identity(mentions[left], mentions[right]):
             # The name and the issuer already agree, so a description written in another
@@ -396,13 +443,74 @@ def resolve_mentions(mentions: List[Dict[str, Any]], vectors: List[List[float]],
                        "right_chunk": mentions[right]["chunk_id"],
                        "type": mentions[left]["type"], "similarity": round(similarity, 4),
                        "blocking_key": key, "rule": "cosine similarity above the threshold"})
+    ticker_merges = merge_ticker_mentions(mentions, parents)
+    for merge in ticker_merges:
+        merges.append(merge)
     exact = 0
+    variants = 0
     for merge in merges:
         if merge["rule"] == "same normalised name, type and ticker":
             exact = exact + 1
+        if merge["rule"] == "one name is the other with words added":
+            variants = variants + 1
     return {"parents": parents, "merges": merges, "refusals": refusals,
             "blocking": pairs, "pairs_above_threshold": above_threshold,
-            "exact_name_merges": exact}
+            "exact_name_merges": exact, "variant_merges": variants,
+            "ticker_merges": len(ticker_merges)}
+
+
+def merge_ticker_mentions(mentions: List[Dict[str, Any]],
+                          parents: Dict[int, int]) -> List[Dict[str, Any]]:
+    """A mention named after its own filing's ticker is the registrant, not a new company.
+
+    Her graph carried AAPL and Apple Inc. as two ORGANIZATION nodes, so every edge landed
+    on whichever one its chunk happened to name. A ticker mention joins the largest
+    cluster of that company, chosen by mention count and then by name, so the same input
+    always produces the same graph.
+    """
+    groups: Dict[Tuple[str, str], List[int]] = {}
+    for position, mention in enumerate(mentions):
+        ticker = str(mention.get("ticker") or "").strip().lower()
+        if not ticker:
+            continue
+        groups.setdefault((ticker, mention["type"]), []).append(position)
+    merges: List[Dict[str, Any]] = []
+    for key in sorted(groups):
+        members = groups[key]
+        ticker_name = slugify(key[0])
+        named: List[int] = []
+        others: List[int] = []
+        for position in members:
+            if mentions[position]["normalised"] == ticker_name:
+                named.append(position)
+            else:
+                others.append(position)
+        if not named or not others:
+            continue
+        sizes: Dict[int, int] = {}
+        for position in others:
+            root = find_root(parents, position)
+            sizes[root] = sizes.get(root, 0) + 1
+        anchor = -1
+        best_size = -1
+        best_name = ""
+        for root in sorted(sizes):
+            name = mentions[root]["name"]
+            if sizes[root] > best_size or (sizes[root] == best_size and name < best_name):
+                anchor = root
+                best_size = sizes[root]
+                best_name = name
+        for position in named:
+            if not merge_clusters(parents, anchor, position):
+                continue
+            merges.append({"left": mentions[anchor]["name"],
+                           "right": mentions[position]["name"],
+                           "left_chunk": mentions[anchor]["chunk_id"],
+                           "right_chunk": mentions[position]["chunk_id"],
+                           "type": mentions[position]["type"], "similarity": None,
+                           "blocking_key": "ticker:" + key[0],
+                           "rule": "the ticker names the filing company"})
+    return merges
 
 
 def canonical_name_of(members: List[Dict[str, Any]]) -> str:
@@ -489,6 +597,8 @@ def build_report(records: int, mentions: List[Dict[str, Any]], clusters: List[Di
             "records": records, "mentions": len(mentions), "clusters": len(clusters),
             "merges": len(resolution["merges"]), "merges_by_blocking_key": merges_by_rule,
             "exact_name_merges": resolution.get("exact_name_merges", 0),
+            "variant_merges": resolution.get("variant_merges", 0),
+            "ticker_merges": resolution.get("ticker_merges", 0),
             "merges_refused_by_type_rule": len(resolution["refusals"]),
             "blocking_keys": resolution["blocking"]["keys_used"],
             "blocking_keys_skipped": resolution["blocking"]["keys_skipped"],
@@ -515,6 +625,10 @@ def markdown_report(report: Dict[str, Any]) -> str:
     lines.append("| merges | " + str(report["merges"]) + " |")
     lines.append("| merges on the name, type and ticker alone | "
                  + str(report.get("exact_name_merges", 0)) + " |")
+    lines.append("| merges where one name is the other with words added | "
+                 + str(report.get("variant_merges", 0)) + " |")
+    lines.append("| merges of a ticker into its company | "
+                 + str(report.get("ticker_merges", 0)) + " |")
     lines.append("| merges refused by the type rule | "
                  + str(report["merges_refused_by_type_rule"]) + " |")
     lines.append("| pairs compared | " + str(report["pairs_compared"]) + " |")
@@ -576,6 +690,10 @@ def print_summary(report: Dict[str, Any], entities_path: Path) -> None:
     print("  " + "merges".ljust(36) + str(report["merges"]))
     print("  " + "  of those, name, type and ticker".ljust(36)
           + str(report.get("exact_name_merges", 0)))
+    print("  " + "  of those, one name inside the other".ljust(36)
+          + str(report.get("variant_merges", 0)))
+    print("  " + "  of those, a ticker into its company".ljust(36)
+          + str(report.get("ticker_merges", 0)))
     print("  " + "merges refused, different types".ljust(36)
           + str(report["merges_refused_by_type_rule"]))
     print("  " + "pairs compared".ljust(36) + str(report["pairs_compared"]))
