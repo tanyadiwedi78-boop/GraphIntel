@@ -674,6 +674,13 @@ def markdown_report(report: Dict[str, Any]) -> str:
         waits = sum(int(provider.get("token_waits") or 0) for provider in report["providers"])
         held = round(sum(float(provider.get("token_wait_seconds") or 0.0)
                          for provider in report["providers"]), 1)
+        request_waits = sum(int(provider.get("rpm_waits") or 0)
+                            for provider in report["providers"])
+        request_held = round(sum(float(provider.get("rpm_wait_seconds") or 0.0)
+                                 for provider in report["providers"]), 1)
+        lines.append("Requests-a-minute waits: " + str(request_waits) + " request(s), "
+                     + str(request_held) + " seconds held back by the requests limit.")
+        lines.append("")
         lines.append("Token-window waits: " + str(waits) + " request(s), " + str(held)
                      + " seconds held back by the tokens-a-minute budget.")
         lines.append("")

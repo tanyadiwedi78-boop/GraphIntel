@@ -85,8 +85,11 @@ def test_a_provider_without_a_token_limit_is_paced_on_requests_only(monkeypatch)
     assert pacer.window is None
 
 
-def test_the_pacer_reports_how_long_it_held_a_request_back(monkeypatch):
+def test_the_pacer_says_which_limit_asked_for_the_wait(monkeypatch):
     state, sleeps = fake_clock(monkeypatch)
-    pacer = pacer_step.Pacer(rpm=6000.0, tpm=100)
-    assert asyncio.run(pacer.acquire(60)) == 0.0
-    assert asyncio.run(pacer.acquire(60)) == 60.0
+    token_paced = pacer_step.Pacer(rpm=6000.0, tpm=100)
+    assert asyncio.run(token_paced.acquire(60)) == (0.0, "")
+    assert asyncio.run(token_paced.acquire(60)) == (60.0, "tokens")
+    request_paced = pacer_step.Pacer(rpm=60.0, tpm=None)
+    assert asyncio.run(request_paced.acquire(10)) == (0.0, "")
+    assert asyncio.run(request_paced.acquire(10)) == (1.0, "requests")

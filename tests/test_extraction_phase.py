@@ -3404,9 +3404,12 @@ def test_the_summary_says_when_the_token_window_held_requests_back(capsys):
                                 "difference": 0},
              "preflight": {"boilerplate_empty": 0, "boilerplate_cover_page": 0,
                            "boilerplate_furniture": 0},
-             "providers": [dict(provider_row("gemini"), token_waits=2, token_wait_seconds=12.5)],
+             "providers": [dict(provider_row("gemini"), token_waits=2, token_wait_seconds=12.5,
+                                rpm_waits=4, rpm_wait_seconds=48.0)],
              "edge_cases": {}}
     extract_step.print_summary(state)
     printed = capsys.readouterr().out
+    assert "requests-a-minute waits" in printed
+    assert "4   (48.0 seconds held back by the requests-a-minute limit)" in printed
     assert "token window waits" in printed
     assert "2   (12.5 seconds held back by the tokens-a-minute budget)" in printed

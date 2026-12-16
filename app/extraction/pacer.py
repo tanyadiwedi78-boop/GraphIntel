@@ -43,18 +43,27 @@ class Pacer:
         self._prune(now)
         return sum(amount for _, amount in self.token_events)
 
-    def _wait_seconds(self, reserved: int, now: float) -> float:
-        wait = max(0.0, self.last_start + 60.0 / self.rpm - now)
-        if self.window is None:
-            return wait
-        if self.token_events and self._reserved_window(now) + reserved > self.window:
-            wait = max(wait, 60.0 - (now - self.token_events[0][0]))
-        return wait
+    def _wait_seconds(self, reserved: int, now: float) -> Tuple[float, str]:
+        """How long to wait, and which limit asked for it.
 
-    async def acquire(self, reserved_tokens: int) -> float:
+        The two waits are not additive: a request waits for the larger of them, so the
+        answer names the one that bound rather than reporting both as if they added up.
+        """
+        requests_wait = max(0.0, self.last_start + 60.0 / self.rpm - now)
+        if self.window is None:
+            return requests_wait, "requests"
+        tokens_wait = 0.0
+        if self.token_events and self._reserved_window(now) + reserved > self.window:
+            tokens_wait = 60.0 - (now - self.token_events[0][0])
+        if tokens_wait > requests_wait:
+            return tokens_wait, "tokens"
+        return requests_wait, "requests"
+
+    async def acquire(self, reserved_tokens: int) -> Tuple[float, str]:
         """Wait until one more request fits the provider's RPM and TPM windows.
 
-        Returns how long it waited, so a run can say the token budget was what held it.
+        Returns how long it waited and which limit asked for it, so a run can say whether
+        the requests-a-minute budget or the tokens-a-minute budget was what held it back.
         """
         if self.window is not None and reserved_tokens > self.window:
             raise ValueError("one request needs " + str(reserved_tokens)
@@ -63,7 +72,7 @@ class Pacer:
                              "in configs/backend.yaml or lower the output cap")
         async with self.guard:
             now = time.monotonic()
-            wait = self._wait_seconds(reserved_tokens, now)
+            wait, cause = self._wait_seconds(reserved_tokens, now)
             if wait > 0:
                 await asyncio.sleep(wait)
                 now = time.monotonic()
@@ -73,4 +82,6 @@ class Pacer:
                                  + str(self.window) + " tokens a minute")
             self.last_start = now
             self.token_events.append((now, reserved_tokens))
-            return wait
+            if wait <= 0:
+                return 0.0, ""
+            return wait, cause

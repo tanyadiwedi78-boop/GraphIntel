@@ -192,7 +192,7 @@ async def call_in_provider_slot(run: Dict[str, Any], client: Client,
             return {"result": None, "error": None, "stopped": True}
         cap = int(getattr(client, "max_output_tokens", 0) or settings.get("output_cap") or 0)
         try:
-            paused = await settings["pacer"].acquire(
+            paused, cause = await settings["pacer"].acquire(
                 reserved_tokens(prepared["text"], settings.get("system", ""), cap))
         except ValueError as error:
             # A request bigger than the whole window can never be paced into it, so the
@@ -203,9 +203,14 @@ async def call_in_provider_slot(run: Dict[str, Any], client: Client,
             print("  " + str(run["spec"]["provider"]) + " stopped: " + str(error))
             return {"result": None, "error": None, "stopped": True}
         if paused and paused > 0:
-            run["counters"]["token_waits"] = run["counters"]["token_waits"] + 1
-            run["counters"]["token_wait_seconds"] = (run["counters"]["token_wait_seconds"]
-                                                     + float(paused))
+            if cause == "tokens":
+                run["counters"]["token_waits"] = run["counters"]["token_waits"] + 1
+                run["counters"]["token_wait_seconds"] = (run["counters"]["token_wait_seconds"]
+                                                         + float(paused))
+            else:
+                run["counters"]["rpm_waits"] = run["counters"]["rpm_waits"] + 1
+                run["counters"]["rpm_wait_seconds"] = (run["counters"]["rpm_wait_seconds"]
+                                                       + float(paused))
         run["requests"] = run["requests"] + 1
         try:
             # The transport blocks, so it runs in a worker thread: without this the
@@ -737,6 +742,8 @@ def provider_row(run: Dict[str, Any]) -> Dict[str, Any]:
             "tail_requests": counters["tail_requests"],
             "token_waits": counters["token_waits"],
             "token_wait_seconds": round(counters["token_wait_seconds"], 2),
+            "rpm_waits": counters["rpm_waits"],
+            "rpm_wait_seconds": round(counters["rpm_wait_seconds"], 2),
             "input_tokens": counters["input_tokens"],
             "output_tokens": counters["output_tokens"],
             "latency_p50": latency_percentile(latencies, 50),
