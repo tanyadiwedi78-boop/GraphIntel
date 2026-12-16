@@ -37,7 +37,8 @@ from typing import Any, Dict, List, Optional, Tuple
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT))
 
-from app.extraction.extract_answers import read_json_lines, say_unreadable
+from app.extraction.extract_answers import (newest_record_per_chunk, read_json_lines,
+                                            say_unreadable)
 from app.extraction.extract_prompts import load_vocabulary
 
 DATA_DIR = REPO_ROOT / "data" / "extraction_phase"
@@ -289,6 +290,10 @@ def main(argv: List[str] = None) -> int:
     args = parse_args(argv)
     entities = load_json_list(Path(args.entities), "entities")
     records = load_json_lines(Path(args.records))
+    records, older = newest_record_per_chunk(records)
+    if older:
+        print("  " + str(older) + " older record(s) skipped: a chunk is graphed from the "
+              "newest line written for it")
     vocabulary = load_vocabulary()
     nodes = build_nodes(entities)
     if not nodes:

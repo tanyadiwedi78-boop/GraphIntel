@@ -43,7 +43,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT))
 
-from app.extraction.extract_answers import read_json_lines, say_unreadable, slugify
+from app.extraction.extract_answers import (newest_record_per_chunk, read_json_lines,
+                                            say_unreadable, slugify)
 from app.extraction.extract_prompts import load_vocabulary
 
 DATA_DIR = REPO_ROOT / "data" / "extraction_phase"
@@ -714,6 +715,10 @@ def print_summary(report: Dict[str, Any], entities_path: Path) -> None:
 def main(argv: List[str] = None) -> int:
     args = parse_args(argv)
     records = load_records(Path(args.records))
+    records, older = newest_record_per_chunk(records)
+    if older:
+        print("  " + str(older) + " older record(s) skipped: a chunk is resolved from the "
+              "newest line written for it")
     mentions = mentions_of(records)
     if not mentions:
         print("No entity was extracted, so there is nothing to resolve.")

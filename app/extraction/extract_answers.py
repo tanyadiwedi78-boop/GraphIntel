@@ -668,6 +668,31 @@ def read_json_lines(path: Path) -> Tuple[List[Dict[str, Any]], int]:
     return rows, bad
 
 
+def newest_record_per_chunk(rows: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], int]:
+    """Keep the newest record for each chunk id, and say how many older ones went.
+
+    One file can hold two generations of the same chunk after a prompt change or a
+    resumed run. Resolving both counts every entity twice and graphs an edge from a
+    prompt nobody uses any more, so the last line written for a chunk is the one that
+    counts. Rows without a chunk id are kept as they are.
+    """
+    kept: List[Dict[str, Any]] = []
+    position: Dict[str, int] = {}
+    skipped = 0
+    for row in rows:
+        chunk_id = str((row.get("metadata") or {}).get("chunk_id") or "")
+        if not chunk_id:
+            kept.append(row)
+            continue
+        if chunk_id in position:
+            kept[position[chunk_id]] = row
+            skipped = skipped + 1
+            continue
+        position[chunk_id] = len(kept)
+        kept.append(row)
+    return kept, skipped
+
+
 def say_unreadable(path: Path, bad: int) -> None:
     """One line when a file held lines that would not parse, so it is never silent."""
     if bad <= 0:

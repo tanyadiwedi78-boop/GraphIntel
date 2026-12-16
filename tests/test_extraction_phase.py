@@ -3580,3 +3580,51 @@ def test_a_variant_across_two_tickers_is_not_merged():
                 mention("c2", "COVID-19 pandemic", "RISK", record_id="b", ticker="MSFT")]
     resolution = resolve_step.resolve_mentions(mentions, far_vectors(2), 0.85)
     assert resolution["merges"] == []
+
+
+# ---------------------------------- one file, two prompt generations, one chunk each
+
+
+def test_only_the_newest_record_for_a_chunk_is_kept():
+    older = {"metadata": {"chunk_id": "c1"}, "entities": [{"canonical_id": "old_co"}],
+             "relationships": []}
+    newer = {"metadata": {"chunk_id": "c1"}, "entities": [{"canonical_id": "new_co"}],
+             "relationships": []}
+    other = {"metadata": {"chunk_id": "c2"}, "entities": [], "relationships": []}
+    kept, skipped = answers.newest_record_per_chunk([older, newer, other])
+    assert skipped == 1
+    assert len(kept) == 2
+    assert kept[0]["entities"][0]["canonical_id"] == "new_co"
+    assert kept[1]["metadata"]["chunk_id"] == "c2"
+
+
+def test_a_record_without_a_chunk_id_is_never_dropped():
+    kept, skipped = answers.newest_record_per_chunk([{"entities": []}, {"entities": []}])
+    assert skipped == 0
+    assert len(kept) == 2
+
+
+def test_resolution_reads_one_generation_of_a_mixed_records_file(tmp_path, monkeypatch, capsys):
+    old = one_record("c1", "10-K", 0)
+    old["entities"] = [{"canonical_id": "acme_corp", "canonical_name": "Acme Corp",
+                        "aliases": [], "type": "ORGANIZATION", "description": "old"}]
+    new = one_record("c1", "10-K", 0)
+    new["entities"] = [{"canonical_id": "acme_corp", "canonical_name": "Acme Corp",
+                        "aliases": [], "type": "ORGANIZATION", "description": "new"}]
+    records_path = tmp_path / "records.jsonl"
+    records_path.write_text(json.dumps(old) + "\n" + json.dumps(new) + "\n", encoding="utf-8")
+    monkeypatch.setattr(resolve_step, "load_encoder",
+                        lambda: (lambda texts: [[1.0, 0.0] for _ in texts], ""))
+    entities = tmp_path / "entities.json"
+    monkeypatch.setattr(resolve_step, "REPORT_DIR", tmp_path / "reports")
+    monkeypatch.setattr(resolve_step, "REPORT_JSON", tmp_path / "reports" / "r.json")
+    monkeypatch.setattr(resolve_step, "REPORT_MARKDOWN", tmp_path / "reports" / "r.md")
+    code = resolve_step.main(["--records", str(records_path), "--entities", str(entities),
+                              "--cache", str(tmp_path / "cache.json")])
+    assert code == 0
+    printed = capsys.readouterr().out
+    assert "1 older record(s) skipped" in printed
+    clusters = json.loads(entities.read_text(encoding="utf-8"))
+    assert len(clusters) == 1
+    assert clusters[0]["mention_count"] == 1
+    assert clusters[0]["descriptions"] == ["new"]
