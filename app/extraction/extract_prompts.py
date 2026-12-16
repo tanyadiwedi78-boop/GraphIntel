@@ -21,7 +21,7 @@ VOCABULARY_PATH = Path(__file__).resolve().parent / "vocabulary.json"
 
 # Bumped whenever the prompt text changes. It is part of the cache key, so an
 # answer produced by an older prompt can never be read back as if it were current.
-PROMPT_VERSION = "canonical-id-v7"
+PROMPT_VERSION = "canonical-id-v8"
 
 MAX_ENTITIES = 8
 MAX_RELATIONSHIPS = 12
@@ -81,7 +81,10 @@ def system_prompt(vocabulary: Dict[str, Any]) -> str:
 Return one JSON object with exactly two keys: "entities" and "relationships".
 
 Every entity is an object with exactly these fields:
-- canonical_id: the canonical name in snake_case, lower case, words joined by single underscores.
+- canonical_id: canonical_name exactly as written, lower cased, with every run of characters
+  that are not a-z or 0-9 replaced by a single underscore and no underscore at either end.
+  Keep the legal suffix: a name written "Apple Inc." is apple_inc and never apple, and
+  "AT&T Inc." is at_t_inc.
 - canonical_name: the name as the filing writes it, without the filing's line breaks.
 - aliases: a list of other names the chunk uses for the same thing; [] when there are none.
 - type: one name from the entity type list below, spelled exactly as listed.
