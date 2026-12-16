@@ -1905,13 +1905,15 @@ def test_two_entity_types_are_never_merged_however_close_the_vectors():
 
 
 def test_a_pair_merges_above_the_threshold_and_not_below():
-    mentions = [mention("c1", "Acme Corp", record_id="a"),
-                mention("c2", "Acme Corporation", record_id="b")]
+    # Two different names that share a distinctive token, so the vectors are the only
+    # thing that can join them: the identity rule does not apply to different names.
+    mentions = [mention("c1", "Acme Systems", record_id="a"),
+                mention("c2", "Acme Networks", record_id="b")]
     close = [[1.0, 0.0], [0.95, 0.1]]
     merged = resolve_step.resolve_mentions(mentions, close, 0.85)
     assert len(merged["merges"]) == 1
-    assert merged["merges"][0]["blocking_key"] == "name:acme"
     assert merged["merges"][0]["similarity"] > 0.85
+    assert merged["merges"][0]["rule"] == "cosine similarity above the threshold"
     far = [[1.0, 0.0], [0.2, 1.0]]
     assert resolve_step.resolve_mentions(mentions, far, 0.85)["merges"] == []
 
@@ -3487,3 +3489,35 @@ def test_the_prompt_slug_rule_matches_the_validator_for_a_punctuated_name():
     assert "\"AT&T Inc.\" is at_t_inc" in system
     assert answers.slugify("AT&T Inc.") == "at_t_inc"
     assert answers.slugify("Apple Inc.") == "apple_inc"
+
+
+def test_the_same_name_type_and_ticker_merges_without_asking_the_vectors():
+    # Her graph would otherwise carry two nodes for one company, one per chunk that
+    # described it differently, and every edge would land on whichever node it happened
+    # to name. The name and the issuer already agree, so the vectors are not consulted.
+    mentions = [mention("c1", "Acme Corp", record_id="a", description="The registrant."),
+                mention("c2", "Acme Corporation", record_id="b",
+                        description="A company that reports segment revenue.")]
+    far = [[1.0, 0.0], [0.2, 1.0]]
+    resolution = resolve_step.resolve_mentions(mentions, far, 0.85)
+    assert len(resolution["merges"]) == 1
+    assert resolution["merges"][0]["rule"] == "same normalised name, type and ticker"
+    assert resolution["exact_name_merges"] == 1
+
+
+def test_the_same_name_under_two_tickers_is_not_merged_on_identity():
+    mentions = [mention("c1", "Acme Corp", record_id="a", ticker="AAPL"),
+                mention("c2", "Acme Corp", record_id="b", ticker="MSFT")]
+    far = [[1.0, 0.0], [0.2, 1.0]]
+    resolution = resolve_step.resolve_mentions(mentions, far, 0.85)
+    assert resolution["merges"] == []
+    assert resolution["exact_name_merges"] == 0
+
+
+def test_a_name_without_a_ticker_still_needs_the_vectors():
+    mentions = [mention("c1", "Acme Corp", record_id="a", ticker=""),
+                mention("c2", "Acme Corp", record_id="b", ticker="")]
+    far = [[1.0, 0.0], [0.2, 1.0]]
+    assert resolve_step.resolve_mentions(mentions, far, 0.85)["merges"] == []
+    close = [[1.0, 0.0], [1.0, 0.0]]
+    assert len(resolve_step.resolve_mentions(mentions, close, 0.85)["merges"]) == 1

@@ -329,6 +329,23 @@ def merge_clusters(parents: Dict[int, int], left: int, right: int) -> bool:
     return True
 
 
+def same_identity(left: Dict[str, Any], right: Dict[str, Any]) -> bool:
+    """True when the mentions agree on name, type and issuer, without asking the vectors.
+
+    The same normalised name, the same entity type and the same filing company is a
+    stronger statement than a cosine above a threshold: it is the same words about the
+    same issuer. Without a ticker it is not proof, so the vectors still decide there.
+    """
+    if left["type"] != right["type"]:
+        return False
+    if not left["normalised"] or left["normalised"] != right["normalised"]:
+        return False
+    ticker = str(left.get("ticker") or "").strip().lower()
+    if not ticker:
+        return False
+    return ticker == str(right.get("ticker") or "").strip().lower()
+
+
 def resolve_mentions(mentions: List[Dict[str, Any]], vectors: List[List[float]],
                      threshold: float) -> Dict[str, Any]:
     """Cluster the mentions, logging every merge and every merge the type rule refused."""
@@ -343,15 +360,32 @@ def resolve_mentions(mentions: List[Dict[str, Any]], vectors: List[List[float]],
         left = pair[0]
         right = pair[1]
         similarity = cosine(vectors[left], vectors[right])
-        if similarity < threshold:
-            continue
         key = pairs["pairs"][pair]
         if mentions[left]["type"] != mentions[right]["type"]:
-            refusals.append({"left": mentions[left]["name"], "right": mentions[right]["name"],
-                             "left_type": mentions[left]["type"],
-                             "right_type": mentions[right]["type"],
-                             "similarity": round(similarity, 4), "blocking_key": key,
-                             "rule": "different entity types are never merged"})
+            if similarity >= threshold:
+                refusals.append({"left": mentions[left]["name"],
+                                 "right": mentions[right]["name"],
+                                 "left_type": mentions[left]["type"],
+                                 "right_type": mentions[right]["type"],
+                                 "similarity": round(similarity, 4), "blocking_key": key,
+                                 "rule": "different entity types are never merged"})
+            continue
+        if same_identity(mentions[left], mentions[right]):
+            # The name and the issuer already agree, so a description written in another
+            # chunk must not keep the same company apart as two nodes in the graph.
+            joined = merge_clusters(parents, left, right)
+            if joined:
+                above_threshold = above_threshold + 1
+                merges.append({"left": mentions[left]["name"],
+                               "right": mentions[right]["name"],
+                               "left_chunk": mentions[left]["chunk_id"],
+                               "right_chunk": mentions[right]["chunk_id"],
+                               "type": mentions[left]["type"],
+                               "similarity": round(similarity, 4),
+                               "blocking_key": key,
+                               "rule": "same normalised name, type and ticker"})
+            continue
+        if similarity < threshold:
             continue
         above_threshold = above_threshold + 1
         joined = merge_clusters(parents, left, right)
@@ -362,8 +396,13 @@ def resolve_mentions(mentions: List[Dict[str, Any]], vectors: List[List[float]],
                        "right_chunk": mentions[right]["chunk_id"],
                        "type": mentions[left]["type"], "similarity": round(similarity, 4),
                        "blocking_key": key, "rule": "cosine similarity above the threshold"})
+    exact = 0
+    for merge in merges:
+        if merge["rule"] == "same normalised name, type and ticker":
+            exact = exact + 1
     return {"parents": parents, "merges": merges, "refusals": refusals,
-            "blocking": pairs, "pairs_above_threshold": above_threshold}
+            "blocking": pairs, "pairs_above_threshold": above_threshold,
+            "exact_name_merges": exact}
 
 
 def canonical_name_of(members: List[Dict[str, Any]]) -> str:
@@ -449,6 +488,7 @@ def build_report(records: int, mentions: List[Dict[str, Any]], clusters: List[Di
             "model": MODEL_NAME, "threshold": threshold,
             "records": records, "mentions": len(mentions), "clusters": len(clusters),
             "merges": len(resolution["merges"]), "merges_by_blocking_key": merges_by_rule,
+            "exact_name_merges": resolution.get("exact_name_merges", 0),
             "merges_refused_by_type_rule": len(resolution["refusals"]),
             "blocking_keys": resolution["blocking"]["keys_used"],
             "blocking_keys_skipped": resolution["blocking"]["keys_skipped"],
@@ -473,6 +513,8 @@ def markdown_report(report: Dict[str, Any]) -> str:
     lines.append("| mentions | " + str(report["mentions"]) + " |")
     lines.append("| clusters | " + str(report["clusters"]) + " |")
     lines.append("| merges | " + str(report["merges"]) + " |")
+    lines.append("| merges on the name, type and ticker alone | "
+                 + str(report.get("exact_name_merges", 0)) + " |")
     lines.append("| merges refused by the type rule | "
                  + str(report["merges_refused_by_type_rule"]) + " |")
     lines.append("| pairs compared | " + str(report["pairs_compared"]) + " |")
@@ -522,7 +564,7 @@ def markdown_report(report: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def print_summary(report: Dict[str, Any]) -> None:
+def print_summary(report: Dict[str, Any], entities_path: Path) -> None:
     """The numbers a person reads before trusting the clusters."""
     print("")
     print("Step 04: resolve entities")
@@ -532,6 +574,8 @@ def print_summary(report: Dict[str, Any]) -> None:
     print("  " + "mentions".ljust(36) + str(report["mentions"]))
     print("  " + "clusters".ljust(36) + str(report["clusters"]))
     print("  " + "merges".ljust(36) + str(report["merges"]))
+    print("  " + "  of those, name, type and ticker".ljust(36)
+          + str(report.get("exact_name_merges", 0)))
     print("  " + "merges refused, different types".ljust(36)
           + str(report["merges_refused_by_type_rule"]))
     print("  " + "pairs compared".ljust(36) + str(report["pairs_compared"]))
@@ -545,7 +589,7 @@ def print_summary(report: Dict[str, Any]) -> None:
     for row in report["largest_clusters"]:
         print("    " + row["canonical_name"].ljust(40) + row["type"].ljust(18)
               + str(row["mentions"]).rjust(5) + " mentions")
-    print("  entities -> " + shown_path(ENTITIES_PATH))
+    print("  entities -> " + shown_path(Path(entities_path)))
     print("  report   -> " + shown_path(REPORT_MARKDOWN))
 
 
@@ -574,7 +618,7 @@ def main(argv: List[str] = None) -> int:
     REPORT_JSON.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n",
                            encoding="utf-8")
     REPORT_MARKDOWN.write_text(markdown_report(report), encoding="utf-8")
-    print_summary(report)
+    print_summary(report, Path(args.entities))
     return 0
 
 

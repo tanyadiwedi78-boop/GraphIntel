@@ -149,3 +149,18 @@ Two additions, both offline-friendly and both leaving `metrics.jsonl` as the dur
 **OpenTelemetry tracing** - optional and off by default. Install the extras (`pip install -r requirements-observability.txt`), start a local Phoenix (`phoenix serve`, UI plus OTLP HTTP on http://localhost:6006), then set `"telemetry": {"enabled": true}` in `configs/golden_extraction.json`. Each chunk attempt exports one `golden_extraction.chunk` span with metadata only: ids, category, tokens, cost, latency, served provider, schema result, extraction counts, mechanical check tallies (problems, grounding holds) and a classified error label (`http 429`, `schema validation failed`) - never chunk text, prompts, answers or keys. Semantic grounding is marked `not_reviewed` on every span; reviewed quality stays with the scorer. Any telemetry setup or export failure prints a warning and the run continues unaffected. Install/runtime guidance checked 2026-11-28 against opentelemetry.io (Python exporters) and arize.com/docs/phoenix/get-started. Phoenix runs locally (no account, no key) but is a heavier install; on the 4 GB laptop treat it as a viewer to start only while looking at traces - actual performance there is untested, not a measured claim.
 
 **Scorer additions (28 Nov)** - the score report now also carries `quote_containment` (the share of ALL predictions whose evidence is a verbatim quote; mechanical, explicitly not semantic grounding) and `noise_review` (false extractions counted only on chunks whose reviewed labels are complete AND empty - certified noise; boilerplate-category chunks without such review are listed as uncertified, never judged).
+
+## From records to one answered question (the Phase 1 finish line)
+
+Four steps after extraction, three commands. Each one reads what the previous wrote.
+
+    python app/extraction/04_resolve.py
+    python app/extraction/05_write_graph.py
+    python app/extraction/06_agent.py --question "Which companies does Microsoft name as customers?"
+
+- **04 resolve** reads `data/extraction_phase/records.jsonl`, writes `entities.json` and a resolution report. It needs `sentence-transformers` and downloads `all-MiniLM-L6-v2` once, about 90 MB; without it the step stops and says so rather than pretending name-only matching is resolution. Two mentions merge when the name, the type and the filing company agree, or when their name-and-description vectors reach 0.85; different entity types are never merged.
+- **05 write graph** reads the records and `entities.json` and writes `graph_nodes.json`, `graph_edges.json` and `graph_plan.json`. Without `--write` it touches no database: the answer step reads the edge file, so Neo4j is optional for answering questions. `--write` needs a running Neo4j and is the only step that can change one.
+- **06 agent** reads `chunks.jsonl`, `entities.json` and `graph_edges.json`, and answers one question through a small tool loop: `graph_lookup` walks up to two hops from the entities the question names, `vector_search` and `fetch_chunk` cover passages. Every claim's evidence must appear in what the tools returned, or the answer is rejected. It needs `live_authorized: true` and a free-tier key, and writes `agent_runs.jsonl`, `agent_conversation.json` and `agent_memory.json`.
+- **07 api** is the same loop behind a page: `python -m app.extraction.07_api`, then open 127.0.0.1:8000. `GET /health` reports the five things that have to be true, one line each.
+
+A question can only be as good as the graph under it: with a few dozen records the graph is a handful of nodes, and the answer is a demonstration, not a result.
