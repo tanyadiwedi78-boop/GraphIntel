@@ -13,9 +13,10 @@ can become part of a statement.
 Nothing touches a database unless --write is passed. The default run is a dry run: it
 writes the plan, the node rows and the edge rows under data/extraction_phase/, prints
 what would be written, and connects to nothing. With --write it reads the connection
-from NEO4J_URI, NEO4J_USER and NEO4J_PASSWORD in the environment; the password is never
-asked for in chat. If the driver is missing or the server is not reachable, the plan is
-still written and the reason is printed.
+from NEO4J_URI, NEO4J_USER and NEO4J_PASSWORD, from .env or from the environment, and a
+value already in the environment wins; the password is never asked for in chat. If the
+driver is missing or the server is not reachable, the plan is still written and the
+reason is printed.
 
 Every edge carries the evidence sentence, the fiscal year and the source chunk id as
 properties, so any node in the graph can be traced back to the sentence that justified
@@ -77,6 +78,22 @@ def shown_path(path: Path) -> str:
         return str(path.relative_to(REPO_ROOT))
     except ValueError:
         return str(path)
+
+
+def load_env_file(path: Path = None) -> None:
+    """Read .env into the environment, leaving anything already set alone.
+
+    This has to run before parse_args: NEO4J_URI and NEO4J_USER are read from the
+    environment as the flag defaults, so a value that arrives later never becomes one.
+    A missing python-dotenv is not an error, because a shell that exports the values
+    itself never needed the file.
+    """
+    env_path = Path(path) if path is not None else REPO_ROOT / ".env"
+    try:
+        from dotenv import load_dotenv
+    except ImportError:
+        return
+    load_dotenv(env_path, override=False)
 
 
 def parse_args(argv: List[str] = None) -> argparse.Namespace:
@@ -287,6 +304,7 @@ def print_summary(plan: Dict[str, Any], written: Optional[Dict[str, int]],
 
 
 def main(argv: List[str] = None) -> int:
+    load_env_file()
     args = parse_args(argv)
     entities = load_json_list(Path(args.entities), "entities")
     records = load_json_lines(Path(args.records))

@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import json
+import os
 import sys
 import threading
 import time
@@ -2138,6 +2139,52 @@ def test_a_missing_neo4j_package_is_named_and_the_plan_is_still_written(tmp_path
     plan = json.loads((tmp_path / "graph_plan.json").read_text(encoding="utf-8"))
     assert "neo4j package" in plan["write_error"]
     assert plan["written"] is False
+
+
+def test_the_graph_write_takes_its_credentials_from_the_env_file(tmp_path, monkeypatch):
+    """NEO4J_* in .env reach the write, including the values argparse reads as defaults."""
+    entities_path, records_path = graph_inputs(tmp_path)
+    graph_paths(tmp_path, monkeypatch)
+    (tmp_path / ".env").write_text("NEO4J_URI=bolt://file-host:7687\n"
+                                   "NEO4J_USER=file-user\n"
+                                   "NEO4J_PASSWORD=file-password\n", encoding="utf-8")
+    monkeypatch.setattr(graph_step, "REPO_ROOT", tmp_path)
+    for name in ("NEO4J_URI", "NEO4J_USER", "NEO4J_PASSWORD"):
+        monkeypatch.delenv(name, raising=False)
+    seen = {}
+
+    def capture(uri: str, user: str, password: str):
+        seen["uri"] = uri
+        seen["user"] = user
+        seen["password"] = password
+        return None, "not reachable in this test"
+
+    monkeypatch.setattr(graph_step, "open_driver", capture)
+    try:
+        code = graph_step.main(["--entities", str(entities_path), "--records", str(records_path),
+                                "--write"])
+    finally:
+        # load_dotenv writes straight into os.environ, so the keys have to go by hand.
+        for name in ("NEO4J_URI", "NEO4J_USER", "NEO4J_PASSWORD"):
+            os.environ.pop(name, None)
+    assert code == 1
+    assert seen["password"] == "file-password"
+    assert seen["uri"] == "bolt://file-host:7687"
+    assert seen["user"] == "file-user"
+
+
+def test_a_value_already_in_the_environment_wins_over_the_env_file(tmp_path, monkeypatch):
+    env_file = tmp_path / ".env"
+    env_file.write_text("NEO4J_PASSWORD=from-file\n", encoding="utf-8")
+    monkeypatch.setenv("NEO4J_PASSWORD", "from-shell")
+    graph_step.load_env_file(env_file)
+    assert os.environ["NEO4J_PASSWORD"] == "from-shell"
+
+
+def test_a_missing_env_file_is_not_an_error(tmp_path, monkeypatch):
+    monkeypatch.setenv("NEO4J_PASSWORD", "from-shell")
+    graph_step.load_env_file(tmp_path / "absent.env")
+    assert os.environ["NEO4J_PASSWORD"] == "from-shell"
 
 
 # ------------------------------------------------ step 06, the agent loop
