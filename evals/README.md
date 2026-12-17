@@ -66,3 +66,34 @@ record (`<chunk>#tail`) carries its own chunk id and is not scored against the h
 
 If the labels are still empty it prints "nothing to score yet" and stops, rather than
 dividing by zero.
+
+## The verdict sheets, which are quicker to fill in
+
+The labelling file above asks you to type the truth for a chunk. The verdict sheets ask a
+smaller question about what the pipeline already produced: was this item right. Both
+measure the same thing; the sheets take less of your evening.
+
+    python evals/review_sheet.py     # writes evals/review-items.csv and evals/review-chunks.txt
+    python evals/score_review.py     # entity and relationship precision, recall and F1
+
+`review-items.csv` has one row per entity and per relationship the run produced, with a
+blank `verdict` column: put `correct` or `wrong` in it. At the end of each chunk there is
+an `add-entity` and an `add-relationship` row for anything the extractor missed: fill in
+the item and leave the verdict as `missing`. Blank rows are not scored and never count as
+wrong. The instructions are the `#` lines at the top of the file, and `review-chunks.txt`
+holds the text of every chunk in the same order, because a 4,000 character cell is
+unreadable in a spreadsheet. `score_review.py` prints the counts behind every number.
+
+    python evals/make_merge_pairs.py # writes evals/merge-pairs.csv from step 04's pairs
+    python evals/sweep_threshold.py  # precision and recall at every threshold
+
+`merge-pairs.csv` asks one question per row: are these two names the same entity. Answer
+`same` or `different`. Half the thirty pairs sit near the 0.85 cut, where the answer
+moves the threshold, and half are obvious, which is how you catch a sheet you are filling
+in carelessly. The sweep re-decides every pair at each cut and names the lowest cut that
+makes no wrong merge, which is the one to use: a wrong merge puts two companies in one
+node, while a missed merge only leaves two nodes for one company. Step 04 writes the pairs
+file (`reports/extraction_phase/resolution-pairs.jsonl`) on every resolve run.
+
+Both sheets refuse to overwrite a file that already exists, because it may hold your
+verdicts; `--force` starts over and loses them.

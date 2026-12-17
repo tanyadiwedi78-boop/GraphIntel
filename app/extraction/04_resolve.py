@@ -53,6 +53,7 @@ ENTITIES_PATH = DATA_DIR / "entities.json"
 CACHE_PATH = DATA_DIR / "embeddings.json"
 REPORT_DIR = REPO_ROOT / "reports" / "extraction_phase"
 REPORT_JSON = REPORT_DIR / "resolution.json"
+PAIRS_JSONL = REPORT_DIR / "resolution-pairs.jsonl"
 REPORT_MARKDOWN = REPORT_DIR / "resolution.md"
 
 MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
@@ -93,6 +94,9 @@ def parse_args(argv: List[str] = None) -> argparse.Namespace:
     parser.add_argument("--threshold", type=float, default=SIMILARITY_THRESHOLD,
                         help="cosine similarity a merge needs (default: "
                              + str(SIMILARITY_THRESHOLD) + ")")
+    parser.add_argument("--pairs-out", default="", dest="pairs_out",
+                        help="every compared pair with its similarity, for threshold review; "
+                             "defaults to " + shown_path(PAIRS_JSONL))
     parser.add_argument("--top", type=int, default=MAX_LARGEST_SHOWN,
                         help="how many of the largest clusters to print (default: "
                              + str(MAX_LARGEST_SHOWN) + ")")
@@ -380,6 +384,20 @@ def is_name_variant(left: Dict[str, Any], right: Dict[str, Any]) -> bool:
     return longer[:len(shorter)] == shorter or longer[-len(shorter):] == shorter
 
 
+def pair_row(left: Dict[str, Any], right: Dict[str, Any], similarity: float,
+             blocking_key: str) -> Dict[str, Any]:
+    """One compared pair as the threshold review needs to see it.
+
+    settled_by says which rule decided the pair, so a sweep can move only the pairs the
+    vector decides: the name, type and ticker rules merge whatever the threshold is.
+    """
+    return {"left": left["name"], "right": right["name"],
+            "left_type": left["type"], "right_type": right["type"],
+            "left_chunk": left["chunk_id"], "right_chunk": right["chunk_id"],
+            "similarity": round(similarity, 4), "blocking_key": blocking_key,
+            "settled_by": ""}
+
+
 def resolve_mentions(mentions: List[Dict[str, Any]], vectors: List[List[float]],
                      threshold: float) -> Dict[str, Any]:
     """Cluster the mentions, logging every merge and every merge the type rule refused."""
@@ -390,12 +408,16 @@ def resolve_mentions(mentions: List[Dict[str, Any]], vectors: List[List[float]],
     merges: List[Dict[str, Any]] = []
     refusals: List[Dict[str, Any]] = []
     above_threshold = 0
+    compared: List[Dict[str, Any]] = []
     for pair in sorted(pairs["pairs"]):
         left = pair[0]
         right = pair[1]
         similarity = cosine(vectors[left], vectors[right])
         key = pairs["pairs"][pair]
+        row = pair_row(mentions[left], mentions[right], similarity, key)
+        compared.append(row)
         if mentions[left]["type"] != mentions[right]["type"]:
+            row["settled_by"] = "different type"
             if similarity >= threshold:
                 refusals.append({"left": mentions[left]["name"],
                                  "right": mentions[right]["name"],
@@ -406,6 +428,7 @@ def resolve_mentions(mentions: List[Dict[str, Any]], vectors: List[List[float]],
             continue
         if is_name_variant(mentions[left], mentions[right]):
             # The same idea written with one word more, in the same company's filings.
+            row["settled_by"] = "name variant"
             joined = merge_clusters(parents, left, right)
             if joined:
                 above_threshold = above_threshold + 1
@@ -421,6 +444,7 @@ def resolve_mentions(mentions: List[Dict[str, Any]], vectors: List[List[float]],
         if same_identity(mentions[left], mentions[right]):
             # The name and the issuer already agree, so a description written in another
             # chunk must not keep the same company apart as two nodes in the graph.
+            row["settled_by"] = "identity"
             joined = merge_clusters(parents, left, right)
             if joined:
                 above_threshold = above_threshold + 1
@@ -435,6 +459,7 @@ def resolve_mentions(mentions: List[Dict[str, Any]], vectors: List[List[float]],
             continue
         if similarity < threshold:
             continue
+        row["settled_by"] = "similarity"
         above_threshold = above_threshold + 1
         joined = merge_clusters(parents, left, right)
         if not joined:
@@ -455,7 +480,7 @@ def resolve_mentions(mentions: List[Dict[str, Any]], vectors: List[List[float]],
         if merge["rule"] == "one name is the other with words added":
             variants = variants + 1
     return {"parents": parents, "merges": merges, "refusals": refusals,
-            "blocking": pairs, "pairs_above_threshold": above_threshold,
+            "compared": compared, "blocking": pairs, "pairs_above_threshold": above_threshold,
             "exact_name_merges": exact, "variant_merges": variants,
             "ticker_merges": len(ticker_merges)}
 
@@ -741,7 +766,13 @@ def main(argv: List[str] = None) -> int:
     REPORT_JSON.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n",
                            encoding="utf-8")
     REPORT_MARKDOWN.write_text(markdown_report(report), encoding="utf-8")
+    pairs_path = Path(args.pairs_out) if args.pairs_out else REPORT_DIR / PAIRS_JSONL.name
+    pairs_path.parent.mkdir(parents=True, exist_ok=True)
+    with pairs_path.open("w", encoding="utf-8") as handle:
+        for row in resolution["compared"]:
+            handle.write(json.dumps(row, ensure_ascii=False) + "\n")
     print_summary(report, Path(args.entities))
+    print("  pairs for review -> " + shown_path(pairs_path))
     return 0
 
 
