@@ -750,6 +750,64 @@ def test_a_name_that_is_a_heading_and_also_inline_is_kept():
     assert "macroeconomic_and_industry_risks" in ids
 
 
+def split_record() -> dict:
+    """One record with an edge between two other entities and one from the registrant."""
+    return {"metadata": {"chunk_id": "chunk-1", "company_ticker": "MSFT",
+                         "filing_type": "10-K"},
+            "entities": [
+                {"canonical_id": "msft", "canonical_name": "MSFT", "aliases": [],
+                 "type": "ORGANIZATION", "description": "The registrant."},
+                {"canonical_id": "widget_labs", "canonical_name": "Widget Labs",
+                 "aliases": [], "type": "ORGANIZATION", "description": "A supplier."},
+                {"canonical_id": "supply_risks", "canonical_name": "supply risks",
+                 "aliases": [], "type": "RISK", "description": "A risk class."}],
+            "relationships": [
+                {"source": "widget_labs", "target": "msft", "type": "SUPPLIES",
+                 "evidence": QUOTE, "fiscal_year": 2026, "source_chunk_id": "chunk-1"},
+                {"source": "msft", "target": "supply_risks", "type": "FACES",
+                 "evidence": QUOTE, "fiscal_year": 2026, "source_chunk_id": "chunk-1"}]}
+
+
+def test_the_edge_split_counts_the_edges_off_the_registrant():
+    split = report_step.edge_split([split_record()], {"chunk-1": "canonical-id-v15"})
+    assert split["edges"] == 2
+    assert split["source_off"] == 1
+    assert split["target_off"] == 1
+    assert split["by_version"]["canonical-id-v15"] == {"edges": 2, "source_off": 1,
+                                                       "target_off": 1}
+
+
+def test_the_edge_split_does_not_judge_a_record_with_no_registrant():
+    record = split_record()
+    record["entities"] = record["entities"][1:]
+    split = report_step.edge_split([record], {"chunk-1": "canonical-id-v15"})
+    assert split["edges"] == 0
+    assert split["unjudged_edges"] == 2
+
+
+def test_the_report_summary_carries_the_edge_split(tmp_path, monkeypatch, capsys):
+    state_path = tmp_path / "run_state.json"
+    state_path.write_text(json.dumps(report_state([provider_row()])), encoding="utf-8")
+    records_path = tmp_path / "records.jsonl"
+    records_path.write_text(json.dumps(split_record()) + "\n", encoding="utf-8")
+    monkeypatch.setattr(report_step, "RUN_STATE_PATH", state_path)
+    monkeypatch.setattr(report_step, "RECORDS_PATH", records_path)
+    monkeypatch.setattr(report_step, "RECORDS_DIR", tmp_path / "no-records-dir")
+    monkeypatch.setattr(report_step, "TRACE_PATH", tmp_path / "no-trace.jsonl")
+    monkeypatch.setattr(report_step, "REPORTS_DIR", tmp_path / "reports")
+    monkeypatch.setattr(report_step, "REPORT_JSON", tmp_path / "reports" / "report.json")
+    monkeypatch.setattr(report_step, "REPORT_MARKDOWN", tmp_path / "reports" / "report.md")
+    code = report_step.main([])
+    printed = capsys.readouterr().out
+    assert code == 0
+    assert "edges off the registrant as source" in printed
+    assert "1 of 2 (50.0%)" in printed
+    assert "edges off the registrant as target" in printed
+    markdown = (tmp_path / "reports" / "report.md").read_text(encoding="utf-8")
+    assert "## Where the edges point" in markdown
+    assert "| edges with a source off the registrant | 1 (50.0%) |" in markdown
+
+
 def test_the_report_prints_the_heading_drop_counter(capsys):
     row = provider_row()
     row["heading_entities_dropped"] = 2
@@ -2002,6 +2060,7 @@ def test_last_prints_only_the_newest_records(tmp_path, monkeypatch, capsys):
     assert "chunk-3" in printed
     assert "chunk-1" not in printed
     assert "DEPENDS_ON x1, FACES x1" in printed
+    assert "prompt version" in printed
 
 
 def test_last_marks_an_empty_record_and_a_record_with_no_edges(tmp_path, monkeypatch,

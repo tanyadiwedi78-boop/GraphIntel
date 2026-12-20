@@ -38,7 +38,8 @@ from typing import Any, Dict, List, Optional
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT))
 
-from app.extraction.extract_answers import read_json_lines, say_unreadable
+from app.extraction.extract_answers import (is_the_registrant, read_json_lines,
+                                                say_unreadable, slugify)
 
 DATA_DIR = REPO_ROOT / "data" / "extraction_phase"
 RUN_STATE_PATH = DATA_DIR / "run_state.json"
@@ -327,19 +328,23 @@ def print_last_records(count: int) -> int:
     print("The last " + str(len(rows)) + " record(s), newest last")
     print("")
     print("chunk id".ljust(54) + "ticker".ljust(8) + "form".ljust(7)
-          + "entities".rjust(9) + "edges".rjust(7) + "  relationship types")
+          + "prompt version".ljust(20) + "entities".rjust(9) + "edges".rjust(7)
+          + "  relationship types")
+    versions = newest_versions()
     empty = 0
     no_edges = 0
     for record in rows:
         metadata = record.get("metadata") or {}
+        chunk_id = str(metadata.get("chunk_id") or "unknown")
         marker = record_marker(record)
         if marker == "EMPTY":
             empty = empty + 1
         if marker == "NO EDGES":
             no_edges = no_edges + 1
-        line = (str(metadata.get("chunk_id") or "unknown").ljust(54)
+        line = (chunk_id.ljust(54)
                 + str(metadata.get("company_ticker") or "-").ljust(8)
                 + str(metadata.get("filing_type") or "-").ljust(7)
+                + versions.get(chunk_id, "unknown").ljust(20)
                 + str(len(record.get("entities") or [])).rjust(9)
                 + str(len(record.get("relationships") or [])).rjust(7)
                 + "  " + relationship_type_counts(record))
@@ -477,6 +482,47 @@ def yield_block(records: List[Dict[str, Any]]) -> Dict[str, Any]:
             "per_record": ratio(relationships, total),
             "zero_records": zero, "zero_share": ratio(zero, total),
             "by_ticker": by_ticker, "by_filing": by_filing}
+
+
+def edge_split(records: List[Dict[str, Any]],
+               versions: Dict[str, str]) -> Dict[str, Any]:
+    """Edges with an end off the registrant, overall and per prompt version.
+
+    Every edge from the company to a leaf makes a star, and a star has no path between
+    two leaves, so this counts the edges that are not the registrant on either side. A
+    record with no registrant entity cannot be judged and is counted apart rather than
+    making its edges look like multi-hop ones.
+    """
+    total = 0
+    source_off = 0
+    target_off = 0
+    unjudged = 0
+    by_version: Dict[str, Dict[str, int]] = {}
+    for record in records:
+        meta = record.get("metadata") or {}
+        ticker = str(meta.get("company_ticker") or "")
+        ticker_id = slugify(ticker)
+        registrant = set()
+        for entity in record.get("entities") or []:
+            if is_the_registrant(entity, ticker, ticker_id):
+                registrant.add(str(entity.get("canonical_id") or ""))
+        edges = record.get("relationships") or []
+        if not registrant:
+            unjudged = unjudged + len(edges)
+            continue
+        name = versions.get(str(meta.get("chunk_id") or ""), "unknown")
+        bucket = by_version.setdefault(name, {"edges": 0, "source_off": 0, "target_off": 0})
+        for row in edges:
+            total = total + 1
+            bucket["edges"] = bucket["edges"] + 1
+            if str(row.get("source") or "") not in registrant:
+                source_off = source_off + 1
+                bucket["source_off"] = bucket["source_off"] + 1
+            if str(row.get("target") or "") not in registrant:
+                target_off = target_off + 1
+                bucket["target_off"] = bucket["target_off"] + 1
+    return {"edges": total, "source_off": source_off, "target_off": target_off,
+            "unjudged_edges": unjudged, "by_version": by_version}
 
 
 def newest_versions() -> Dict[str, str]:
@@ -740,6 +786,32 @@ def markdown_report(report: Dict[str, Any]) -> str:
                      + str(zeroes["heading_entities_dropped"]) + " |")
         lines.append("| relationships dropped with those entities | "
                      + str(zeroes["heading_relationships_dropped"]) + " |")
+    split = report.get("edge_split") or {}
+    if split:
+        lines.append("")
+        lines.append("## Where the edges point")
+        lines.append("")
+        lines.append("| number | value |")
+        lines.append("| --- | --- |")
+        lines.append("| edges | " + str(split["edges"]) + " |")
+        lines.append("| edges with a source off the registrant | "
+                     + str(split["source_off"]) + " ("
+                     + str(percent(split["source_off"], split["edges"])) + "%) |")
+        lines.append("| edges with a target off the registrant | "
+                     + str(split["target_off"]) + " ("
+                     + str(percent(split["target_off"], split["edges"])) + "%) |")
+        if split["unjudged_edges"]:
+            lines.append("| edges in records with no registrant, not counted | "
+                         + str(split["unjudged_edges"]) + " |")
+        if split["by_version"]:
+            lines.append("")
+            lines.append("| prompt version | edges | source off registrant | "
+                         "target off registrant |")
+            lines.append("| --- | --- | --- | --- |")
+            for name in sorted(split["by_version"]):
+                row = split["by_version"][name]
+                lines.append("| " + name + " | " + str(row["edges"]) + " | "
+                             + str(row["source_off"]) + " | " + str(row["target_off"]) + " |")
         lines.append("| truncated, retried at a higher cap | "
                      + str(zeroes["truncated_retried"]) + " |")
         lines.append("| still truncated after the retry | "
@@ -955,6 +1027,17 @@ def print_report(report: Dict[str, Any], show: int) -> None:
               + str(zeroes["heading_entities_dropped"]))
         print("  " + "relationships dropped with them".ljust(40)
               + str(zeroes["heading_relationships_dropped"]))
+    split = report.get("edge_split") or {}
+    if split:
+        print("  " + "edges off the registrant as source".ljust(40)
+              + str(split["source_off"]) + " of " + str(split["edges"]) + " ("
+              + str(percent(split["source_off"], split["edges"])) + "%)")
+        print("  " + "edges off the registrant as target".ljust(40)
+              + str(split["target_off"]) + " of " + str(split["edges"]) + " ("
+              + str(percent(split["target_off"], split["edges"])) + "%)")
+        if split["unjudged_edges"]:
+            print("  " + "edges in records with no registrant".ljust(40)
+                  + str(split["unjudged_edges"]) + ", not counted")
         print("  " + "truncated, retried at a higher cap".ljust(40)
               + str(zeroes["truncated_retried"]))
     limits = report.get("rate_limits") or []
@@ -1046,6 +1129,7 @@ def main(argv: List[str] = None) -> int:
     records = load_records()
     report["yield"] = yield_block(records)
     report["yield_versions"] = versions_of_records(records)
+    report["edge_split"] = edge_split(records, newest_versions())
     report["pilot_yield"] = state.get("pilot_yield") or {}
     report["files"] = {"records": shown(RECORDS_PATH),
                        "records_by_provider": shown(RECORDS_DIR),
