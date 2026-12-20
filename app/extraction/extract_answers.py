@@ -514,7 +514,7 @@ def check_relationships(relationships: Any, entities: List[Dict[str, Any]], chun
     evidence_rejected = 0
     if not isinstance(relationships, list):
         return {"relationships": [], "problems": ["relationships is not a list"],
-                "fixes": [], "stripped": 0}
+                "fixes": [], "stripped": 0, "evidence_rejected": 0, "proposed": 0}
     if len(relationships) > MAX_RELATIONSHIPS:
         problems.append("more than " + str(MAX_RELATIONSHIPS) + " relationships")
     allowed = relationship_types(vocabulary)

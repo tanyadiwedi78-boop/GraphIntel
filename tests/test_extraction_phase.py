@@ -653,6 +653,20 @@ def test_a_chunk_with_no_ticker_injects_nothing():
     assert judged["entities"] == []
 
 
+def test_a_relationships_value_that_is_not_a_list_fails_the_record_cleanly():
+    # The early return used to omit two keys the caller reads, so a model that answered
+    # "relationships": "none" crashed the record instead of failing it.
+    payload = json.dumps({"entities": [{"canonical_name": "Acme Corp", "aliases": [],
+                                        "type": "ORGANIZATION", "description": "One."}],
+                          "relationships": "none"})
+    judged = answers.judge_answer(payload, chunk("chunk-1"), VOCABULARY)
+    assert judged["accepted"] is False
+    assert "relationships is not a list" in judged["problems"]
+    assert judged["relationships"] == []
+    assert judged["evidence_rejected"] == 0
+    assert judged["relationships_proposed"] == 0
+
+
 def test_the_registrant_check_wants_the_ticker_entity():
     entities = [org("acme_corp", "Acme Corp")]
     assert answers.check_registrant(entities, chunk("chunk-1")) == [
