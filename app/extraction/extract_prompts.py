@@ -21,7 +21,7 @@ VOCABULARY_PATH = Path(__file__).resolve().parent / "vocabulary.json"
 
 # Bumped whenever the prompt text changes. It is part of the cache key, so an
 # answer produced by an older prompt can never be read back as if it were current.
-PROMPT_VERSION = "canonical-id-v10"
+PROMPT_VERSION = "canonical-id-v11"
 
 MAX_ENTITIES = 8
 MAX_RELATIONSHIPS = 12
@@ -39,7 +39,7 @@ TEMPERATURE = 0.0
 MAX_ATTEMPTS = 2
 MAX_BACKOFF_SECONDS = 30.0
 
-ENTITY_FIELDS = ("canonical_id", "canonical_name", "aliases", "type", "description")
+ENTITY_FIELDS = ("canonical_name", "aliases", "type", "description")
 RELATIONSHIP_FIELDS = ("source", "target", "type", "evidence", "fiscal_year",
                        "source_chunk_id")
 
@@ -81,18 +81,14 @@ def system_prompt(vocabulary: Dict[str, Any]) -> str:
 Return one JSON object with exactly two keys: "entities" and "relationships".
 
 Every entity is an object with exactly these fields:
-- canonical_id: canonical_name exactly as written, lower cased, with every run of characters
-  that are not a-z or 0-9 replaced by a single underscore and no underscore at either end.
-  Keep the legal suffix: a name written "Apple Inc." is apple_inc and never apple, and
-  "AT&T Inc." is at_t_inc.
 - canonical_name: the name as the filing writes it, without the filing's line breaks.
 - aliases: a list of other names the chunk uses for the same thing; [] when there are none.
 - type: one name from the entity type list below, spelled exactly as listed.
 - description: one short sentence, from this chunk only.
 
 Every relationship is an object with exactly these fields:
-- source: the canonical_id of an entity in this record.
-- target: the canonical_id of an entity in this record, never the source itself.
+- source: the canonical_name of an entity in this record, copied exactly.
+- target: the canonical_name of an entity in this record, copied exactly, never the source itself.
 - type: one name from the relationship type list below, spelled exactly as listed.
 - evidence: the sentence from the chunk that states this relationship, copied character
   for character. Do not shorten it, correct it, or join two sentences.
@@ -119,23 +115,23 @@ Chunk: "Acme Corp designs and sells the Widget Engine. Northwind LLC accounted f
 Acme Corp's revenue in fiscal 2025. Acme Corp depends on Northwind LLC for distribution in
 Europe."
 
-{"entities": [{"canonical_id": "acme_corp", "canonical_name": "Acme Corp", "aliases": [],
+{"entities": [{"canonical_name": "Acme Corp", "aliases": [],
 "type": "ORGANIZATION", "description": "The registrant, which designs and sells the Widget Engine."},
-{"canonical_id": "northwind_llc", "canonical_name": "Northwind LLC", "aliases": [],
+{"canonical_name": "Northwind LLC", "aliases": [],
 "type": "ORGANIZATION", "description": "A customer that accounted for 22% of revenue and distributes the product in Europe."},
-{"canonical_id": "widget_engine", "canonical_name": "Widget Engine", "aliases": [],
+{"canonical_name": "Widget Engine", "aliases": [],
 "type": "PRODUCT", "description": "The product Acme Corp designs and sells."}],
-"relationships": [{"source": "acme_corp", "target": "widget_engine", "type": "DEVELOPS",
+"relationships": [{"source": "Acme Corp", "target": "Widget Engine", "type": "DEVELOPS",
 "evidence": "Acme Corp designs and sells the Widget Engine.", "fiscal_year": 2025,
 "source_chunk_id": "the chunk id from the user message"},
-{"source": "acme_corp", "target": "northwind_llc", "type": "DEPENDS_ON",
+{"source": "Acme Corp", "target": "Northwind LLC", "type": "DEPENDS_ON",
 "evidence": "Acme Corp depends on Northwind LLC for distribution in Europe.",
 "fiscal_year": 2025, "source_chunk_id": "the chunk id from the user message"}]}
 
 The registrant is an entity in its own right, so list it, and a relationship may point at
 any entity type, not only at another organization. Before returning, read each relationship
-back: if its source or target is not one of the canonical_id values in your entities list,
-either correct it to the right id or add the missing entity."""
+back: if its source or target is not the name of an entity in your entities list,
+either correct it to that name or add the missing entity."""
 
 
 def user_message(chunk: Dict[str, Any], text: str) -> str:
@@ -148,8 +144,7 @@ def user_message(chunk: Dict[str, Any], text: str) -> str:
 def entity_schema(vocabulary: Dict[str, Any]) -> Dict[str, Any]:
     """The entity object as JSON Schema, closed to every field not listed."""
     return {"type": "object",
-            "properties": {"canonical_id": {"type": "string"},
-                           "canonical_name": {"type": "string"},
+            "properties": {"canonical_name": {"type": "string"},
                            "aliases": {"type": "array", "items": {"type": "string"}},
                            "type": {"type": "string", "enum": entity_types(vocabulary)},
                            "description": {"type": "string"}},

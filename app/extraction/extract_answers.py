@@ -362,6 +362,88 @@ def resolve_self_references(entities: List[Dict[str, Any]],
             "dropped": dropped, "loops": loops, "target": target_id}
 
 
+REGISTRANT_ALIASES = ("The Company", "the Company", "we", "our", "us", "the Registrant",
+                      "the issuer")
+
+
+def registrant_aliases(text: str) -> List[str]:
+    """The self-reference phrases the chunk uses, once each, in a fixed order."""
+    lowered = " " + " ".join(str(text).lower().split()) + " "
+    found: List[str] = []
+    seen: List[str] = []
+    for phrase in REGISTRANT_ALIASES:
+        key = phrase.lower()
+        if key in seen:
+            continue
+        if " " + key + " " in lowered:
+            found.append(phrase)
+            seen.append(key)
+    return found
+
+
+def assign_canonical_ids(entities: Any) -> Any:
+    """Give every entity the slug of its own name, whatever id came with it."""
+    if not isinstance(entities, list):
+        return entities
+    filled = []
+    for entity in entities:
+        if not isinstance(entity, dict):
+            filled.append(entity)
+            continue
+        copy = dict(entity)
+        copy["canonical_id"] = slugify(str(copy.get("canonical_name") or ""))
+        filled.append(copy)
+    return filled
+
+
+def inject_registrant(entities: List[Dict[str, Any]], chunk: dict) -> List[Dict[str, Any]]:
+    """Add the registrant when the record has none, built from the chunk and not a model."""
+    ticker = str(chunk.get("ticker") or "").strip()
+    ticker_id = slugify(ticker)
+    if not ticker_id:
+        return entities
+    for entity in entities:
+        if str(entity.get("canonical_id") or "") == ticker_id:
+            return entities
+        if entity.get("type") != "ORGANIZATION":
+            continue
+        if is_self_reference(entity.get("canonical_name")):
+            return entities
+    injected = {"canonical_id": ticker_id, "canonical_name": ticker,
+                "aliases": registrant_aliases(str(chunk.get("text") or "")),
+                "type": "ORGANIZATION",
+                "description": "The registrant of this filing."}
+    return list(entities) + [injected]
+
+
+def name_relationships_to_ids(relationships: Any, entities: List[Dict[str, Any]]) -> Any:
+    """Point each relationship at the id of the entity whose name it writes."""
+    if not isinstance(relationships, list):
+        return relationships
+    by_name: Dict[str, str] = {}
+    for entity in entities:
+        canonical_id = str(entity.get("canonical_id") or "")
+        if not canonical_id:
+            continue
+        names = [str(entity.get("canonical_name") or "")]
+        for alias in entity.get("aliases") or []:
+            names.append(str(alias))
+        for name in names:
+            if name:
+                by_name[slugify(name)] = canonical_id
+    mapped = []
+    for row in relationships:
+        if not isinstance(row, dict):
+            mapped.append(row)
+            continue
+        copy = dict(row)
+        for side in ("source", "target"):
+            value = str(copy.get(side) or "")
+            copy[side] = by_name.get(slugify(value), value)
+        mapped.append(copy)
+    return mapped
+
+
 def check_registrant(entities: List[Dict[str, Any]], chunk: dict) -> List[str]:
     """Problems with the registrant entity, which every record must carry."""
     ticker_id = slugify(str(chunk.get("ticker") or ""))
@@ -498,22 +580,22 @@ def judge_answer(raw_text: Any, chunk: dict, vocabulary: Dict[str, Any]) -> Dict
                 "reasons": ["no usable response text"], "fixes": [], "malformed": True,
                 "entities": [], "relationships": [], "evidence_rejected": 0,
                 "relationships_proposed": 0, "entity_only": False}
-    entities = check_entities(payload.get("entities"), vocabulary)
-    relationships = check_relationships(payload.get("relationships"), entities["entities"],
-                                       chunk, vocabulary)
+    model_entities = check_entities(assign_canonical_ids(payload.get("entities")), vocabulary)
+    final_entities = inject_registrant(model_entities["entities"], chunk)
+    mapped = name_relationships_to_ids(payload.get("relationships"), final_entities)
+    relationships = check_relationships(mapped, final_entities, chunk, vocabulary)
     problems: List[str] = []
-    for problem in entities["problems"]:
+    for problem in model_entities["problems"]:
         problems.append(problem)
     for problem in relationships["problems"]:
         problems.append(problem)
-    empty = not entities["entities"] and not relationships["relationships"]
+    empty = not model_entities["entities"] and not relationships["relationships"]
     reasons = []
     for problem in problems:
         reasons.append(reason_of(problem))
     fixes = relationships["fixes"]
-    if entities["stripped"] or relationships["stripped"]:
+    if model_entities["stripped"] or relationships["stripped"]:
         fixes.append("extra_field_stripped")
-    final_entities = entities["entities"]
     final_relationships = relationships["relationships"]
     self_reference = {"resolved": 0, "dropped": 0, "loops": 0, "target": ""}
     if not problems:
@@ -525,7 +607,7 @@ def judge_answer(raw_text: Any, chunk: dict, vocabulary: Dict[str, Any]) -> Dict
             problems.append(problem)
             reasons.append(reason_of(problem))
     proposed = relationships["proposed"]
-    entity_only = bool(entities["entities"]) and proposed == 0
+    entity_only = bool(model_entities["entities"]) and proposed == 0
     return {"accepted": not problems, "empty": empty and not problems, "problems": problems,
             "reasons": reasons, "fixes": fixes, "malformed": False,
             "self_reference": self_reference,

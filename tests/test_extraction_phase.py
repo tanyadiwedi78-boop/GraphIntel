@@ -433,8 +433,7 @@ def test_the_schema_caps_entities_and_relationships():
     assert schema["properties"]["relationships"]["maxItems"] == 12
     assert schema["additionalProperties"] is False
     entity = schema["properties"]["entities"]["items"]
-    assert entity["required"] == ["canonical_id", "canonical_name", "aliases", "type",
-                                  "description"]
+    assert entity["required"] == ["canonical_name", "aliases", "type", "description"]
     assert "ORGANIZATION" in entity["properties"]["type"]["enum"]
     gemini = prompts.strict_schema(VOCABULARY, for_gemini=True)
     assert "additionalProperties" not in gemini
@@ -508,12 +507,14 @@ def test_an_answer_that_is_not_json_is_counted_not_raised():
     assert judged["malformed"] is True
 
 
-def test_a_canonical_id_that_is_not_the_slug_fails():
+def test_a_canonical_id_from_the_model_is_replaced_by_the_slug_of_its_name():
+    # v11: the model no longer writes an id, and one it does write is overwritten from the
+    # name, so a bad id can no longer reject a record.
     payload = json.loads(answer("chunk-1"))
     payload["entities"][0]["canonical_id"] = "Acme Corp"
     judged = answers.judge_answer(json.dumps(payload), chunk("chunk-1"), VOCABULARY)
-    assert judged["accepted"] is False
-    assert any("canonical_id" in problem for problem in judged["problems"])
+    assert judged["accepted"] is True
+    assert judged["entities"][0]["canonical_id"] == "acme_corp"
 
 
 def test_a_type_outside_the_vocabulary_fails():
@@ -572,13 +573,14 @@ def test_an_extra_field_is_stripped_and_counted():
     assert "extra_field_stripped" in judged["fixes"]
 
 
-def test_an_empty_answer_is_rejected_when_the_chunk_names_a_ticker():
-    # v9 makes the registrant mandatory, so a chunk with a ticker cannot come back empty.
+def test_an_empty_answer_comes_back_with_the_registrant_only():
+    # v11 injects the registrant, so a chunk with a ticker can no longer produce a record
+    # with nothing in it, and "empty" still records that the model itself said nothing.
     judged = answers.judge_answer('{"entities": [], "relationships": []}', chunk("chunk-1"),
                                   VOCABULARY)
-    assert judged["accepted"] is False
-    assert judged["empty"] is False
-    assert any("registrant" in problem for problem in judged["problems"])
+    assert judged["accepted"] is True
+    assert judged["empty"] is True
+    assert [entity["canonical_id"] for entity in judged["entities"]] == ["msft"]
 
 
 def test_an_empty_answer_is_accepted_as_empty_when_the_chunk_has_no_ticker():
@@ -586,6 +588,69 @@ def test_an_empty_answer_is_accepted_as_empty_when_the_chunk_has_no_ticker():
                                   chunk("chunk-1", ticker=""), VOCABULARY)
     assert judged["accepted"] is True
     assert judged["empty"] is True
+
+
+def test_an_answer_without_a_canonical_id_is_accepted_with_the_slug_of_its_name():
+    payload = json.dumps({"entities": [{"canonical_name": "Acme Corp", "aliases": [],
+                                        "type": "ORGANIZATION", "description": "One."}],
+                          "relationships": []})
+    judged = answers.judge_answer(payload, chunk("chunk-1"), VOCABULARY)
+    assert judged["accepted"] is True
+    assert judged["entities"][0]["canonical_id"] == "acme_corp"
+
+
+def test_the_registrant_is_injected_when_the_record_has_none():
+    payload = json.dumps({"entities": [{"canonical_name": "Acme Corp", "aliases": [],
+                                        "type": "ORGANIZATION", "description": "One."}],
+                          "relationships": []})
+    judged = answers.judge_answer(payload, chunk("chunk-1"), VOCABULARY)
+    ids = [entity["canonical_id"] for entity in judged["entities"]]
+    assert ids == ["acme_corp", "msft"]
+    registrant = judged["entities"][1]
+    assert registrant["canonical_name"] == "MSFT"
+    assert registrant["type"] == "ORGANIZATION"
+    assert registrant["description"] != ""
+
+
+def test_the_registrant_carries_the_self_reference_phrases_the_chunk_uses():
+    text = ("The Company depends on Acme Corp for supply. " + QUOTE
+            + " We expect the arrangement to continue.")
+    payload = json.dumps({"entities": [{"canonical_name": "Acme Corp", "aliases": [],
+                                        "type": "ORGANIZATION", "description": "One."}],
+                          "relationships": []})
+    judged = answers.judge_answer(payload, chunk("chunk-1", text=text), VOCABULARY)
+    registrant = [entity for entity in judged["entities"]
+                  if entity["canonical_id"] == "msft"][0]
+    assert registrant["aliases"] == ["The Company", "we"]
+
+
+def test_the_registrant_is_not_injected_twice_when_the_model_emitted_it():
+    payload = json.dumps({"entities": [{"canonical_name": "MSFT", "aliases": [],
+                                        "type": "ORGANIZATION", "description": "One."}],
+                          "relationships": []})
+    judged = answers.judge_answer(payload, chunk("chunk-1"), VOCABULARY)
+    ids = [entity["canonical_id"] for entity in judged["entities"]]
+    assert ids == ["msft"]
+
+
+def test_a_relationship_naming_the_ticker_passes_because_the_registrant_was_injected():
+    payload = json.dumps({
+        "entities": [{"canonical_name": "Widget Labs", "aliases": [],
+                      "type": "ORGANIZATION", "description": "A supplier."}],
+        "relationships": [{"source": "MSFT", "target": "Widget Labs", "type": "DEPENDS_ON",
+                           "evidence": QUOTE, "fiscal_year": 2026,
+                           "source_chunk_id": "chunk-1"}]})
+    judged = answers.judge_answer(payload, chunk("chunk-1"), VOCABULARY)
+    assert judged["accepted"] is True
+    assert judged["relationships"][0]["source"] == "msft"
+    assert judged["relationships"][0]["target"] == "widget_labs"
+
+
+def test_a_chunk_with_no_ticker_injects_nothing():
+    payload = json.dumps({"entities": [], "relationships": []})
+    judged = answers.judge_answer(payload, chunk("chunk-1", ticker=""), VOCABULARY)
+    assert judged["accepted"] is True
+    assert judged["entities"] == []
 
 
 def test_the_registrant_check_wants_the_ticker_entity():
@@ -1742,15 +1807,15 @@ def test_a_cache_entry_from_the_old_prompt_version_is_not_reused(tmp_path):
     assert "canonical-id-v5" in json.dumps({"key": new_key}) or new_key != old_key
 
 
-def test_the_prompt_version_is_v10_and_in_the_cache_key(tmp_path):
-    # v10 because the DEVELOPS meaning changed in the vocabulary, which is prompt text:
-    # an answer written under v9 must not be read back as if this prompt had produced it.
-    assert prompts.PROMPT_VERSION == "canonical-id-v10"
+def test_the_prompt_version_is_v11_and_in_the_cache_key(tmp_path):
+    # v11 because canonical_id left the output format, which is prompt text: an answer
+    # written under v10 must not be read back as if this prompt had produced it.
+    assert prompts.PROMPT_VERSION == "canonical-id-v11"
     assert run_step.PROMPT_VERSION == prompts.PROMPT_VERSION
     chunk_list = prepared_chunks(1)
     key = run_step.result_key(chunk_list[0], "gemini-model")
     expected = "extractionphase:result:" + result_cache.cache_key(
-        chunk_list[0]["text"], "canonical-id-v10", ["gemini-model"])
+        chunk_list[0]["text"], "canonical-id-v11", ["gemini-model"])
     assert key == expected
 
 
@@ -1784,7 +1849,7 @@ def test_the_pilot_yield_counts_the_probe_apart_from_the_extraction_calls():
     by_form = {"10-K": {"records": 2, "relationships": 3, "zero": 0},
                "8-K": {"records": 2, "relationships": 0, "zero": 2}}
     block = extract_step.pilot_yield_block(by_form, [provider_row()])
-    assert block["prompt_version"] == "canonical-id-v10"
+    assert block["prompt_version"] == "canonical-id-v11"
     assert block["records"] == 4
     assert block["relationships"] == 3
     assert block["per_record"] == 0.75
@@ -3306,7 +3371,7 @@ def test_a_failed_probe_records_the_status_finish_reason_and_body(tmp_path, caps
 
 def test_the_prompt_asks_for_the_relationships_the_chunk_states():
     system = prompts.system_prompt(VOCABULARY)
-    assert prompts.PROMPT_VERSION == "canonical-id-v10"
+    assert prompts.PROMPT_VERSION == "canonical-id-v11"
     assert "extract the relationships the chunk actually states between them" in system
     assert "Return an empty relationships list only when the chunk states none" in system
     # It asks for what the text states, and never trades a reward for a longer list.
@@ -3506,16 +3571,17 @@ def test_the_summary_says_when_the_token_window_held_requests_back(capsys):
     assert "2   (12.5 seconds held back by the tokens-a-minute budget)" in printed
 
 
-def test_the_prompt_shows_a_worked_example_whose_ids_are_copied():
+def test_the_prompt_shows_a_worked_example_whose_names_are_copied():
     # The pilot's four empty relationship lists came from a prompt that asked in a rule
     # and showed one invented example. The example is the change, so it is pinned here.
     system = prompts.system_prompt(VOCABULARY)
     assert "worked example" in system
-    assert '"source": "acme_corp", "target": "widget_engine"' in system
-    assert '"source": "acme_corp", "target": "northwind_llc"' in system
+    assert '"source": "Acme Corp", "target": "Widget Engine"' in system
+    assert '"source": "Acme Corp", "target": "Northwind LLC"' in system
     assert "Acme Corp designs and sells the Widget Engine." in system
     assert "The registrant is an entity in its own right" in system
     assert "example_org" not in system
+    assert "canonical_id" not in system
 
 
 # ------------------------------------------- a 503 that retries, and a half-written line
@@ -3563,21 +3629,25 @@ def test_a_half_written_cache_line_is_skipped(tmp_path):
     assert store.values == {"k1": "v1"}
 
 
-def test_the_prompt_says_exactly_how_to_slug_a_name_with_a_legal_suffix():
+def test_the_slug_rule_moved_into_the_code_and_still_keeps_the_legal_suffix():
     # Her v7 pilot lost a whole record to "entity 1 canonical_id is not the slug of its
-    # name": the definition said "the canonical name in snake_case" and the model read
-    # "canonical name" as the short name, writing apple for Apple Inc.
+    # name". v11 removes the rule from the prompt because the model no longer writes an
+    # id, and the guarantee moves to the function that now writes it.
     system = prompts.system_prompt(VOCABULARY)
-    assert "canonical_name exactly as written, lower cased" in system
-    assert "a name written \"Apple Inc.\" is apple_inc and never apple" in system
-    assert "and no underscore at either end" in system
-
-
-def test_the_prompt_slug_rule_matches_the_validator_for_a_punctuated_name():
-    system = prompts.system_prompt(VOCABULARY)
-    assert "\"AT&T Inc.\" is at_t_inc" in system
-    assert answers.slugify("AT&T Inc.") == "at_t_inc"
+    assert "canonical_id" not in system
     assert answers.slugify("Apple Inc.") == "apple_inc"
+    assert answers.slugify("AT&T Inc.") == "at_t_inc"
+    assert answers.slugify("  Northwind LLC  ") == "northwind_llc"
+
+
+def test_a_punctuated_name_lands_in_the_record_as_its_slug():
+    payload = json.dumps({"entities": [{"canonical_name": "AT&T Inc.", "aliases": [],
+                                        "type": "ORGANIZATION", "description": "One."}],
+                          "relationships": []})
+    judged = answers.judge_answer(payload, chunk("chunk-1"), VOCABULARY)
+    assert judged["accepted"] is True
+    ids = [entity["canonical_id"] for entity in judged["entities"]]
+    assert "at_t_inc" in ids
 
 
 def test_the_same_name_type_and_ticker_merges_without_asking_the_vectors():
