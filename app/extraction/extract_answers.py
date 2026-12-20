@@ -370,6 +370,61 @@ REGISTRANT_ALIASES = ("The Company", "the Company", "we", "our", "us", "the Regi
                       "the issuer")
 
 
+def flat_line(text: str) -> str:
+    """One line as it is compared: lower case, single spaces, no punctuation at the edges."""
+    return " ".join(str(text).lower().split()).strip(" .,:;\"'()[]-")
+
+
+def heading_only(name: str, text: str) -> bool:
+    """True when the name is written only as a line of its own, never inside a sentence."""
+    target = flat_line(name)
+    if not target:
+        return False
+    seen = False
+    for line in str(text).splitlines():
+        line_text = flat_line(line)
+        if target not in line_text:
+            continue
+        seen = True
+        rest = line_text.replace(target, "")
+        if any(char.isalnum() for char in rest):
+            return False
+    return seen
+
+
+def drop_heading_only_entities(entities: List[Dict[str, Any]],
+                               chunk: dict) -> Dict[str, Any]:
+    """The entities kept, and the ones dropped because the name is only a heading."""
+    text = str(chunk.get("text") or "")
+    kept: List[Dict[str, Any]] = []
+    dropped: List[Dict[str, Any]] = []
+    for entity in entities:
+        if heading_only(str(entity.get("canonical_name") or ""), text):
+            dropped.append(entity)
+            continue
+        kept.append(entity)
+    return {"entities": kept, "dropped": dropped}
+
+
+def drop_relationships_to(relationships: Any, dropped_ids: List[str]) -> Tuple[Any, int]:
+    """Relationships with an end on a dropped entity, and how many were dropped."""
+    if not isinstance(relationships, list) or not dropped_ids:
+        return relationships, 0
+    kept = []
+    dropped = 0
+    for row in relationships:
+        if not isinstance(row, dict):
+            kept.append(row)
+            continue
+        source = str(row.get("source") or "")
+        target = str(row.get("target") or "")
+        if source in dropped_ids or target in dropped_ids:
+            dropped = dropped + 1
+            continue
+        kept.append(row)
+    return kept, dropped
+
+
 def registrant_aliases(text: str) -> List[str]:
     """The self-reference phrases the chunk uses, once each, in a fixed order."""
     lowered = " " + " ".join(str(text).lower().split()) + " "
@@ -645,8 +700,12 @@ def judge_answer(raw_text: Any, chunk: dict, vocabulary: Dict[str, Any]) -> Dict
                 "entities": [], "relationships": [], "evidence_rejected": 0,
                 "relationships_proposed": 0, "entity_only": False}
     model_entities = check_entities(assign_canonical_ids(payload.get("entities")), vocabulary)
-    final_entities = settle_registrant(model_entities["entities"], chunk)
-    mapped = name_relationships_to_ids(payload.get("relationships"), final_entities)
+    headed = drop_heading_only_entities(model_entities["entities"], chunk)
+    final_entities = settle_registrant(headed["entities"], chunk)
+    mapping_entities = final_entities + headed["dropped"]
+    mapped = name_relationships_to_ids(payload.get("relationships"), mapping_entities)
+    dropped_ids = [str(entity.get("canonical_id") or "") for entity in headed["dropped"]]
+    mapped, heading_relationships = drop_relationships_to(mapped, dropped_ids)
     mapped, loops = drop_self_loops(mapped)
     relationships = check_relationships(mapped, final_entities, chunk, vocabulary)
     problems: List[str] = []
@@ -676,6 +735,8 @@ def judge_answer(raw_text: Any, chunk: dict, vocabulary: Dict[str, Any]) -> Dict
     entity_only = bool(model_entities["entities"]) and proposed == 0
     return {"accepted": not problems, "empty": empty and not problems, "problems": problems,
             "reasons": reasons, "fixes": fixes, "malformed": False,
+            "heading_entities_dropped": len(headed["dropped"]),
+            "heading_relationships_dropped": heading_relationships,
             "self_reference": self_reference,
             "entities": final_entities, "relationships": final_relationships,
             "evidence_rejected": relationships["evidence_rejected"],
@@ -904,6 +965,7 @@ def new_run(spec: Dict[str, Any]) -> Dict[str, Any]:
                 "generation_seconds": 0.0, "probe_requests": 0, "examples": {},
                 "minute_limits": 0, "minute_streak": 0, "daily_limits": 0,
                 "throttle_skips": 0, "evidence_rejected": 0, "entity_only": 0,
+                "heading_entities_dropped": 0, "heading_relationships_dropped": 0,
                 "cache_ignored": 0, "truncated_retried": 0, "truncated_failed": 0,
                 "server_errors": 0, "server_retries": 0, "probe_failures": 0,
                 "tail_requests": 0, "token_waits": 0, "token_wait_seconds": 0.0,

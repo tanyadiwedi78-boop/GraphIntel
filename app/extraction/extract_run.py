@@ -536,7 +536,8 @@ async def run_chunk(run: Dict[str, Any], client: Client, prepared: Dict[str, Any
                   "reasons": list(cached.get("reasons") or []),
                   "entities": list(cached.get("entities") or []),
                   "relationships": list(cached.get("relationships") or []),
-                  "evidence_rejected": 0,
+                  "evidence_rejected": 0, "heading_entities_dropped": 0,
+                  "heading_relationships_dropped": 0,
                   "entity_only": bool(cached.get("entities")) and not cached.get("relationships")}
         if judged.get("entity_only"):
             counters["entity_only"] = counters["entity_only"] + 1
@@ -608,6 +609,11 @@ async def run_chunk(run: Dict[str, Any], client: Client, prepared: Dict[str, Any
     judged = judge_answer(result.get("raw_text"), prepared["chunk"], settings["vocabulary"])
     counters["evidence_rejected"] = (counters["evidence_rejected"]
                                      + int(judged.get("evidence_rejected") or 0))
+    counters["heading_entities_dropped"] = (counters["heading_entities_dropped"]
+                                            + int(judged.get("heading_entities_dropped") or 0))
+    counters["heading_relationships_dropped"] = (
+        counters["heading_relationships_dropped"]
+        + int(judged.get("heading_relationships_dropped") or 0))
     if judged.get("entity_only"):
         counters["entity_only"] = counters["entity_only"] + 1
     if judged["malformed"]:
@@ -736,6 +742,8 @@ def provider_row(run: Dict[str, Any]) -> Dict[str, Any]:
             "skipped_checkpoint": counters["skipped_checkpoint"],
             "minute_limits": counters["minute_limits"],
             "evidence_rejected": counters["evidence_rejected"],
+            "heading_entities_dropped": counters["heading_entities_dropped"],
+            "heading_relationships_dropped": counters["heading_relationships_dropped"],
             "entity_only": counters["entity_only"],
             "failed_examples": dict(counters["failed_examples"]),
             "daily_limits": counters["daily_limits"],

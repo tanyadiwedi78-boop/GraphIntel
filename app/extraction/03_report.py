@@ -365,18 +365,26 @@ def record_paths() -> List[Path]:
 
 
 def zero_relationship_rows(providers: List[Dict[str, Any]]) -> Dict[str, int]:
-    """The two reasons a run can end with no relationships, counted apart."""
+    """The reasons a run can end with fewer relationships, counted apart."""
     entity_only = 0
     evidence = 0
+    heading_entities = 0
+    heading_relationships = 0
     for provider in providers:
         entity_only = entity_only + int(provider.get("entity_only") or 0)
         evidence = evidence + int(provider.get("evidence_rejected") or 0)
+        heading_entities = (heading_entities
+                            + int(provider.get("heading_entities_dropped") or 0))
+        heading_relationships = (heading_relationships
+                                 + int(provider.get("heading_relationships_dropped") or 0))
     retried = 0
     failed = 0
     for provider in providers:
         retried = retried + int(provider.get("truncated_retried") or 0)
         failed = failed + int(provider.get("truncated_failed") or 0)
     return {"entity_only": entity_only, "evidence_rejected": evidence,
+            "heading_entities_dropped": heading_entities,
+            "heading_relationships_dropped": heading_relationships,
             "truncated_retried": retried, "truncated_failed": failed}
 
 
@@ -728,6 +736,10 @@ def markdown_report(report: Dict[str, Any]) -> str:
                      + str(zeroes["entity_only"]) + " |")
         lines.append("| relationships rejected for evidence not in the chunk | "
                      + str(zeroes["evidence_rejected"]) + " |")
+        lines.append("| entities dropped because the name is only a heading | "
+                     + str(zeroes["heading_entities_dropped"]) + " |")
+        lines.append("| relationships dropped with those entities | "
+                     + str(zeroes["heading_relationships_dropped"]) + " |")
         lines.append("| truncated, retried at a higher cap | "
                      + str(zeroes["truncated_retried"]) + " |")
         lines.append("| still truncated after the retry | "
@@ -939,6 +951,10 @@ def print_report(report: Dict[str, Any], show: int) -> None:
         print("  " + "entities but no relationships".ljust(40) + str(zeroes["entity_only"]))
         print("  " + "relationships rejected for evidence".ljust(40)
               + str(zeroes["evidence_rejected"]))
+        print("  " + "entities dropped as a heading".ljust(40)
+              + str(zeroes["heading_entities_dropped"]))
+        print("  " + "relationships dropped with them".ljust(40)
+              + str(zeroes["heading_relationships_dropped"]))
         print("  " + "truncated, retried at a higher cap".ljust(40)
               + str(zeroes["truncated_retried"]))
     limits = report.get("rate_limits") or []

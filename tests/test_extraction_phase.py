@@ -689,6 +689,84 @@ def test_a_registrant_carrying_the_ticker_as_an_alias_is_not_injected_again():
     assert judged["entities"][0]["canonical_name"] == "Apple Inc."
 
 
+def heading_payload(entities: list, relationships: list) -> str:
+    """An answer with the given entities and relationships, in her shape."""
+    return json.dumps({"entities": entities, "relationships": relationships})
+
+
+def risk_entity(name: str = "Macroeconomic and Industry Risks") -> dict:
+    """The risk heading the model turns into an entity."""
+    return {"canonical_name": name, "aliases": [], "type": "RISK",
+            "description": "A risk class."}
+
+
+def test_an_entity_that_is_only_a_heading_is_dropped_with_its_edge():
+    text = ("Macroeconomic and Industry Risks\n\n"
+            "The risks and uncertainties described below are not exhaustive. " + QUOTE)
+    payload = heading_payload(
+        [risk_entity()],
+        [{"source": "MSFT", "target": "Macroeconomic and Industry Risks", "type": "FACES",
+          "evidence": QUOTE, "fiscal_year": 2026, "source_chunk_id": "chunk-1"}])
+    judged = answers.judge_answer(payload, chunk("chunk-1", text=text), VOCABULARY)
+    assert judged["accepted"] is True
+    assert judged["heading_entities_dropped"] == 1
+    assert judged["heading_relationships_dropped"] == 1
+    ids = [entity["canonical_id"] for entity in judged["entities"]]
+    assert ids == ["msft"]
+    assert judged["relationships"] == []
+
+
+def test_the_same_words_inside_a_sentence_are_kept():
+    text = ("The Company faces macroeconomic and industry risks that could reduce demand. "
+            + QUOTE)
+    judged = answers.judge_answer(heading_payload([risk_entity()], []),
+                                  chunk("chunk-1", text=text), VOCABULARY)
+    assert judged["heading_entities_dropped"] == 0
+    ids = [entity["canonical_id"] for entity in judged["entities"]]
+    assert "macroeconomic_and_industry_risks" in ids
+
+
+def test_a_named_entity_inside_a_sentence_is_kept_with_its_edge():
+    text = ("The Company offers programs through Apple University on leadership. " + QUOTE)
+    payload = heading_payload(
+        [{"canonical_name": "Apple University", "aliases": [], "type": "ORGANIZATION",
+          "description": "A training body."}],
+        [{"source": "MSFT", "target": "Apple University", "type": "MENTIONS",
+          "evidence": "The Company offers programs through Apple University on leadership.",
+          "fiscal_year": 2026, "source_chunk_id": "chunk-1"}])
+    judged = answers.judge_answer(payload, chunk("chunk-1", text=text), VOCABULARY)
+    assert judged["accepted"] is True
+    assert judged["heading_entities_dropped"] == 0
+    assert judged["relationships"][0]["target"] == "apple_university"
+
+
+def test_a_name_that_is_a_heading_and_also_inline_is_kept():
+    text = ("Macroeconomic and Industry Risks\n\n"
+            "The Company faces macroeconomic and industry risks in every market. " + QUOTE)
+    judged = answers.judge_answer(heading_payload([risk_entity()], []),
+                                  chunk("chunk-1", text=text), VOCABULARY)
+    assert judged["heading_entities_dropped"] == 0
+    ids = [entity["canonical_id"] for entity in judged["entities"]]
+    assert "macroeconomic_and_industry_risks" in ids
+
+
+def test_the_report_prints_the_heading_drop_counter(capsys):
+    row = provider_row()
+    row["heading_entities_dropped"] = 2
+    row["heading_relationships_dropped"] = 3
+    report = report_step.build_report(report_state([row]))
+    report["zero_relationship"] = report_step.zero_relationship_rows([row])
+    assert report["zero_relationship"]["heading_entities_dropped"] == 2
+    assert report["zero_relationship"]["heading_relationships_dropped"] == 3
+    report_step.print_report(report, 0)
+    printed = capsys.readouterr().out
+    assert "entities dropped as a heading" in printed
+    assert "relationships dropped with them" in printed
+    markdown = report_step.markdown_report(report)
+    assert "| entities dropped because the name is only a heading | 2 |" in markdown
+    assert "| relationships dropped with those entities | 3 |" in markdown
+
+
 def test_a_relationship_naming_the_ticker_passes_because_the_registrant_was_injected():
     payload = json.dumps({
         "entities": [{"canonical_name": "Widget Labs", "aliases": [],
@@ -1875,15 +1953,15 @@ def test_a_cache_entry_from_the_old_prompt_version_is_not_reused(tmp_path):
     assert "canonical-id-v5" in json.dumps({"key": new_key}) or new_key != old_key
 
 
-def test_the_prompt_version_is_v14_and_in_the_cache_key(tmp_path):
-    # v14 because rule 8 gained the MENTIONS fallback, which is prompt text: an answer
-    # written under v13 must not be read back as if this prompt had produced it.
-    assert prompts.PROMPT_VERSION == "canonical-id-v14"
+def test_the_prompt_version_is_v15_and_in_the_cache_key(tmp_path):
+    # v15 because the heading rule changed the judged record the cache stores, and a stored
+    # record written before it must not be read back as if it were current.
+    assert prompts.PROMPT_VERSION == "canonical-id-v15"
     assert run_step.PROMPT_VERSION == prompts.PROMPT_VERSION
     chunk_list = prepared_chunks(1)
     key = run_step.result_key(chunk_list[0], "gemini-model")
     expected = "extractionphase:result:" + result_cache.cache_key(
-        chunk_list[0]["text"], "canonical-id-v14", ["gemini-model"])
+        chunk_list[0]["text"], "canonical-id-v15", ["gemini-model"])
     assert key == expected
 
 
@@ -1979,7 +2057,7 @@ def test_the_pilot_yield_counts_the_probe_apart_from_the_extraction_calls():
     by_form = {"10-K": {"records": 2, "relationships": 3, "zero": 0},
                "8-K": {"records": 2, "relationships": 0, "zero": 2}}
     block = extract_step.pilot_yield_block(by_form, [provider_row()])
-    assert block["prompt_version"] == "canonical-id-v14"
+    assert block["prompt_version"] == "canonical-id-v15"
     assert block["records"] == 4
     assert block["relationships"] == 3
     assert block["per_record"] == 0.75
@@ -3501,7 +3579,7 @@ def test_a_failed_probe_records_the_status_finish_reason_and_body(tmp_path, caps
 
 def test_the_prompt_asks_for_the_relationships_the_chunk_states():
     system = prompts.system_prompt(VOCABULARY)
-    assert prompts.PROMPT_VERSION == "canonical-id-v14"
+    assert prompts.PROMPT_VERSION == "canonical-id-v15"
     assert "extract the relationships the chunk actually states between them" in system
     assert "Return an empty relationships list only when the chunk states none" in system
     # It asks for what the text states, and never trades a reward for a longer list.
