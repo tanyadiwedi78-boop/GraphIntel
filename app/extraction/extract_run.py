@@ -780,7 +780,7 @@ def latency_percentile(values: List[float], percent: int) -> Optional[float]:
 
 
 def build_user_message(prepared: Dict[str, Any]) -> str:
-    """The chunk id and the chunk text, which is all the user message carries."""
+    """The chunk id, the registrant's ticker and the chunk text: all the message carries."""
     return user_message(prepared["chunk"], prepared["text"])
 
 
