@@ -1662,14 +1662,26 @@ def test_the_report_states_the_person_limitation():
     assert "no PERSON type" in markdown
 
 
-def test_the_prompt_carries_the_self_reference_rule_as_number_seven():
+def test_the_prompt_carries_the_registrant_rule_as_number_seven():
+    # The rule changed with v9: the registrant is required in every record and is named by
+    # the ticker when the chunk states no legal name, which is the string the resolver in
+    # extract_answers.py expects to rename.
     system = prompts.system_prompt(VOCABULARY)
     assert "RULES:" in system
     for number in range(1, 8):
         assert "\n" + str(number) + ". " in system
-    assert "7. When the filing refers to itself" in system
+    assert "7. The registrant is an entity in every record." in system
+    assert "ticker on the first line" in system
     assert "the Registrant" in system
-    assert "never emit a self-reference phrase" in system
+    assert "never use a self-reference phrase as the name of anything else" in system
+
+
+def test_the_user_message_carries_the_registrant_ticker():
+    chunk = {"chunk_id": "c1", "ticker": "MSFT"}
+    message = prompts.user_message(chunk, "Some text.")
+    assert message.startswith("chunk_id: c1\n")
+    assert "registrant_ticker: MSFT" in message
+    assert message.endswith("\n\nSome text.")
 
 
 def test_the_normalisation_still_resolves_when_the_model_ignores_the_prompt(tmp_path):
@@ -1704,15 +1716,15 @@ def test_a_cache_entry_from_the_old_prompt_version_is_not_reused(tmp_path):
     assert "canonical-id-v5" in json.dumps({"key": new_key}) or new_key != old_key
 
 
-def test_the_prompt_version_is_v8_and_in_the_cache_key(tmp_path):
-    # v8 because the canonical_id definition changed: an answer written under v7 must not
-    # be read back as if this prompt had produced it.
-    assert prompts.PROMPT_VERSION == "canonical-id-v8"
+def test_the_prompt_version_is_v9_and_in_the_cache_key(tmp_path):
+    # v9 because the registrant rule changed and the user message carries the ticker:
+    # an answer written under v8 must not be read back as if this prompt had produced it.
+    assert prompts.PROMPT_VERSION == "canonical-id-v9"
     assert run_step.PROMPT_VERSION == prompts.PROMPT_VERSION
     chunk_list = prepared_chunks(1)
     key = run_step.result_key(chunk_list[0], "gemini-model")
     expected = "extractionphase:result:" + result_cache.cache_key(
-        chunk_list[0]["text"], "canonical-id-v8", ["gemini-model"])
+        chunk_list[0]["text"], "canonical-id-v9", ["gemini-model"])
     assert key == expected
 
 
@@ -1746,7 +1758,7 @@ def test_the_pilot_yield_counts_the_probe_apart_from_the_extraction_calls():
     by_form = {"10-K": {"records": 2, "relationships": 3, "zero": 0},
                "8-K": {"records": 2, "relationships": 0, "zero": 2}}
     block = extract_step.pilot_yield_block(by_form, [provider_row()])
-    assert block["prompt_version"] == "canonical-id-v8"
+    assert block["prompt_version"] == "canonical-id-v9"
     assert block["records"] == 4
     assert block["relationships"] == 3
     assert block["per_record"] == 0.75
@@ -3265,7 +3277,7 @@ def test_a_failed_probe_records_the_status_finish_reason_and_body(tmp_path, caps
 
 def test_the_prompt_asks_for_the_relationships_the_chunk_states():
     system = prompts.system_prompt(VOCABULARY)
-    assert prompts.PROMPT_VERSION == "canonical-id-v8"
+    assert prompts.PROMPT_VERSION == "canonical-id-v9"
     assert "extract the relationships the chunk actually states between them" in system
     assert "Return an empty relationships list only when the chunk states none" in system
     # It asks for what the text states, and never trades a reward for a longer list.

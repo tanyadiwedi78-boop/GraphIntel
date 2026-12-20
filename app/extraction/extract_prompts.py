@@ -21,7 +21,7 @@ VOCABULARY_PATH = Path(__file__).resolve().parent / "vocabulary.json"
 
 # Bumped whenever the prompt text changes. It is part of the cache key, so an
 # answer produced by an older prompt can never be read back as if it were current.
-PROMPT_VERSION = "canonical-id-v8"
+PROMPT_VERSION = "canonical-id-v9"
 
 MAX_ENTITIES = 8
 MAX_RELATIONSHIPS = 12
@@ -105,8 +105,8 @@ RULES:
 3. Every relationship's source and target must be entities in the same record.
 4. Every evidence string must appear character for character in the chunk.
 5. No confidence field, no scores, no metadata block, no commentary outside the JSON.
-6. If the chunk states no entity, return {"entities": [], "relationships": []}.
-7. When the filing refers to itself as "The Company", "we", "our", "us", "the Registrant" or "the issuer", that means the registrant, not a separate entity. Use the registrant's actual legal name as the entity, and never emit a self-reference phrase as an entity name or a canonical name.
+6. If the chunk states no entity other than the registrant, return the registrant on its own and an empty relationships list.
+7. The registrant is an entity in every record. When the chunk states the registrant's legal name, use that name; otherwise name it with the ticker on the first line of the user message. Put the chunk's "The Company", "we", "our", "us", "the Registrant" and "the issuer" in its aliases, and never use a self-reference phrase as the name of anything else.
 8. When two or more entities appear in the chunk, extract the relationships the chunk actually states between them. Return an empty relationships list only when the chunk states none. Never invent a relationship the text does not state, and never pad the list to look complete.
 
 """ + type_lines(vocabulary) + """
@@ -139,8 +139,10 @@ either correct it to the right id or add the missing entity."""
 
 
 def user_message(chunk: Dict[str, Any], text: str) -> str:
-    """The chunk id and the chunk text: the only per-chunk content in the request."""
-    return "chunk_id: " + str(chunk.get("chunk_id") or "") + "\n\n" + text
+    """The chunk id, the registrant's ticker and the chunk text: the per-chunk content."""
+    return ("chunk_id: " + str(chunk.get("chunk_id") or "") + "\n"
+            + "registrant_ticker: " + str(chunk.get("ticker") or "") + "\n\n"
+            + text)
 
 
 def entity_schema(vocabulary: Dict[str, Any]) -> Dict[str, Any]:
