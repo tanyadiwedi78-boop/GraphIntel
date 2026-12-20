@@ -21,7 +21,7 @@ VOCABULARY_PATH = Path(__file__).resolve().parent / "vocabulary.json"
 
 # Bumped whenever the prompt text changes. It is part of the cache key, so an
 # answer produced by an older prompt can never be read back as if it were current.
-PROMPT_VERSION = "canonical-id-v12"
+PROMPT_VERSION = "canonical-id-v14"
 
 MAX_ENTITIES = 8
 MAX_RELATIONSHIPS = 12
@@ -103,7 +103,7 @@ RULES:
 5. No confidence field, no scores, no metadata block, no commentary outside the JSON.
 6. If the chunk states no entity other than the registrant, return the registrant on its own and an empty relationships list.
 7. The registrant is an entity in every record. When the chunk states the registrant's legal name, use that name; otherwise name it with the ticker on the first line of the user message. Put the chunk's "The Company", "we", "our", "us", "the Registrant" and "the issuer" in its aliases, and never use a self-reference phrase as the name of anything else.
-8. When two or more entities appear in the chunk, extract the relationships the chunk actually states between them. Return an empty relationships list only when the chunk states none. Never invent a relationship the text does not state, and never pad the list to look complete.
+8. When two or more entities appear in the chunk, extract the relationships the chunk actually states between them. Return an empty relationships list only when the chunk states none. Never invent a relationship the text does not state, and never pad the list to look complete. When the sentence states no relationship of a listed type, the answer is MENTIONS, and a wrong specific type is worse than MENTIONS.
 
 """ + type_lines(vocabulary) + """
 

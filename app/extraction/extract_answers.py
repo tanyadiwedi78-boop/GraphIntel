@@ -314,6 +314,10 @@ def resolve_self_references(entities: List[Dict[str, Any]],
     for entity in entities:
         known.add(entity["canonical_id"])
     for entity in entities:
+        if target_id and entity["canonical_id"] == target_id:
+            # The registrant already carries the ticker's id, and its own name is kept.
+            kept.append(entity)
+            continue
         if not is_self_reference(entity["canonical_name"]) or entity["type"] != "ORGANIZATION":
             kept.append(entity)
             continue
@@ -411,25 +415,68 @@ def is_the_registrant(entity: Dict[str, Any], ticker: str, ticker_id: str) -> bo
         text = str(alias).strip().lower()
         if lowered_ticker and text == lowered_ticker:
             return True
-        if is_self_reference(text):
+        if is_self_reference(text) and str(entity.get("type") or "") == "ORGANIZATION":
             return True
+    if str(entity.get("type") or "") != "ORGANIZATION":
+        return False
     return is_self_reference(canonical_name)
 
 
-def inject_registrant(entities: List[Dict[str, Any]], chunk: dict) -> List[Dict[str, Any]]:
-    """Add the registrant when the record has none, built from the chunk and not a model."""
+def normalise_registrant(entity: Dict[str, Any], ticker: str,
+                         ticker_id: str) -> Dict[str, Any]:
+    """The registrant under the ticker's id, with the name it came with and the ticker as an alias."""
+    normalised = dict(entity)
+    normalised["canonical_id"] = ticker_id
+    aliases = [str(alias) for alias in entity.get("aliases") or []]
+    name = str(entity.get("canonical_name") or "").strip()
+    if ticker and ticker not in aliases and ticker.lower() != name.lower():
+        aliases.append(ticker)
+    normalised["aliases"] = aliases
+    return normalised
+
+
+def drop_self_loops(relationships: Any) -> Tuple[Any, int]:
+    """Relationships whose two ends are the same entity, and how many were dropped."""
+    if not isinstance(relationships, list):
+        return relationships, 0
+    kept = []
+    loops = 0
+    for row in relationships:
+        if isinstance(row, dict) and str(row.get("source") or "") == str(row.get("target") or ""):
+            loops = loops + 1
+            continue
+        kept.append(row)
+    return kept, loops
+
+
+def settle_registrant(entities: List[Dict[str, Any]], chunk: dict) -> List[Dict[str, Any]]:
+    """Leave the record with one registrant, and give it the ticker's id whatever it was called."""
     ticker = str(chunk.get("ticker") or "").strip()
     ticker_id = slugify(ticker)
     if not ticker_id:
         return entities
+    settled: List[Dict[str, Any]] = []
+    registrant = None
     for entity in entities:
-        if is_the_registrant(entity, ticker, ticker_id):
-            return entities
-    injected = {"canonical_id": ticker_id, "canonical_name": ticker,
-                "aliases": registrant_aliases(str(chunk.get("text") or "")),
-                "type": "ORGANIZATION",
-                "description": "The registrant of this filing."}
-    return list(entities) + [injected]
+        if not is_the_registrant(entity, ticker, ticker_id):
+            settled.append(entity)
+            continue
+        if registrant is None:
+            registrant = normalise_registrant(entity, ticker, ticker_id)
+            settled.append(registrant)
+            continue
+        for alias in entity.get("aliases") or []:
+            if str(alias) not in registrant["aliases"]:
+                registrant["aliases"].append(str(alias))
+        name = str(entity.get("canonical_name") or "")
+        if name and name not in registrant["aliases"]:
+            registrant["aliases"].append(name)
+    if registrant is None:
+        settled.append({"canonical_id": ticker_id, "canonical_name": ticker,
+                        "aliases": registrant_aliases(str(chunk.get("text") or "")),
+                        "type": "ORGANIZATION",
+                        "description": "The registrant of this filing."})
+    return settled
 
 
 def name_relationships_to_ids(relationships: Any, entities: List[Dict[str, Any]]) -> Any:
@@ -598,8 +645,9 @@ def judge_answer(raw_text: Any, chunk: dict, vocabulary: Dict[str, Any]) -> Dict
                 "entities": [], "relationships": [], "evidence_rejected": 0,
                 "relationships_proposed": 0, "entity_only": False}
     model_entities = check_entities(assign_canonical_ids(payload.get("entities")), vocabulary)
-    final_entities = inject_registrant(model_entities["entities"], chunk)
+    final_entities = settle_registrant(model_entities["entities"], chunk)
     mapped = name_relationships_to_ids(payload.get("relationships"), final_entities)
+    mapped, loops = drop_self_loops(mapped)
     relationships = check_relationships(mapped, final_entities, chunk, vocabulary)
     problems: List[str] = []
     for problem in model_entities["problems"]:
@@ -623,6 +671,7 @@ def judge_answer(raw_text: Any, chunk: dict, vocabulary: Dict[str, Any]) -> Dict
         for problem in check_registrant(final_entities, chunk):
             problems.append(problem)
             reasons.append(reason_of(problem))
+    self_reference["loops"] = self_reference["loops"] + loops
     proposed = relationships["proposed"]
     entity_only = bool(model_entities["entities"]) and proposed == 0
     return {"accepted": not problems, "empty": empty and not problems, "problems": problems,
