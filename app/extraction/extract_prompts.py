@@ -21,7 +21,7 @@ VOCABULARY_PATH = Path(__file__).resolve().parent / "vocabulary.json"
 
 # Bumped whenever the prompt text changes. It is part of the cache key, so an
 # answer produced by an older prompt can never be read back as if it were current.
-PROMPT_VERSION = "canonical-id-v9"
+PROMPT_VERSION = "canonical-id-v10"
 
 MAX_ENTITIES = 8
 MAX_RELATIONSHIPS = 12

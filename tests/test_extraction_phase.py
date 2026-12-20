@@ -1742,15 +1742,15 @@ def test_a_cache_entry_from_the_old_prompt_version_is_not_reused(tmp_path):
     assert "canonical-id-v5" in json.dumps({"key": new_key}) or new_key != old_key
 
 
-def test_the_prompt_version_is_v9_and_in_the_cache_key(tmp_path):
-    # v9 because the registrant rule changed and the user message carries the ticker:
-    # an answer written under v8 must not be read back as if this prompt had produced it.
-    assert prompts.PROMPT_VERSION == "canonical-id-v9"
+def test_the_prompt_version_is_v10_and_in_the_cache_key(tmp_path):
+    # v10 because the DEVELOPS meaning changed in the vocabulary, which is prompt text:
+    # an answer written under v9 must not be read back as if this prompt had produced it.
+    assert prompts.PROMPT_VERSION == "canonical-id-v10"
     assert run_step.PROMPT_VERSION == prompts.PROMPT_VERSION
     chunk_list = prepared_chunks(1)
     key = run_step.result_key(chunk_list[0], "gemini-model")
     expected = "extractionphase:result:" + result_cache.cache_key(
-        chunk_list[0]["text"], "canonical-id-v9", ["gemini-model"])
+        chunk_list[0]["text"], "canonical-id-v10", ["gemini-model"])
     assert key == expected
 
 
@@ -1784,7 +1784,7 @@ def test_the_pilot_yield_counts_the_probe_apart_from_the_extraction_calls():
     by_form = {"10-K": {"records": 2, "relationships": 3, "zero": 0},
                "8-K": {"records": 2, "relationships": 0, "zero": 2}}
     block = extract_step.pilot_yield_block(by_form, [provider_row()])
-    assert block["prompt_version"] == "canonical-id-v9"
+    assert block["prompt_version"] == "canonical-id-v10"
     assert block["records"] == 4
     assert block["relationships"] == 3
     assert block["per_record"] == 0.75
@@ -3306,7 +3306,7 @@ def test_a_failed_probe_records_the_status_finish_reason_and_body(tmp_path, caps
 
 def test_the_prompt_asks_for_the_relationships_the_chunk_states():
     system = prompts.system_prompt(VOCABULARY)
-    assert prompts.PROMPT_VERSION == "canonical-id-v9"
+    assert prompts.PROMPT_VERSION == "canonical-id-v10"
     assert "extract the relationships the chunk actually states between them" in system
     assert "Return an empty relationships list only when the chunk states none" in system
     # It asks for what the text states, and never trades a reward for a longer list.
