@@ -362,6 +362,17 @@ def resolve_self_references(entities: List[Dict[str, Any]],
             "dropped": dropped, "loops": loops, "target": target_id}
 
 
+def check_registrant(entities: List[Dict[str, Any]], chunk: dict) -> List[str]:
+    """Problems with the registrant entity, which every record must carry."""
+    ticker_id = slugify(str(chunk.get("ticker") or ""))
+    if not ticker_id:
+        return []
+    for entity in entities:
+        if entity["canonical_id"] == ticker_id:
+            return []
+    return ["no registrant entity for the ticker " + str(chunk.get("ticker") or "")]
+
+
 def check_entities(entities: Any, vocabulary: Dict[str, Any]) -> Dict[str, Any]:
     """Validate the entity list, returning the cleaned list and every problem found."""
     problems: List[str] = []
@@ -510,6 +521,9 @@ def judge_answer(raw_text: Any, chunk: dict, vocabulary: Dict[str, Any]) -> Dict
                                                  str(chunk.get("ticker") or ""))
         final_entities = self_reference["entities"]
         final_relationships = self_reference["relationships"]
+        for problem in check_registrant(final_entities, chunk):
+            problems.append(problem)
+            reasons.append(reason_of(problem))
     proposed = relationships["proposed"]
     entity_only = bool(entities["entities"]) and proposed == 0
     return {"accepted": not problems, "empty": empty and not problems, "problems": problems,

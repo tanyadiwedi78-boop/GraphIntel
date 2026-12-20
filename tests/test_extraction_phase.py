@@ -72,7 +72,9 @@ def answer(chunk_id: str, quote: str = QUOTE) -> str:
             {"canonical_id": "acme_corp", "canonical_name": "Acme Corp", "aliases": [],
              "type": "ORGANIZATION", "description": "A company in the chunk."},
             {"canonical_id": "widget_labs", "canonical_name": "Widget Labs",
-             "aliases": ["Widget"], "type": "ORGANIZATION", "description": "A supplier."}],
+             "aliases": ["Widget"], "type": "ORGANIZATION", "description": "A supplier."},
+            {"canonical_id": "msft", "canonical_name": "MSFT", "aliases": ["The Company"],
+             "type": "ORGANIZATION", "description": "The registrant."}],
         "relationships": [
             {"source": "acme_corp", "target": "widget_labs", "type": "DEPENDS_ON",
              "evidence": quote, "fiscal_year": 2026, "source_chunk_id": chunk_id}]})
@@ -570,11 +572,35 @@ def test_an_extra_field_is_stripped_and_counted():
     assert "extra_field_stripped" in judged["fixes"]
 
 
-def test_an_empty_but_valid_answer_is_accepted_as_empty():
+def test_an_empty_answer_is_rejected_when_the_chunk_names_a_ticker():
+    # v9 makes the registrant mandatory, so a chunk with a ticker cannot come back empty.
     judged = answers.judge_answer('{"entities": [], "relationships": []}', chunk("chunk-1"),
                                   VOCABULARY)
+    assert judged["accepted"] is False
+    assert judged["empty"] is False
+    assert any("registrant" in problem for problem in judged["problems"])
+
+
+def test_an_empty_answer_is_accepted_as_empty_when_the_chunk_has_no_ticker():
+    judged = answers.judge_answer('{"entities": [], "relationships": []}',
+                                  chunk("chunk-1", ticker=""), VOCABULARY)
     assert judged["accepted"] is True
     assert judged["empty"] is True
+
+
+def test_the_registrant_check_wants_the_ticker_entity():
+    entities = [org("acme_corp", "Acme Corp")]
+    assert answers.check_registrant(entities, chunk("chunk-1")) == [
+        "no registrant entity for the ticker MSFT"]
+    assert answers.check_registrant(entities + [org("msft", "MSFT")], chunk("chunk-1")) == []
+    assert answers.check_registrant(entities, chunk("chunk-1", ticker="")) == []
+
+
+def test_a_self_reference_entity_satisfies_the_registrant_check():
+    payload = self_reference_answer([org("the_company", "The Company")], [])
+    judged = answers.judge_answer(payload, chunk("chunk-1"), VOCABULARY)
+    assert judged["accepted"] is True
+    assert [entity["canonical_id"] for entity in judged["entities"]] == ["msft"]
 
 
 # ---------------------------------------------------------------- running
@@ -2973,7 +2999,10 @@ def test_a_tidied_quote_now_keeps_the_record_and_the_count_says_so(tmp_path):
 def test_an_answer_with_entities_and_no_relationships_is_counted_apart(tmp_path):
     FakeClient.reset({"gemini": [result(json.dumps({
         "entities": [{"canonical_id": "acme_corp", "canonical_name": "Acme Corp",
-                      "aliases": [], "type": "ORGANIZATION", "description": "A company."}],
+                      "aliases": [], "type": "ORGANIZATION", "description": "A company."},
+                     {"canonical_id": "msft", "canonical_name": "MSFT",
+                      "aliases": ["The Company"], "type": "ORGANIZATION",
+                      "description": "The registrant."}],
         "relationships": []}))]})
     runs, trace = run_once(tmp_path, prepared_chunks(1), [spec(concurrency=1)])
     run = runs[0]
