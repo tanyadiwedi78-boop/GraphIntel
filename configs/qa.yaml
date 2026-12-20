@@ -1,0 +1,26 @@
+# Settings for the question-answer path: steps 09, 10 and 11.
+#
+# Nothing here is guessed. The embedding model id and the two task types were read from
+# https://ai.google.dev/gemini-api/docs/embeddings on 2026-12-19, and the price and the
+# free-tier status from https://ai.google.dev/gemini-api/docs/pricing on the same day:
+# gemini-embedding-001 text input is "Free of charge" on the free tier.
+#
+# Why gemini-embedding-001 and not the newer gemini-embedding-2: 001 takes a taskType of
+# RETRIEVAL_DOCUMENT for the chunks and RETRIEVAL_QUERY for the question, which is the
+# documented way to compare a question against passages. Embedding 2 has no taskType and
+# expects the task written into the text instead, which is one more thing to get exactly
+# right. The two models' vectors cannot be compared with each other, so changing this
+# value means running step 09 again from scratch.
+
+embedding_model: gemini-embedding-001
+document_task: RETRIEVAL_DOCUMENT
+query_task: RETRIEVAL_QUERY
+
+# How many chunks a question retrieves, and what goes to the answer model.
+top_k: 5
+temperature: 0.0
+max_output_tokens: 700
+
+# One retry loop for the embedding calls: how many attempts, and how long to wait.
+attempts: 3
+retry_seconds: 5.0
