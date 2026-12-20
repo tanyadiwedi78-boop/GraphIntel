@@ -633,6 +633,38 @@ def test_the_registrant_is_not_injected_twice_when_the_model_emitted_it():
     assert ids == ["msft"]
 
 
+def test_a_registrant_named_with_its_legal_name_is_not_injected_again():
+    payload = json.dumps({"entities": [{"canonical_name": "Apple Inc.",
+                                        "aliases": ["The Company"],
+                                        "type": "ORGANIZATION",
+                                        "description": "The registrant."}],
+                          "relationships": []})
+    judged = answers.judge_answer(payload, chunk("chunk-1", ticker="AAPL"), VOCABULARY)
+    assert judged["accepted"] is True
+    assert [entity["canonical_id"] for entity in judged["entities"]] == ["apple_inc"]
+
+
+def test_a_registrant_named_by_the_ticker_is_not_injected_again():
+    payload = json.dumps({"entities": [{"canonical_name": "AAPL", "aliases": [],
+                                        "type": "ORGANIZATION",
+                                        "description": "The registrant."}],
+                          "relationships": []})
+    judged = answers.judge_answer(payload, chunk("chunk-1", ticker="AAPL"), VOCABULARY)
+    assert judged["accepted"] is True
+    assert [entity["canonical_id"] for entity in judged["entities"]] == ["aapl"]
+
+
+def test_a_registrant_carrying_the_ticker_as_an_alias_is_not_injected_again():
+    payload = json.dumps({"entities": [{"canonical_name": "Apple Inc.",
+                                        "aliases": ["AAPL"],
+                                        "type": "ORGANIZATION",
+                                        "description": "The registrant."}],
+                          "relationships": []})
+    judged = answers.judge_answer(payload, chunk("chunk-1", ticker="AAPL"), VOCABULARY)
+    assert judged["accepted"] is True
+    assert [entity["canonical_id"] for entity in judged["entities"]] == ["apple_inc"]
+
+
 def test_a_relationship_naming_the_ticker_passes_because_the_registrant_was_injected():
     payload = json.dumps({
         "entities": [{"canonical_name": "Widget Labs", "aliases": [],
@@ -1821,15 +1853,15 @@ def test_a_cache_entry_from_the_old_prompt_version_is_not_reused(tmp_path):
     assert "canonical-id-v5" in json.dumps({"key": new_key}) or new_key != old_key
 
 
-def test_the_prompt_version_is_v11_and_in_the_cache_key(tmp_path):
-    # v11 because canonical_id left the output format, which is prompt text: an answer
-    # written under v10 must not be read back as if this prompt had produced it.
-    assert prompts.PROMPT_VERSION == "canonical-id-v11"
+def test_the_prompt_version_is_v12_and_in_the_cache_key(tmp_path):
+    # v12 because the registrant injection changed the judged record the cache stores, and
+    # a stored record written before the fix must not be read back as if it were current.
+    assert prompts.PROMPT_VERSION == "canonical-id-v12"
     assert run_step.PROMPT_VERSION == prompts.PROMPT_VERSION
     chunk_list = prepared_chunks(1)
     key = run_step.result_key(chunk_list[0], "gemini-model")
     expected = "extractionphase:result:" + result_cache.cache_key(
-        chunk_list[0]["text"], "canonical-id-v11", ["gemini-model"])
+        chunk_list[0]["text"], "canonical-id-v12", ["gemini-model"])
     assert key == expected
 
 
@@ -1863,7 +1895,7 @@ def test_the_pilot_yield_counts_the_probe_apart_from_the_extraction_calls():
     by_form = {"10-K": {"records": 2, "relationships": 3, "zero": 0},
                "8-K": {"records": 2, "relationships": 0, "zero": 2}}
     block = extract_step.pilot_yield_block(by_form, [provider_row()])
-    assert block["prompt_version"] == "canonical-id-v11"
+    assert block["prompt_version"] == "canonical-id-v12"
     assert block["records"] == 4
     assert block["relationships"] == 3
     assert block["per_record"] == 0.75
@@ -3385,7 +3417,7 @@ def test_a_failed_probe_records_the_status_finish_reason_and_body(tmp_path, caps
 
 def test_the_prompt_asks_for_the_relationships_the_chunk_states():
     system = prompts.system_prompt(VOCABULARY)
-    assert prompts.PROMPT_VERSION == "canonical-id-v11"
+    assert prompts.PROMPT_VERSION == "canonical-id-v12"
     assert "extract the relationships the chunk actually states between them" in system
     assert "Return an empty relationships list only when the chunk states none" in system
     # It asks for what the text states, and never trades a reward for a longer list.

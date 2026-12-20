@@ -396,6 +396,26 @@ def assign_canonical_ids(entities: Any) -> Any:
     return filled
 
 
+def is_the_registrant(entity: Dict[str, Any], ticker: str, ticker_id: str) -> bool:
+    """True when this entity is the filing's own company, however the model named it."""
+    canonical_id = str(entity.get("canonical_id") or "").strip()
+    canonical_name = str(entity.get("canonical_name") or "").strip()
+    lowered_ticker = ticker.strip().lower()
+    if ticker_id and canonical_id == ticker_id:
+        return True
+    if lowered_ticker and canonical_id.lower() == lowered_ticker:
+        return True
+    if lowered_ticker and canonical_name.lower() == lowered_ticker:
+        return True
+    for alias in entity.get("aliases") or []:
+        text = str(alias).strip().lower()
+        if lowered_ticker and text == lowered_ticker:
+            return True
+        if is_self_reference(text):
+            return True
+    return is_self_reference(canonical_name)
+
+
 def inject_registrant(entities: List[Dict[str, Any]], chunk: dict) -> List[Dict[str, Any]]:
     """Add the registrant when the record has none, built from the chunk and not a model."""
     ticker = str(chunk.get("ticker") or "").strip()
@@ -403,11 +423,7 @@ def inject_registrant(entities: List[Dict[str, Any]], chunk: dict) -> List[Dict[
     if not ticker_id:
         return entities
     for entity in entities:
-        if str(entity.get("canonical_id") or "") == ticker_id:
-            return entities
-        if entity.get("type") != "ORGANIZATION":
-            continue
-        if is_self_reference(entity.get("canonical_name")):
+        if is_the_registrant(entity, ticker, ticker_id):
             return entities
     injected = {"canonical_id": ticker_id, "canonical_name": ticker,
                 "aliases": registrant_aliases(str(chunk.get("text") or "")),
@@ -446,13 +462,14 @@ def name_relationships_to_ids(relationships: Any, entities: List[Dict[str, Any]]
 
 def check_registrant(entities: List[Dict[str, Any]], chunk: dict) -> List[str]:
     """Problems with the registrant entity, which every record must carry."""
-    ticker_id = slugify(str(chunk.get("ticker") or ""))
+    ticker = str(chunk.get("ticker") or "").strip()
+    ticker_id = slugify(ticker)
     if not ticker_id:
         return []
     for entity in entities:
-        if entity["canonical_id"] == ticker_id:
+        if is_the_registrant(entity, ticker, ticker_id):
             return []
-    return ["no registrant entity for the ticker " + str(chunk.get("ticker") or "")]
+    return ["no registrant entity for the ticker " + ticker]
 
 
 def check_entities(entities: Any, vocabulary: Dict[str, Any]) -> Dict[str, Any]:
