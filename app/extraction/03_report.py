@@ -23,6 +23,7 @@ are not measured rather than printing zero.
 
 Run:  python app/extraction/03_report.py
       python app/extraction/03_report.py --labels data/gold_labels.json
+      python app/extraction/03_report.py --last 19
 """
 from __future__ import annotations
 
@@ -97,6 +98,8 @@ def parse_args(argv: List[str] = None) -> argparse.Namespace:
                         help="how many schema reasons to print per provider (default: 12)")
     parser.add_argument("--labels", default="",
                         help="a JSON file of reviewed labels, for precision, recall and F1")
+    parser.add_argument("--last", type=int, default=0,
+                        help="print only the newest N records, one line each, and nothing else")
     return parser.parse_args(argv)
 
 
@@ -270,6 +273,84 @@ def schema_failure_rows(providers: List[Dict[str, Any]]) -> List[Dict[str, Any]]
 def normalise_name(name: str) -> str:
     """Lower case, punctuation to single spaces, spaces collapsed: the entity match key."""
     return NORMALISER.sub(" ", str(name).lower()).strip()
+
+
+def relationship_type_counts(record: Dict[str, Any]) -> str:
+    """The relationship types one record used, with a count each, in name order."""
+    counts: Dict[str, int] = {}
+    for row in record.get("relationships") or []:
+        kind = str(row.get("type") or "unknown")
+        counts[kind] = counts.get(kind, 0) + 1
+    if not counts:
+        return "-"
+    parts = []
+    for kind in sorted(counts):
+        parts.append(kind + " x" + str(counts[kind]))
+    return ", ".join(parts)
+
+
+def record_marker(record: Dict[str, Any]) -> str:
+    """One word for a record whose numbers should not be read without a look first."""
+    if record.get("accepted") is False:
+        return "REJECTED"
+    if record.get("reasons") or record.get("problems"):
+        return "REJECTED"
+    entities = record.get("entities") or []
+    relationships = record.get("relationships") or []
+    if not entities and not relationships:
+        return "EMPTY"
+    if not relationships:
+        return "NO EDGES"
+    return ""
+
+
+def newest_records(count: int) -> List[Dict[str, Any]]:
+    """The newest records by the order they were written, at most count of them."""
+    rows: List[Dict[str, Any]] = []
+    for path in record_paths():
+        read, bad = read_json_lines(path)
+        say_unreadable(path, bad)
+        rows = rows + read
+    if count <= 0:
+        return rows
+    return rows[-count:]
+
+
+def print_last_records(count: int) -> int:
+    """One line per record, newest last, with the counts and a marker when it needs a look."""
+    rows = newest_records(count)
+    if not rows:
+        print("No records in " + shown(RECORDS_PATH) + ".")
+        print("Run python app/extraction/02_extract.py first.")
+        return 1
+    print("")
+    print("The last " + str(len(rows)) + " record(s), newest last")
+    print("")
+    print("chunk id".ljust(54) + "ticker".ljust(8) + "form".ljust(7)
+          + "entities".rjust(9) + "edges".rjust(7) + "  relationship types")
+    empty = 0
+    no_edges = 0
+    for record in rows:
+        metadata = record.get("metadata") or {}
+        marker = record_marker(record)
+        if marker == "EMPTY":
+            empty = empty + 1
+        if marker == "NO EDGES":
+            no_edges = no_edges + 1
+        line = (str(metadata.get("chunk_id") or "unknown").ljust(54)
+                + str(metadata.get("company_ticker") or "-").ljust(8)
+                + str(metadata.get("filing_type") or "-").ljust(7)
+                + str(len(record.get("entities") or [])).rjust(9)
+                + str(len(record.get("relationships") or [])).rjust(7)
+                + "  " + relationship_type_counts(record))
+        if marker:
+            line = line + "   <-- " + marker
+        print(line)
+    print("")
+    print("  " + str(len(rows)) + " record(s), " + str(empty) + " empty, "
+          + str(no_edges) + " with no relationships")
+    print("")
+    return 0
 
 
 def record_paths() -> List[Path]:
@@ -925,6 +1006,8 @@ def shown(path: Path) -> str:
 
 def main(argv: List[str] = None) -> int:
     args = parse_args(argv)
+    if args.last > 0:
+        return print_last_records(args.last)
     state = load_json(RUN_STATE_PATH)
     if not state:
         print("No run state at " + str(RUN_STATE_PATH) + ".")

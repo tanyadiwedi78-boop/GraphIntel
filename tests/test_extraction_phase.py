@@ -1887,6 +1887,68 @@ def test_the_prompt_version_is_v14_and_in_the_cache_key(tmp_path):
     assert key == expected
 
 
+def point_report_at_records(monkeypatch, tmp_path, rows):
+    """Write records beside the report step and make it read only those."""
+    path = tmp_path / "records.jsonl"
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    monkeypatch.setattr(report_step, "RECORDS_PATH", path)
+    monkeypatch.setattr(report_step, "RECORDS_DIR", tmp_path / "no-records-dir")
+    return path
+
+
+def report_record(chunk_id: str, entities: int, relationships: int,
+                  kinds: list = None) -> dict:
+    """One record in her shape, with chosen counts and relationship types."""
+    rows = []
+    for position in range(relationships):
+        kinds = kinds or ["DEPENDS_ON"]
+        rows.append({"source": "acme_corp", "target": "widget_labs",
+                     "type": kinds[position % len(kinds)], "evidence": QUOTE,
+                     "fiscal_year": 2026, "source_chunk_id": chunk_id})
+    return {"metadata": {"chunk_id": chunk_id, "company_ticker": "AAPL",
+                         "filing_type": "10-K"},
+            "entities": [{"canonical_id": "e" + str(number), "canonical_name": "E",
+                          "aliases": [], "type": "ORGANIZATION", "description": "One."}
+                         for number in range(entities)],
+            "relationships": rows}
+
+
+def test_last_prints_only_the_newest_records(tmp_path, monkeypatch, capsys):
+    rows = [report_record("chunk-1", 2, 1), report_record("chunk-2", 1, 0),
+            report_record("chunk-3", 3, 2, ["DEPENDS_ON", "FACES"])]
+    point_report_at_records(monkeypatch, tmp_path, rows)
+    code = report_step.main(["--last", "2"])
+    printed = capsys.readouterr().out
+    assert code == 0
+    assert "chunk-2" in printed
+    assert "chunk-3" in printed
+    assert "chunk-1" not in printed
+    assert "DEPENDS_ON x1, FACES x1" in printed
+
+
+def test_last_marks_an_empty_record_and_a_record_with_no_edges(tmp_path, monkeypatch,
+                                                               capsys):
+    rows = [report_record("chunk-1", 0, 0), report_record("chunk-2", 2, 0),
+            report_record("chunk-3", 1, 1)]
+    point_report_at_records(monkeypatch, tmp_path, rows)
+    code = report_step.main(["--last", "3"])
+    printed = capsys.readouterr().out
+    assert code == 0
+    empty_line = [line for line in printed.splitlines() if "chunk-1" in line][0]
+    no_edge_line = [line for line in printed.splitlines() if "chunk-2" in line][0]
+    assert "<-- EMPTY" in empty_line
+    assert "<-- NO EDGES" in no_edge_line
+    assert "1 empty, 1 with no relationships" in printed
+
+
+def test_last_works_with_no_run_state_and_no_records(tmp_path, monkeypatch, capsys):
+    point_report_at_records(monkeypatch, tmp_path, [])
+    code = report_step.main(["--last", "5"])
+    printed = capsys.readouterr().out
+    assert code == 1
+    assert "No records in" in printed
+
+
 def test_the_report_refuses_without_a_run_state(tmp_path, monkeypatch):
     monkeypatch.setattr(report_step, "RUN_STATE_PATH", tmp_path / "absent.json")
     assert report_step.main([]) == 1
