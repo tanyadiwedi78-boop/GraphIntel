@@ -40,6 +40,8 @@ def graph_answerer() -> Answerer:
         raise SystemExit("The graph is missing: run step 04 and step 05 first.")
     graph = step06.graph_index(entities, edges)
     searcher = step06.build_searcher(chunks)
+    print("  graph path: " + str(searcher["embedded"]) + " chunks with embeddings, "
+          + str(len(edges)) + " edges")
     tools = step06.build_tools(chunks, graph, searcher)
     plan = load_backend_config(BACKEND_CONFIG_PATH)
     model, provider, problem = step06.provider_model(plan)
@@ -66,6 +68,7 @@ def vector_answerer() -> Answerer:
     store = qa.load_vectors()
     if not store["vectors"]:
         raise SystemExit("No vectors: run step 09 first.")
+    print("  vector path: " + str(len(store["vectors"])) + " chunks with embeddings")
     texts = qa.chunk_texts()
     key = qa.gemini_key()
     if not key:

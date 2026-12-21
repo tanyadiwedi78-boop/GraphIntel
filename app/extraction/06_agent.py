@@ -52,6 +52,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT))
 
+from app.extraction import qa_support as qa
 from app.extraction.backend_config import BackendConfigError, load_backend_config
 from app.extraction.extract_client import Client
 from app.extraction.providers import CallFailure
@@ -555,11 +556,35 @@ def neighbour_ids(chunk_id: str, chunks: Dict[str, Dict[str, Any]]) -> Dict[str,
     return {"previous": previous, "next": following}
 
 
+def embedded_ids(path: Path = None) -> List[str]:
+    """The chunk ids that have an embedding, which is the corpus both answer paths share."""
+    store = qa.load_vectors(Path(path) if path is not None else qa.VECTORS_PATH)
+    return sorted(str(chunk_id) for chunk_id in store["vectors"])
+
+
+def search_corpus(chunks: Dict[str, Dict[str, Any]],
+                  embedded: List[str]) -> Dict[str, Dict[str, Any]]:
+    """Only the chunks that have an embedding, so neither path searches what the other cannot."""
+    return {chunk_id: chunks[chunk_id] for chunk_id in embedded if chunk_id in chunks}
+
+
+def scope_line(searcher: Dict[str, Any]) -> str:
+    """One line saying which corpus vector search reads, and where the embeddings are."""
+    return ("vector search: " + str(searcher.get("embedded", 0)) + " of "
+            + str(searcher.get("total", 0)) + " chunks, the ones with an embedding in "
+            + str(searcher.get("embedded_path") or qa.VECTORS_PATH))
+
+
 def tool_vector_search(arguments: Dict[str, Any], searcher: Dict[str, Any]) -> Dict[str, Any]:
     """The chunks nearest the query, by cosine over the local vectors."""
     query = str(arguments.get("query") or "").strip()
     if not query:
         return {"text": "", "chunk_ids": [], "entity_ids": [], "note": "no query given"}
+    if not searcher.get("vectors", {}).get("vectors"):
+        return {"text": "", "chunk_ids": [], "entity_ids": [],
+                "note": searcher.get("reason") or ("no chunk in this run has an embedding at "
+                                                   + str(searcher.get("embedded_path") or "")
+                                                   + "; run step 09 first")}
     encoder = searcher.get("encoder")
     if encoder is None:
         return {"text": "", "chunk_ids": [], "entity_ids": [],
@@ -604,10 +629,15 @@ def tool_vector_search(arguments: Dict[str, Any], searcher: Dict[str, Any]) -> D
                     + plural(len(neighbour_list), "neighbour", "neighbours")}
 
 
-def tool_fetch_chunk(arguments: Dict[str, Any], chunks: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+def tool_fetch_chunk(arguments: Dict[str, Any], chunks: Dict[str, Dict[str, Any]],
+                     outside: Dict[str, Dict[str, Any]] = None) -> Dict[str, Any]:
     """One chunk by id, in full, when a passage has to be read rather than searched for."""
     chunk_id = str(arguments.get("chunk_id") or "").strip()
     if not chunk_id or chunk_id not in chunks:
+        if outside and chunk_id in outside:
+            return {"text": "", "chunk_ids": [], "entity_ids": [],
+                    "note": "chunk " + chunk_id + " has no embedding, so it is outside this "
+                            "run; run step 09 to include it"}
         return {"text": "", "chunk_ids": [], "entity_ids": [],
                 "note": "no chunk with id " + chunk_id}
     text = str(chunks[chunk_id].get("text") or "")
@@ -627,7 +657,7 @@ def build_tools(chunks: Dict[str, Dict[str, Any]], graph: Dict[str, Any],
         return tool_vector_search(arguments, searcher)
 
     def fetch_chunk(arguments: Dict[str, Any]) -> Dict[str, Any]:
-        return tool_fetch_chunk(arguments, chunks)
+        return tool_fetch_chunk(arguments, searcher["chunks"], outside=chunks)
 
     return {"graph_lookup": graph_lookup, "vector_search": vector_search,
             "fetch_chunk": fetch_chunk}
@@ -985,13 +1015,24 @@ def provider_model(plan: Any) -> Tuple[Optional[Callable[[str, str], str]], str,
     return ask, spec.provider + "/" + spec.model, ""
 
 
-def build_searcher(chunks: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
-    """The vector search side, built once per run: encoder, chunk vectors, chunks."""
+def build_searcher(chunks: Dict[str, Dict[str, Any]],
+                   embeddings_path: Path = None) -> Dict[str, Any]:
+    """The vector side, built once per run, over the chunks that have an embedding."""
+    path = Path(embeddings_path) if embeddings_path is not None else qa.VECTORS_PATH
+    corpus = search_corpus(chunks, embedded_ids(path))
     encoder, reason = load_encoder()
+    searcher = {"encoder": encoder, "reason": reason, "chunks": corpus,
+                "vectors": {"vectors": {}}, "embedded": len(corpus), "total": len(chunks),
+                "embedded_path": str(path)}
+    if not corpus:
+        searcher["reason"] = ("no chunk in the corpus has an embedding at " + str(path)
+                              + "; run step 09 first. Vector search reads only chunks "
+                                "with embeddings.")
+        return searcher
     if encoder is None:
-        return {"encoder": None, "reason": reason, "vectors": {"vectors": {}}, "chunks": chunks}
-    return {"encoder": encoder, "reason": "", "chunks": chunks,
-            "vectors": chunk_vectors(chunks, VECTORS_PATH, encoder)}
+        return searcher
+    searcher["vectors"] = chunk_vectors(corpus, VECTORS_PATH, encoder)
+    return searcher
 
 
 def most_first(item: Tuple[str, int]) -> Tuple[int, str]:
@@ -1040,6 +1081,7 @@ def print_inventory(chunks: Dict[str, Dict[str, Any]], entities: List[Dict[str, 
     print("  " + "edges".ljust(10) + str(len(edges)).rjust(5) + "  " + shown_path(EDGES_PATH))
     print("  " + "vectors".ljust(10)
           + str(len(searcher["vectors"]["vectors"])).rjust(5) + "  " + shown_path(VECTORS_PATH))
+    print("  " + scope_line(searcher))
     if not edges:
         print("  warning: there are no edges, so graph_lookup has nothing to walk and only")
         print("  vector_search can answer. Run python app/extraction/05_write_graph.py first.")
@@ -1063,6 +1105,9 @@ def index_problems(chunks: Dict[str, Dict[str, Any]], entities: List[Dict[str, A
     if searcher.get("encoder") is None:
         problems.append("vector_search cannot run: "
                         + str(searcher.get("reason") or "no embedding model available"))
+    elif "chunks" in searcher and not searcher["chunks"]:
+        problems.append("vector_search has no chunk to search: "
+                        + str(searcher.get("reason") or "no embeddings"))
     return problems
 
 

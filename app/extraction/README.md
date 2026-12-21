@@ -24,7 +24,7 @@ Nothing under `app/extraction/` imports the `pipeline` package. This pipeline ru
 | 12 | `12_ask_set.py` | asks every ready question through both answer paths | `python app/extraction/12_ask_set.py` |
 | 13 | `13_score.py` | scores those answers against the expected answers, no model call | `python app/extraction/13_score.py` |
 
-Run 01 to 05 once per corpus. Run 06 or 07 per question. Run 08 and 03 to read a run. Run 09 to 13 to compare the two answer paths.
+Run 01 to 05 once per corpus. Run 06 or 07 per question. Run 08 and 03 to read a run. Run 09 to 13 to compare the two answer paths. 09 must run before 06 or 12, because both answer paths search only the chunks that have an embedding.
 
 Before 12, run `python app/extraction/check_questions.py`. It reads the question set and the chunks, and flags any row whose expected evidence phrase is in no chunk. Read only, no model call.
 
@@ -50,12 +50,14 @@ All paths are under the repo root.
 | 12 | `app/extraction/questions.json`, the graph path (06), the vector path (11) | `data/extraction_phase/answers.jsonl` |
 | 13 | `questions.json`, `answers.jsonl` | `data/extraction_phase/scores.json` |
 
-Two vector paths exist, and they are not the same path:
+Both answer paths search the same chunks: the ones that have an embedding in `data/extraction_phase/chunk_embeddings.json`, which 09 writes. Nothing searches a chunk the other path cannot see.
 
-- 06 searches `chunk_vectors.json`, made locally with `all-MiniLM-L6-v2`.
+The models differ, the corpus does not:
+
+- 06's vector tool reads `chunk_vectors.json`, made locally with `all-MiniLM-L6-v2`, for those chunks only.
 - 09, 10 and 11 search `chunk_embeddings.json`, made with Gemini `gemini-embedding-001`.
 
-The two vector files hold different models, so a score is never compared across them. Stage 12 calls the graph path through 06, which itself has a vector tool, and the vector path through 11. Read the two columns with that in mind.
+Stage 12 prints one line per path saying how many chunks it searched. A chunk with no embedding is reported as outside the run rather than searched, so neither column can quietly widen its own corpus. 09 has to run before 06 or 12: with no embeddings there is nothing to search, and the run says so instead of falling back to every chunk.
 
 ## One record
 
