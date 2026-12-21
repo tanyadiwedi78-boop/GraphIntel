@@ -31,6 +31,17 @@ python app/extraction/10_retrieve_chunks.py --question "Which companies does Mic
 python app/extraction/11_answer_question.py --question "Which companies does Microsoft name as customers?"
 ```
 
+### Repairing a records file without a model call
+
+`repair_registrant.py` reads an existing `records.jsonl`, finds the registrant in each record by the filing company's name, sets its id to the slug of the ticker, and moves the edges that pointed at the old id. Nothing else changes, and the input file is never written to: it writes `records_repaired.jsonl` next to it.
+
+```
+python app/extraction/repair_registrant.py --records data/extraction_phase/records.jsonl
+python app/extraction/repair_registrant.py --records data/extraction_phase/records.jsonl --dry-run
+```
+
+Each record is printed with its id before, its id after, the edges moved, and the version it carries. A repaired record is marked `prompt_version: canonical-id-v16-repaired` in its metadata, so it is never mistaken for a freshly extracted one; an untouched record keeps the version it had. A record with no registrant entity, or with two, is left alone and reported: this pass never adds or removes an entity or a relationship.
+
 Step 07 needs FastAPI and uvicorn, already in `requirements.txt`. The file name starts with a digit, so `uvicorn app.extraction.07_api:app` is not the way to start it: `python -m app.extraction.07_api` works because the module runs uvicorn itself on 127.0.0.1:8000. `python -m uvicorn app.extraction.07_api:app --port 8000` also works if the app is already importable in the environment.
 
 The API adds no answering logic: every route calls step 06's own functions. `POST /ask` returns the answer, the evidence chunk and entity ids, the stop reason, the steps used and the run id; an answer that failed the evidence gate, or a loop that ran out of steps, comes back as 422 with the reason rather than an empty body. `GET /health` reports five booleans with a line each: the graph file, the entity file, the chunk vectors, whether sentence-transformers imports, and whether a provider key is set. `GET /runs/{run_id}` returns one record out of `agent_runs.jsonl`. `POST /confirm` finishes a run that stopped at the gate: `/ask` returns 409 with the action it wants to take, and nothing that writes or spends runs until that confirmation arrives for the same run id. The page at `/` is one file with no framework, no build step and no CDN.
