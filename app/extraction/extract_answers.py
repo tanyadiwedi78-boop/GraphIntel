@@ -16,6 +16,7 @@ import random
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
+from app.extraction.company_names import name_key
 from app.extraction.contracts import squash_spaces
 from app.extraction.extract_prompts import (MAX_ENTITIES, MAX_RELATIONSHIPS, MAX_CHUNK_CHARS,
                                             MIN_WORDS, entity_types, relationship_types)
@@ -455,7 +456,33 @@ def assign_canonical_ids(entities: Any) -> Any:
     return filled
 
 
-def is_the_registrant(entity: Dict[str, Any], ticker: str, ticker_id: str) -> bool:
+def add_alias(aliases: List[str], value: str) -> None:
+    """Add one alias unless it is already there, ignoring case."""
+    wanted = str(value or "").strip()
+    if not wanted:
+        return
+    for alias in aliases:
+        if str(alias).strip().lower() == wanted.lower():
+            return
+    aliases.append(wanted)
+
+
+def matches_company_name(entity: Dict[str, Any], company: str) -> bool:
+    """True when the entity carries the filing company's name, whatever suffix it adds."""
+    wanted = name_key(company)
+    if not wanted:
+        return False
+    names = [str(entity.get("canonical_name") or "")]
+    for alias in entity.get("aliases") or []:
+        names.append(str(alias))
+    for name in names:
+        if name_key(name) == wanted:
+            return True
+    return False
+
+
+def is_the_registrant(entity: Dict[str, Any], ticker: str, ticker_id: str,
+                      company: str = "") -> bool:
     """True when this entity is the filing's own company, however the model named it."""
     canonical_id = str(entity.get("canonical_id") or "").strip()
     canonical_name = str(entity.get("canonical_name") or "").strip()
@@ -466,6 +493,9 @@ def is_the_registrant(entity: Dict[str, Any], ticker: str, ticker_id: str) -> bo
         return True
     if lowered_ticker and canonical_name.lower() == lowered_ticker:
         return True
+    if company and str(entity.get("type") or "") == "ORGANIZATION":
+        if matches_company_name(entity, company):
+            return True
     for alias in entity.get("aliases") or []:
         text = str(alias).strip().lower()
         if lowered_ticker and text == lowered_ticker:
@@ -478,14 +508,17 @@ def is_the_registrant(entity: Dict[str, Any], ticker: str, ticker_id: str) -> bo
 
 
 def normalise_registrant(entity: Dict[str, Any], ticker: str,
-                         ticker_id: str) -> Dict[str, Any]:
-    """The registrant under the ticker's id, with the name it came with and the ticker as an alias."""
+                         ticker_id: str, company: str = "") -> Dict[str, Any]:
+    """The registrant under the ticker's id, with its name kept as the display name."""
     normalised = dict(entity)
     normalised["canonical_id"] = ticker_id
-    aliases = [str(alias) for alias in entity.get("aliases") or []]
     name = str(entity.get("canonical_name") or "").strip()
-    if ticker and ticker not in aliases and ticker.lower() != name.lower():
-        aliases.append(ticker)
+    if not name or name_key(name) == name_key(ticker):
+        name = company or name or ticker
+    normalised["canonical_name"] = name
+    aliases = [str(alias) for alias in entity.get("aliases") or []]
+    add_alias(aliases, name)
+    add_alias(aliases, ticker)
     normalised["aliases"] = aliases
     return normalised
 
@@ -504,7 +537,8 @@ def drop_self_loops(relationships: Any) -> Tuple[Any, int]:
     return kept, loops
 
 
-def settle_registrant(entities: List[Dict[str, Any]], chunk: dict) -> List[Dict[str, Any]]:
+def settle_registrant(entities: List[Dict[str, Any]], chunk: dict,
+                      company: str = "") -> List[Dict[str, Any]]:
     """Leave the record with one registrant, and give it the ticker's id whatever it was called."""
     ticker = str(chunk.get("ticker") or "").strip()
     ticker_id = slugify(ticker)
@@ -513,21 +547,18 @@ def settle_registrant(entities: List[Dict[str, Any]], chunk: dict) -> List[Dict[
     settled: List[Dict[str, Any]] = []
     registrant = None
     for entity in entities:
-        if not is_the_registrant(entity, ticker, ticker_id):
+        if not is_the_registrant(entity, ticker, ticker_id, company):
             settled.append(entity)
             continue
         if registrant is None:
-            registrant = normalise_registrant(entity, ticker, ticker_id)
+            registrant = normalise_registrant(entity, ticker, ticker_id, company)
             settled.append(registrant)
             continue
         for alias in entity.get("aliases") or []:
-            if str(alias) not in registrant["aliases"]:
-                registrant["aliases"].append(str(alias))
-        name = str(entity.get("canonical_name") or "")
-        if name and name not in registrant["aliases"]:
-            registrant["aliases"].append(name)
+            add_alias(registrant["aliases"], str(alias))
+        add_alias(registrant["aliases"], str(entity.get("canonical_name") or ""))
     if registrant is None:
-        settled.append({"canonical_id": ticker_id, "canonical_name": ticker,
+        settled.append({"canonical_id": ticker_id, "canonical_name": company or ticker,
                         "aliases": registrant_aliases(str(chunk.get("text") or "")),
                         "type": "ORGANIZATION",
                         "description": "The registrant of this filing."})
@@ -562,14 +593,15 @@ def name_relationships_to_ids(relationships: Any, entities: List[Dict[str, Any]]
     return mapped
 
 
-def check_registrant(entities: List[Dict[str, Any]], chunk: dict) -> List[str]:
+def check_registrant(entities: List[Dict[str, Any]], chunk: dict,
+                     company: str = "") -> List[str]:
     """Problems with the registrant entity, which every record must carry."""
     ticker = str(chunk.get("ticker") or "").strip()
     ticker_id = slugify(ticker)
     if not ticker_id:
         return []
     for entity in entities:
-        if is_the_registrant(entity, ticker, ticker_id):
+        if is_the_registrant(entity, ticker, ticker_id, company):
             return []
     return ["no registrant entity for the ticker " + ticker]
 
@@ -691,7 +723,8 @@ def check_relationships(relationships: Any, entities: List[Dict[str, Any]], chun
             "proposed": len(relationships)}
 
 
-def judge_answer(raw_text: Any, chunk: dict, vocabulary: Dict[str, Any]) -> Dict[str, Any]:
+def judge_answer(raw_text: Any, chunk: dict, vocabulary: Dict[str, Any],
+                 company: str = "") -> Dict[str, Any]:
     """Judge one answer: parse it, validate her shape, and return what would be written."""
     payload = parse_payload(raw_text)
     if payload is None:
@@ -701,7 +734,7 @@ def judge_answer(raw_text: Any, chunk: dict, vocabulary: Dict[str, Any]) -> Dict
                 "relationships_proposed": 0, "entity_only": False}
     model_entities = check_entities(assign_canonical_ids(payload.get("entities")), vocabulary)
     headed = drop_heading_only_entities(model_entities["entities"], chunk)
-    final_entities = settle_registrant(headed["entities"], chunk)
+    final_entities = settle_registrant(headed["entities"], chunk, company)
     mapping_entities = final_entities + headed["dropped"]
     mapped = name_relationships_to_ids(payload.get("relationships"), mapping_entities)
     dropped_ids = [str(entity.get("canonical_id") or "") for entity in headed["dropped"]]
@@ -727,7 +760,7 @@ def judge_answer(raw_text: Any, chunk: dict, vocabulary: Dict[str, Any]) -> Dict
                                                  str(chunk.get("ticker") or ""))
         final_entities = self_reference["entities"]
         final_relationships = self_reference["relationships"]
-        for problem in check_registrant(final_entities, chunk):
+        for problem in check_registrant(final_entities, chunk, company):
             problems.append(problem)
             reasons.append(reason_of(problem))
     self_reference["loops"] = self_reference["loops"] + loops

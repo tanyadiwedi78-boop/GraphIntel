@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from app.extraction import result_cache
+from app.extraction import company_names, result_cache
 from app.extraction.extract_answers import (MAX_MINUTE_LIMITS, MAX_SERVER_ATTEMPTS,
                                             backoff_seconds, breaker_reason,
                                             classify_error, failure_info, limit_type,
@@ -606,7 +606,9 @@ async def run_chunk(run: Dict[str, Any], client: Client, prepared: Dict[str, Any
     counters["latencies"].append(latency)
     counters["generation_seconds"] = counters["generation_seconds"] + float(
         result.get("request_seconds") or 0.0)
-    judged = judge_answer(result.get("raw_text"), prepared["chunk"], settings["vocabulary"])
+    judged = judge_answer(result.get("raw_text"), prepared["chunk"],
+                          settings["vocabulary"],
+                          company=company_names.name_for(prepared["chunk"]))
     counters["evidence_rejected"] = (counters["evidence_rejected"]
                                      + int(judged.get("evidence_rejected") or 0))
     counters["heading_entities_dropped"] = (counters["heading_entities_dropped"]

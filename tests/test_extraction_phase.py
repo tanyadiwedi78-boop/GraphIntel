@@ -44,6 +44,7 @@ extract_step = load_step("02_extract.py")
 report_step = load_step("03_report.py")
 run_step = load_step("extract_run.py")
 answers = load_step("extract_answers.py")
+company_names = load_step("company_names.py")
 prompts = load_step("extract_prompts.py")
 client_step = load_step("extract_client.py")
 
@@ -687,6 +688,90 @@ def test_a_registrant_carrying_the_ticker_as_an_alias_is_not_injected_again():
     assert judged["accepted"] is True
     assert [entity["canonical_id"] for entity in judged["entities"]] == ["aapl"]
     assert judged["entities"][0]["canonical_name"] == "Apple Inc."
+
+
+def test_a_registrant_named_only_by_its_legal_name_is_found_by_the_company_name():
+    # The model named Apple Inc. with no self-reference and no ticker, so this record used to
+    # come back as apple_inc plus an injected aapl: two nodes for one company.
+    payload = json.dumps({"entities": [{"canonical_name": "Apple Inc.", "aliases": ["Apple"],
+                                        "type": "ORGANIZATION",
+                                        "description": "The registrant."}],
+                          "relationships": []})
+    judged = answers.judge_answer(payload, chunk("chunk-1", ticker="AAPL"), VOCABULARY,
+                                  company="Apple")
+    assert judged["accepted"] is True
+    assert [entity["canonical_id"] for entity in judged["entities"]] == ["aapl"]
+    registrant = judged["entities"][0]
+    assert registrant["canonical_name"] == "Apple Inc."
+    assert "Apple Inc." in registrant["aliases"]
+    assert "AAPL" in registrant["aliases"]
+
+
+def test_the_same_company_gets_one_id_however_the_model_names_it():
+    legal = {"canonical_name": "Apple Inc.", "aliases": [], "type": "ORGANIZATION",
+             "description": "The registrant."}
+    by_ticker = {"canonical_name": "AAPL", "aliases": [], "type": "ORGANIZATION",
+                 "description": "The registrant."}
+    ids = []
+    for entity in (legal, by_ticker):
+        payload = json.dumps({"entities": [entity], "relationships": []})
+        judged = answers.judge_answer(payload, chunk("chunk-1", ticker="AAPL"), VOCABULARY,
+                                      company="Apple")
+        ids.append([row["canonical_id"] for row in judged["entities"]])
+    assert ids == [["aapl"], ["aapl"]]
+
+
+def test_a_registrant_named_by_its_ticker_takes_the_company_name_for_display():
+    payload = json.dumps({"entities": [{"canonical_name": "AAPL", "aliases": [],
+                                        "type": "ORGANIZATION",
+                                        "description": "The registrant."}],
+                          "relationships": []})
+    judged = answers.judge_answer(payload, chunk("chunk-1", ticker="AAPL"), VOCABULARY,
+                                  company="Apple")
+    registrant = judged["entities"][0]
+    assert registrant["canonical_id"] == "aapl"
+    assert registrant["canonical_name"] == "Apple"
+    assert "AAPL" in registrant["aliases"]
+
+
+def test_a_relationship_naming_the_registrant_follows_the_id_it_gets():
+    payload = json.dumps({"entities": [
+        {"canonical_name": "Apple Inc.", "aliases": ["Apple"], "type": "ORGANIZATION",
+         "description": "The registrant."},
+        {"canonical_name": "Acme Corp", "aliases": [], "type": "ORGANIZATION",
+         "description": "A supplier."}],
+        "relationships": [{"source": "apple_inc", "target": "acme_corp", "type": "DEPENDS_ON",
+                           "evidence": QUOTE, "fiscal_year": 2026,
+                           "source_chunk_id": "chunk-1"}]})
+    judged = answers.judge_answer(payload, chunk("chunk-1", ticker="AAPL"), VOCABULARY,
+                                  company="Apple")
+    assert judged["accepted"] is True
+    assert judged["relationships"][0]["source"] == "aapl"
+
+
+def test_an_entity_that_only_starts_with_the_company_name_is_not_the_registrant():
+    # A different company keeps its own node; the match is the whole name, not a prefix.
+    payload = json.dumps({"entities": [{"canonical_name": "Apple Bank", "aliases": [],
+                                        "type": "ORGANIZATION", "description": "A bank."}],
+                          "relationships": []})
+    judged = answers.judge_answer(payload, chunk("chunk-1", ticker="AAPL"), VOCABULARY,
+                                  company="Apple")
+    ids = [entity["canonical_id"] for entity in judged["entities"]]
+    assert ids == ["apple_bank", "aapl"]
+
+
+def test_the_company_name_is_read_from_the_config_by_ticker_then_cik():
+    assert company_names.name_for({"ticker": "AAPL"}) == "Apple"
+    assert company_names.name_for({"ticker": "aapl"}) == "Apple"
+    assert company_names.name_for({"cik": "0000320193"}) == "Apple"
+    assert company_names.name_for({"ticker": "ZZZZ"}) == ""
+    assert company_names.name_for({}) == ""
+
+
+def test_a_name_is_compared_without_its_legal_suffix():
+    assert company_names.name_key("Apple Inc.") == "apple"
+    assert company_names.name_key("Meta Platforms, Inc.") == "meta platforms"
+    assert company_names.name_key("Advanced Micro Devices") == "advanced micro devices"
 
 
 def heading_payload(entities: list, relationships: list) -> str:
@@ -2011,15 +2096,15 @@ def test_a_cache_entry_from_the_old_prompt_version_is_not_reused(tmp_path):
     assert "canonical-id-v5" in json.dumps({"key": new_key}) or new_key != old_key
 
 
-def test_the_prompt_version_is_v15_and_in_the_cache_key(tmp_path):
-    # v15 because the heading rule changed the judged record the cache stores, and a stored
+def test_the_prompt_version_is_v16_and_in_the_cache_key(tmp_path):
+    # v16 because the registrant rule changed the judged record the cache stores, and a stored
     # record written before it must not be read back as if it were current.
-    assert prompts.PROMPT_VERSION == "canonical-id-v15"
+    assert prompts.PROMPT_VERSION == "canonical-id-v16"
     assert run_step.PROMPT_VERSION == prompts.PROMPT_VERSION
     chunk_list = prepared_chunks(1)
     key = run_step.result_key(chunk_list[0], "gemini-model")
     expected = "extractionphase:result:" + result_cache.cache_key(
-        chunk_list[0]["text"], "canonical-id-v15", ["gemini-model"])
+        chunk_list[0]["text"], "canonical-id-v16", ["gemini-model"])
     assert key == expected
 
 
@@ -2116,7 +2201,7 @@ def test_the_pilot_yield_counts_the_probe_apart_from_the_extraction_calls():
     by_form = {"10-K": {"records": 2, "relationships": 3, "zero": 0},
                "8-K": {"records": 2, "relationships": 0, "zero": 2}}
     block = extract_step.pilot_yield_block(by_form, [provider_row()])
-    assert block["prompt_version"] == "canonical-id-v15"
+    assert block["prompt_version"] == "canonical-id-v16"
     assert block["records"] == 4
     assert block["relationships"] == 3
     assert block["per_record"] == 0.75
@@ -3638,7 +3723,7 @@ def test_a_failed_probe_records_the_status_finish_reason_and_body(tmp_path, caps
 
 def test_the_prompt_asks_for_the_relationships_the_chunk_states():
     system = prompts.system_prompt(VOCABULARY)
-    assert prompts.PROMPT_VERSION == "canonical-id-v15"
+    assert prompts.PROMPT_VERSION == "canonical-id-v16"
     assert "extract the relationships the chunk actually states between them" in system
     assert "Return an empty relationships list only when the chunk states none" in system
     # It asks for what the text states, and never trades a reward for a longer list.
