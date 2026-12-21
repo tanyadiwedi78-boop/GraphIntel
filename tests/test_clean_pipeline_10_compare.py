@@ -1,6 +1,10 @@
 """Offline tests for stage 10: the citation rule, the totals and the report."""
 from __future__ import annotations
 
+import pytest
+
+pytest.importorskip("pipeline", reason="the pipeline package is not on this checkout")
+
 from pipeline import embed, support
 from tests import clean_pipeline_ask_fixture as fixture
 from tests.clean_pipeline_ask_fixture import ACQUIRED, COMPETES

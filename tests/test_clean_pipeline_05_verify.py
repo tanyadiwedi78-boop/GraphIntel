@@ -4,6 +4,10 @@ from __future__ import annotations
 import json
 
 from app.graph.ontology import load_ontology
+import pytest
+
+pytest.importorskip("pipeline", reason="the pipeline package is not on this checkout")
+
 from pipeline import support, types_closed
 from tests.pipeline_stage_loader import REPO_ROOT, load_stage
 

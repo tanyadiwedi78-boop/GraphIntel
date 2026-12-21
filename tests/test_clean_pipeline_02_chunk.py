@@ -6,6 +6,10 @@ from pathlib import Path
 from app.corpus.chunking import chunking_fingerprint
 from app.corpus.edgar import FilingMeta, save_filing
 from app.corpus.filling_parser import PARSER_VERSION, load_chunking_version, load_section_rules
+import pytest
+
+pytest.importorskip("pipeline", reason="the pipeline package is not on this checkout")
+
 from pipeline import support
 from tests.pipeline_stage_loader import REPO_ROOT, load_stage
 

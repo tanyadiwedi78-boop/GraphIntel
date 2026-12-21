@@ -6,6 +6,8 @@ import re
 
 import pytest
 
+pytest.importorskip("pipeline", reason="the pipeline package is not on this checkout")
+
 from pipeline import embed, support
 from tests import clean_pipeline_ask_fixture as fixture
 from tests.pipeline_stage_loader import load_stage

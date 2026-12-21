@@ -5,6 +5,10 @@ import json
 
 from app.evaluation.extraction_benchmark import identity
 from app.graph.ontology import load_ontology
+import pytest
+
+pytest.importorskip("pipeline", reason="the pipeline package is not on this checkout")
+
 from pipeline import support
 from tests.pipeline_stage_loader import REPO_ROOT, load_stage
 

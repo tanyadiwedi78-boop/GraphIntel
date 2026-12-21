@@ -1,0 +1,241 @@
+{
+  "purpose": "The question set for stage 12, scored by stage 13 against the expected answers.",
+  "how_to_fill": "Write each question the way an analyst would ask it, then the answer you checked against the filing by hand. Fill entities with the names exactly as they appear in the corpus, hops with 1 for a fact on one company and 2 when the answer needs a link between two, and note with one line on what the question is meant to show. Rows marked example are skipped by both stages and are there to show the shape.",
+  "fields": {
+    "id": "short stable id, used in the answers and the scores",
+    "question": "the question, in plain words",
+    "expected_answer": "the answer you checked against the filing; REPLACE until you do",
+    "expected_evidence": "optional: a phrase that must appear in a cited chunk for the citation to count as right",
+    "entities": "the entity names the question is about, spelled as they appear in the corpus",
+    "hops": "1 for a fact on one company, 2 when the answer needs a link between two",
+    "note": "why this question is in the set, and what it is meant to show",
+    "example": "true on the two worked examples, which are never asked or scored"
+  },
+  "questions": [
+    {
+      "id": "example-1",
+      "example": true,
+      "question": "Which competitors does the company name in its annual report?",
+      "expected_answer": "EXAMPLE ONLY: the names the filing gives, separated by commas, in the order it gives them.",
+      "expected_evidence": "",
+      "entities": [
+        "Microsoft"
+      ],
+      "hops": 1,
+      "note": "EXAMPLE. One company, one section, a list of names. Replace it with a real question of your own."
+    },
+    {
+      "id": "example-2",
+      "example": true,
+      "question": "Which companies do two of the filings name as customers, in both?",
+      "expected_answer": "EXAMPLE ONLY: the names that appear in both filings, checked by hand in each.",
+      "expected_evidence": "",
+      "entities": [
+        "NVIDIA",
+        "Microsoft"
+      ],
+      "hops": 2,
+      "note": "EXAMPLE. Two companies and a link between them, which is the kind of question only the graph can answer."
+    },
+    {
+      "id": "q01",
+      "example": false,
+      "question": "REPLACE: write question 1 here.",
+      "expected_answer": "REPLACE: the answer you checked against the filing.",
+      "expected_evidence": "",
+      "entities": [],
+      "hops": 0,
+      "note": ""
+    },
+    {
+      "id": "q02",
+      "example": false,
+      "question": "REPLACE: write question 2 here.",
+      "expected_answer": "REPLACE: the answer you checked against the filing.",
+      "expected_evidence": "",
+      "entities": [],
+      "hops": 0,
+      "note": ""
+    },
+    {
+      "id": "q03",
+      "example": false,
+      "question": "REPLACE: write question 3 here.",
+      "expected_answer": "REPLACE: the answer you checked against the filing.",
+      "expected_evidence": "",
+      "entities": [],
+      "hops": 0,
+      "note": ""
+    },
+    {
+      "id": "q04",
+      "example": false,
+      "question": "REPLACE: write question 4 here.",
+      "expected_answer": "REPLACE: the answer you checked against the filing.",
+      "expected_evidence": "",
+      "entities": [],
+      "hops": 0,
+      "note": ""
+    },
+    {
+      "id": "q05",
+      "example": false,
+      "question": "REPLACE: write question 5 here.",
+      "expected_answer": "REPLACE: the answer you checked against the filing.",
+      "expected_evidence": "",
+      "entities": [],
+      "hops": 0,
+      "note": ""
+    },
+    {
+      "id": "q06",
+      "example": false,
+      "question": "REPLACE: write question 6 here.",
+      "expected_answer": "REPLACE: the answer you checked against the filing.",
+      "expected_evidence": "",
+      "entities": [],
+      "hops": 0,
+      "note": ""
+    },
+    {
+      "id": "q07",
+      "example": false,
+      "question": "REPLACE: write question 7 here.",
+      "expected_answer": "REPLACE: the answer you checked against the filing.",
+      "expected_evidence": "",
+      "entities": [],
+      "hops": 0,
+      "note": ""
+    },
+    {
+      "id": "q08",
+      "example": false,
+      "question": "REPLACE: write question 8 here.",
+      "expected_answer": "REPLACE: the answer you checked against the filing.",
+      "expected_evidence": "",
+      "entities": [],
+      "hops": 0,
+      "note": ""
+    },
+    {
+      "id": "q09",
+      "example": false,
+      "question": "REPLACE: write question 9 here.",
+      "expected_answer": "REPLACE: the answer you checked against the filing.",
+      "expected_evidence": "",
+      "entities": [],
+      "hops": 0,
+      "note": ""
+    },
+    {
+      "id": "q10",
+      "example": false,
+      "question": "REPLACE: write question 10 here.",
+      "expected_answer": "REPLACE: the answer you checked against the filing.",
+      "expected_evidence": "",
+      "entities": [],
+      "hops": 0,
+      "note": ""
+    },
+    {
+      "id": "q11",
+      "example": false,
+      "question": "REPLACE: write question 11 here.",
+      "expected_answer": "REPLACE: the answer you checked against the filing.",
+      "expected_evidence": "",
+      "entities": [],
+      "hops": 0,
+      "note": ""
+    },
+    {
+      "id": "q12",
+      "example": false,
+      "question": "REPLACE: write question 12 here.",
+      "expected_answer": "REPLACE: the answer you checked against the filing.",
+      "expected_evidence": "",
+      "entities": [],
+      "hops": 0,
+      "note": ""
+    },
+    {
+      "id": "q13",
+      "example": false,
+      "question": "REPLACE: write question 13 here.",
+      "expected_answer": "REPLACE: the answer you checked against the filing.",
+      "expected_evidence": "",
+      "entities": [],
+      "hops": 0,
+      "note": ""
+    },
+    {
+      "id": "q14",
+      "example": false,
+      "question": "REPLACE: write question 14 here.",
+      "expected_answer": "REPLACE: the answer you checked against the filing.",
+      "expected_evidence": "",
+      "entities": [],
+      "hops": 0,
+      "note": ""
+    },
+    {
+      "id": "q15",
+      "example": false,
+      "question": "REPLACE: write question 15 here.",
+      "expected_answer": "REPLACE: the answer you checked against the filing.",
+      "expected_evidence": "",
+      "entities": [],
+      "hops": 0,
+      "note": ""
+    },
+    {
+      "id": "q16",
+      "example": false,
+      "question": "REPLACE: write question 16 here.",
+      "expected_answer": "REPLACE: the answer you checked against the filing.",
+      "expected_evidence": "",
+      "entities": [],
+      "hops": 0,
+      "note": ""
+    },
+    {
+      "id": "q17",
+      "example": false,
+      "question": "REPLACE: write question 17 here.",
+      "expected_answer": "REPLACE: the answer you checked against the filing.",
+      "expected_evidence": "",
+      "entities": [],
+      "hops": 0,
+      "note": ""
+    },
+    {
+      "id": "q18",
+      "example": false,
+      "question": "REPLACE: write question 18 here.",
+      "expected_answer": "REPLACE: the answer you checked against the filing.",
+      "expected_evidence": "",
+      "entities": [],
+      "hops": 0,
+      "note": ""
+    },
+    {
+      "id": "q19",
+      "example": false,
+      "question": "REPLACE: write question 19 here.",
+      "expected_answer": "REPLACE: the answer you checked against the filing.",
+      "expected_evidence": "",
+      "entities": [],
+      "hops": 0,
+      "note": ""
+    },
+    {
+      "id": "q20",
+      "example": false,
+      "question": "REPLACE: write question 20 here.",
+      "expected_answer": "REPLACE: the answer you checked against the filing.",
+      "expected_evidence": "",
+      "entities": [],
+      "hops": 0,
+      "note": ""
+    }
+  ]
+}

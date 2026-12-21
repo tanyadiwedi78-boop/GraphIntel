@@ -3,6 +3,10 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
+
+pytest.importorskip("pipeline", reason="the pipeline package is not on this checkout")
+
 from pipeline import cache
 
 

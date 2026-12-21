@@ -2,6 +2,10 @@
 from __future__ import annotations
 
 from app.evaluation.extraction_benchmark import identity
+import pytest
+
+pytest.importorskip("pipeline", reason="the pipeline package is not on this checkout")
+
 from pipeline import support
 from tests.pipeline_stage_loader import load_stage
 

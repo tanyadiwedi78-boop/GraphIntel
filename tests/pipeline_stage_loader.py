@@ -10,6 +10,8 @@ import sys
 from pathlib import Path
 from types import ModuleType
 
+import pytest
+
 PIPELINE_DIR = Path(__file__).resolve().parent.parent / "pipeline"
 REPO_ROOT = PIPELINE_DIR.parent
 
@@ -17,6 +19,8 @@ REPO_ROOT = PIPELINE_DIR.parent
 def load_stage(file_name: str) -> ModuleType:
     """Import pipeline/<file_name> as a module, once per test session."""
     path = PIPELINE_DIR / file_name
+    if not path.is_file():
+        pytest.skip("pipeline/ is not on this checkout, so " + file_name + " cannot be loaded")
     module_name = "clean_pipeline_" + path.stem
     if module_name in sys.modules:
         return sys.modules[module_name]
