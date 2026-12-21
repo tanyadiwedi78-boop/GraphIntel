@@ -26,6 +26,8 @@ Nothing under `app/extraction/` imports the `pipeline` package. This pipeline ru
 
 Run 01 to 05 once per corpus. Run 06 or 07 per question. Run 08 and 03 to read a run. Run 09 to 13 to compare the two answer paths.
 
+Before 12, run `python app/extraction/check_questions.py`. It reads the question set and the chunks, and flags any row whose expected evidence phrase is in no chunk. Read only, no model call.
+
 02 needs a free-tier key in `.env` and `live_authorized: true` in `configs/backend.yaml`. 06 and 07 need both as well. 09 and 11 need the Gemini key. 04 needs `sentence-transformers`, which downloads `all-MiniLM-L6-v2` once, about 90 MB. 05 needs `neo4j` only when `--write` is given.
 
 ## What each stage reads and writes
@@ -97,7 +99,7 @@ Metadata is filled from the chunk, never by the model. There is no confidence fi
 | Phase 3: a cheap router with an enum and a fallback | not built: the model picks a tool each step, and no routing decision is logged |
 | Phase 3: parameterised Cypher, never model-written Cypher | built differently: the answer path reads `graph_edges.json`, so there is no Cypher at all |
 | Phase 4: paths as statements, labelled context, a citation per claim | partly: 06 and 11 both check every citation against what was retrieved; graph facts and passages are not labelled apart in the prompt |
-| Phase 5: fifty to a hundred questions with hop counts | partly: twenty slots with hops 0, 1 and 2, all twenty still `REPLACE`, plus two examples |
+| Phase 5: fifty to a hundred questions with hop counts | partly: twenty questions and two examples, fourteen one-hop and six two-hop, two of them unanswerable on purpose; every expected answer is quoted from Apple's FY2022 10-K |
 | Phase 5: both systems, accuracy by hop count | not run: 12 and 13 are built, and neither answerer has run against a live model yet |
 | Phase 5: latency and cost per query | not measured |
 | Phase 5: the benchmark table at the top of the README | not built |
@@ -117,7 +119,8 @@ Metadata is filled from the chunk, never by the model. There is no confidence fi
 | records outside the accuracy sheet | 11, all from the older chunk config `04e605fe` | same file |
 | registrant id before the repair | `aapl` 3, `apple_inc` 36, no registrant 38 | `repair_registrant.py` on those 77 records, 21 Dec |
 | registrant id after the repair | `aapl` 39, 55 edges moved, 36 records repaired | same |
-| the question set | 22 rows: 2 examples, 20 unfilled, hops 0, 1, 2 | `app/extraction/questions.json` |
+| the question set | 22 rows: 2 examples, 20 filled, 14 one-hop and 6 two-hop, 2 unanswerable | `app/extraction/questions.json` |
+| evidence phrases found | 18 of 18 that carry one, in the 20 Dec corpus | `check_questions.py` against that run's `chunks.jsonl`, 21 Dec |
 | the corpus | 10 companies | `configs/companies.json` |
 | the vocabulary | 8 entity types, 9 relationship types, no PERSON | `app/extraction/vocabulary.json` |
 
@@ -151,6 +154,7 @@ Helpers beside the numbered stages, one job each:
 - `result_cache.py`: the cache key and the local store.
 - `qa_support.py`: the embedding call, the vector file, the settings in `configs/qa.yaml`.
 - `ask_paths.py`, `score_support.py`, `step_files.py`: the question set, the scoring rules, the file loading for 12 and 13.
+- `check_questions.py`: the read-only pre-flight for the question set.
 - `vocabulary.json`: the closed type lists. `questions.json`: the question set.
 
 ## Older notes, kept as they were

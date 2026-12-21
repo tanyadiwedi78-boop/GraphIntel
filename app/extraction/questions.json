@@ -40,202 +40,248 @@
     {
       "id": "q01",
       "example": false,
-      "question": "REPLACE: write question 1 here.",
-      "expected_answer": "REPLACE: the answer you checked against the filing.",
-      "expected_evidence": "",
-      "entities": [],
-      "hops": 0,
-      "note": ""
+      "question": "Which reportable segments does Apple report?",
+      "expected_answer": "Americas, Europe, Greater China, Japan and Rest of Asia Pacific",
+      "expected_evidence": "reportable segments consist of the Americas",
+      "entities": [
+        "Apple"
+      ],
+      "hops": 1,
+      "note": "One company, one list, stated in Item 7."
     },
     {
       "id": "q02",
       "example": false,
-      "question": "REPLACE: write question 2 here.",
-      "expected_answer": "REPLACE: the answer you checked against the filing.",
-      "expected_evidence": "",
-      "entities": [],
-      "hops": 0,
-      "note": ""
+      "question": "Which product categories does Apple report net sales for?",
+      "expected_answer": "iPhone, Mac, iPad, Wearables, Home and Accessories, and Services",
+      "expected_evidence": "Wearables, Home and Accessories",
+      "entities": [
+        "Apple"
+      ],
+      "hops": 1,
+      "note": "Item 1 names the products; Item 7 gives the categories."
     },
     {
       "id": "q03",
       "example": false,
-      "question": "REPLACE: write question 3 here.",
-      "expected_answer": "REPLACE: the answer you checked against the filing.",
-      "expected_evidence": "",
-      "entities": [],
-      "hops": 0,
-      "note": ""
+      "question": "What were Apple's total net sales in 2022, in millions of dollars?",
+      "expected_answer": "394,328 million",
+      "expected_evidence": "394,328",
+      "entities": [
+        "Apple"
+      ],
+      "hops": 1,
+      "note": "A figure the answer has to carry exactly."
     },
     {
       "id": "q04",
       "example": false,
-      "question": "REPLACE: write question 4 here.",
-      "expected_answer": "REPLACE: the answer you checked against the filing.",
-      "expected_evidence": "",
-      "entities": [],
-      "hops": 0,
-      "note": ""
+      "question": "What were Apple's iPhone net sales in 2022, in millions of dollars?",
+      "expected_answer": "205,489 million",
+      "expected_evidence": "205,489",
+      "entities": [
+        "Apple"
+      ],
+      "hops": 1,
+      "note": "A figure attached to one product."
     },
     {
       "id": "q05",
       "example": false,
-      "question": "REPLACE: write question 5 here.",
-      "expected_answer": "REPLACE: the answer you checked against the filing.",
-      "expected_evidence": "",
-      "entities": [],
-      "hops": 0,
-      "note": ""
+      "question": "Where are substantially all of Apple's hardware products manufactured?",
+      "expected_answer": "by outsourcing partners located primarily in Asia",
+      "expected_evidence": "outsourcing partners located primarily in Asia",
+      "entities": [
+        "Apple"
+      ],
+      "hops": 1,
+      "note": "Item 1 states the manufacturing model."
     },
     {
       "id": "q06",
       "example": false,
-      "question": "REPLACE: write question 6 here.",
-      "expected_answer": "REPLACE: the answer you checked against the filing.",
-      "expected_evidence": "",
-      "entities": [],
-      "hops": 0,
-      "note": ""
+      "question": "What risk does Apple's filing attach to its manufacturing concentration?",
+      "expected_answer": "a small number of outsourcing partners, often in single locations",
+      "expected_evidence": "a small number of outsourcing partners, often in single locations",
+      "entities": [
+        "Apple"
+      ],
+      "hops": 1,
+      "note": "A named risk in Item 1A."
     },
     {
       "id": "q07",
       "example": false,
-      "question": "REPLACE: write question 7 here.",
-      "expected_answer": "REPLACE: the answer you checked against the filing.",
-      "expected_evidence": "",
-      "entities": [],
-      "hops": 0,
-      "note": ""
+      "question": "Which effect of adverse macroeconomic conditions does Apple's filing name for demand?",
+      "expected_answer": "adversely impact consumer confidence and spending",
+      "expected_evidence": "adversely impact consumer confidence and spending",
+      "entities": [
+        "Apple"
+      ],
+      "hops": 1,
+      "note": "A named risk in Item 1A."
     },
     {
       "id": "q08",
       "example": false,
-      "question": "REPLACE: write question 8 here.",
-      "expected_answer": "REPLACE: the answer you checked against the filing.",
-      "expected_evidence": "",
-      "entities": [],
-      "hops": 0,
-      "note": ""
+      "question": "Which supply problem does Apple's filing say affected sales worldwide?",
+      "expected_answer": "supply shortages that affected sales worldwide",
+      "expected_evidence": "supply shortages that affected sales worldwide",
+      "entities": [
+        "Apple"
+      ],
+      "hops": 1,
+      "note": "A named risk in Item 1A."
     },
     {
       "id": "q09",
       "example": false,
-      "question": "REPLACE: write question 9 here.",
-      "expected_answer": "REPLACE: the answer you checked against the filing.",
-      "expected_evidence": "",
-      "entities": [],
-      "hops": 0,
-      "note": ""
+      "question": "Who manufactures Apple's hardware products?",
+      "expected_answer": "outsourcing partners",
+      "expected_evidence": "manufactured by outsourcing partners",
+      "entities": [
+        "Apple"
+      ],
+      "hops": 1,
+      "note": "A stated relationship: the Company and its manufacturers."
     },
     {
       "id": "q10",
       "example": false,
-      "question": "REPLACE: write question 10 here.",
-      "expected_answer": "REPLACE: the answer you checked against the filing.",
-      "expected_evidence": "",
-      "entities": [],
-      "hops": 0,
-      "note": ""
+      "question": "How does Apple's filing say many competitors compete?",
+      "expected_answer": "aggressive pricing and very low cost structures",
+      "expected_evidence": "aggressive pricing and very low cost structures",
+      "entities": [
+        "Apple"
+      ],
+      "hops": 1,
+      "note": "A stated relationship: the Company and its competitors."
     },
     {
       "id": "q11",
       "example": false,
-      "question": "REPLACE: write question 11 here.",
-      "expected_answer": "REPLACE: the answer you checked against the filing.",
-      "expected_evidence": "",
-      "entities": [],
-      "hops": 0,
-      "note": ""
+      "question": "What does Apple's filing say its ability to compete depends heavily on?",
+      "expected_answer": "the continuing and timely introduction of innovative new products",
+      "expected_evidence": "the continuing and timely introduction of innovative new products",
+      "entities": [
+        "Apple"
+      ],
+      "hops": 1,
+      "note": "A stated relationship: competition and innovation."
     },
     {
       "id": "q12",
       "example": false,
-      "question": "REPLACE: write question 12 here.",
-      "expected_answer": "REPLACE: the answer you checked against the filing.",
-      "expected_evidence": "",
-      "entities": [],
-      "hops": 0,
-      "note": ""
+      "question": "Which reportable segment of Apple includes India?",
+      "expected_answer": "Europe",
+      "expected_evidence": "Europe includes European countries, as well as India",
+      "entities": [
+        "Apple",
+        "India"
+      ],
+      "hops": 2,
+      "note": "Two hops: the Company to its segment, the segment to a country."
     },
     {
       "id": "q13",
       "example": false,
-      "question": "REPLACE: write question 13 here.",
-      "expected_answer": "REPLACE: the answer you checked against the filing.",
-      "expected_evidence": "",
-      "entities": [],
-      "hops": 0,
-      "note": ""
+      "question": "Which reportable segment of Apple includes China mainland, Hong Kong and Taiwan?",
+      "expected_answer": "Greater China",
+      "expected_evidence": "Greater China includes China mainland, Hong Kong and Taiwan",
+      "entities": [
+        "Apple",
+        "China"
+      ],
+      "hops": 2,
+      "note": "Two hops through a segment definition."
     },
     {
       "id": "q14",
       "example": false,
-      "question": "REPLACE: write question 14 here.",
-      "expected_answer": "REPLACE: the answer you checked against the filing.",
-      "expected_evidence": "",
-      "entities": [],
-      "hops": 0,
-      "note": ""
+      "question": "Which countries does Apple's filing name as locations of its outsourcing partners?",
+      "expected_answer": "China mainland, India, Japan, South Korea, Taiwan and Vietnam",
+      "expected_evidence": "including China mainland, India, Japan, South Korea, Taiwan and Vietnam",
+      "entities": [
+        "Apple"
+      ],
+      "hops": 2,
+      "note": "Two hops: the Company to its partners, the partners to their countries."
     },
     {
       "id": "q15",
       "example": false,
-      "question": "REPLACE: write question 15 here.",
-      "expected_answer": "REPLACE: the answer you checked against the filing.",
-      "expected_evidence": "",
-      "entities": [],
-      "hops": 0,
-      "note": ""
+      "question": "Which reportable segment of Apple had lower net sales in 2022 than in 2021?",
+      "expected_answer": "Japan",
+      "expected_evidence": "Japan net sales decreased during 2022 compared to 2021",
+      "entities": [
+        "Apple",
+        "Japan"
+      ],
+      "hops": 2,
+      "note": "Two hops: a segment and its direction."
     },
     {
       "id": "q16",
       "example": false,
-      "question": "REPLACE: write question 16 here.",
-      "expected_answer": "REPLACE: the answer you checked against the filing.",
-      "expected_evidence": "",
-      "entities": [],
-      "hops": 0,
-      "note": ""
+      "question": "Which products drove the increase in Apple's Americas net sales in 2022?",
+      "expected_answer": "iPhone, Services and Mac",
+      "expected_evidence": "Americas net sales increased during 2022 compared to 2021",
+      "entities": [
+        "Apple",
+        "Americas"
+      ],
+      "hops": 2,
+      "note": "Two hops: a region and the products behind it."
     },
     {
       "id": "q17",
       "example": false,
-      "question": "REPLACE: write question 17 here.",
-      "expected_answer": "REPLACE: the answer you checked against the filing.",
-      "expected_evidence": "",
-      "entities": [],
-      "hops": 0,
-      "note": ""
+      "question": "Which segment of Apple did the strength of the renminbi affect favorably?",
+      "expected_answer": "Greater China",
+      "expected_evidence": "renminbi relative to the U.S. dollar",
+      "entities": [
+        "Apple",
+        "China"
+      ],
+      "hops": 2,
+      "note": "Two hops: a currency and the segment it moved."
     },
     {
       "id": "q18",
       "example": false,
-      "question": "REPLACE: write question 18 here.",
-      "expected_answer": "REPLACE: the answer you checked against the filing.",
-      "expected_evidence": "",
-      "entities": [],
-      "hops": 0,
-      "note": ""
+      "question": "Which item of Apple's 2022 Form 10-K holds the risk factors?",
+      "expected_answer": "Item 1A",
+      "expected_evidence": "high unemployment and currency fluctuations",
+      "entities": [
+        "Apple"
+      ],
+      "hops": 1,
+      "note": "Which section supports an answer."
     },
     {
       "id": "q19",
       "example": false,
-      "question": "REPLACE: write question 19 here.",
-      "expected_answer": "REPLACE: the answer you checked against the filing.",
+      "question": "What were Apple's net sales in Brazil in 2022?",
+      "expected_answer": "Not enough evidence to answer",
       "expected_evidence": "",
-      "entities": [],
-      "hops": 0,
-      "note": ""
+      "entities": [
+        "Apple",
+        "Brazil"
+      ],
+      "hops": 2,
+      "note": "Unanswerable: Brazil is not a segment and the filing gives no Brazil figure."
     },
     {
       "id": "q20",
       "example": false,
-      "question": "REPLACE: write question 20 here.",
-      "expected_answer": "REPLACE: the answer you checked against the filing.",
+      "question": "Which supplier does Apple name as its largest component supplier?",
+      "expected_answer": "Not enough evidence to answer",
       "expected_evidence": "",
-      "entities": [],
-      "hops": 0,
-      "note": ""
+      "entities": [
+        "Apple"
+      ],
+      "hops": 2,
+      "note": "Unanswerable: the filing names no supplier."
     }
   ]
 }
