@@ -3,6 +3,8 @@
 Hybrid knowledge-graph + vector RAG over real SEC EDGAR filings (10-K, 10-Q, 8-K).
 The design and phase plan live in [architecture.md](architecture.md).
 
+**Start here: [app/extraction/README.md](app/extraction/README.md).** It lists every stage that exists, in run order, what each one reads and writes, what is built against `architecture.md` and what is not, and the numbers that are real. Everything below this point is the dated build log, kept as it was written.
+
 ## Current state
 
 Corpus foundation in progress: SEC EDGAR download plan, filing parser (text,

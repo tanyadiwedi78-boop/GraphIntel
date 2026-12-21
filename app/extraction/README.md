@@ -1,89 +1,161 @@
-# Extraction phase (numbered steps) and run observability
+# Extraction and answer pipeline
 
-## The numbered extraction phase
+SEC filings in, answers out, in stages.
 
-Five numbered steps, run in order: extract, then resolve, then write the graph.
+Every stage is one numbered file in `app/extraction/`. They run in order. Each one reads what the one before it wrote.
 
-| step | file | what it does |
+Nothing under `app/extraction/` imports the `pipeline` package. This pipeline runs on a checkout where that directory is not there at all.
+
+## Run order
+
+| stage | file | what it does | command |
+| --- | --- | --- | --- |
+| 01 | `01_select_chunks.py` | picks the chunks to extract from the filings already on disk | `python app/extraction/01_select_chunks.py --tickers MSFT,NVDA --years 2026` |
+| 02 | `02_extract.py` | sends each chunk to the model, writes one record per chunk | `python app/extraction/02_extract.py --concurrency 4` |
+| 03 | `03_report.py` | the run's numbers in one page: yield, validity, latency, tokens | `python app/extraction/03_report.py` |
+| 04 | `04_resolve.py` | merges the per-chunk entities into one entity per real company | `python app/extraction/04_resolve.py` |
+| 05 | `05_write_graph.py` | maps every edge onto the merged entities, then writes the graph | `python app/extraction/05_write_graph.py --write` |
+| 06 | `06_agent.py` | answers one question with a tool loop over the graph and the chunks | `python app/extraction/06_agent.py --question "Which companies does Apple depend on?"` |
+| 07 | `07_api.py` | the same loop as an HTTP API, with one page to ask it | `python -m app.extraction.07_api` |
+| 08 | `08_budget.py` | what the run cost, and what a bigger one would cost | `python app/extraction/08_budget.py` |
+| 09 | `09_embed_chunks.py` | one Gemini embedding per extracted chunk, saved to a file | `python app/extraction/09_embed_chunks.py` |
+| 10 | `10_retrieve_chunks.py` | the five chunks nearest a question, by cosine | `python app/extraction/10_retrieve_chunks.py --question "..."` |
+| 11 | `11_answer_question.py` | answers from those five chunks, or refuses if a cited id was not retrieved | `python app/extraction/11_answer_question.py --question "..."` |
+| 12 | `12_ask_set.py` | asks every ready question through both answer paths | `python app/extraction/12_ask_set.py` |
+| 13 | `13_score.py` | scores those answers against the expected answers, no model call | `python app/extraction/13_score.py` |
+
+Run 01 to 05 once per corpus. Run 06 or 07 per question. Run 08 and 03 to read a run. Run 09 to 13 to compare the two answer paths.
+
+02 needs a free-tier key in `.env` and `live_authorized: true` in `configs/backend.yaml`. 06 and 07 need both as well. 09 and 11 need the Gemini key. 04 needs `sentence-transformers`, which downloads `all-MiniLM-L6-v2` once, about 90 MB. 05 needs `neo4j` only when `--write` is given.
+
+## What each stage reads and writes
+
+All paths are under the repo root.
+
+| stage | reads | writes |
 | --- | --- | --- |
-| 01 | `01_select_chunks.py` | selects the chunks and writes `data/extraction_phase/chunks.jsonl` plus `selection_manifest.json` |
-| 02 | `02_extract.py` | prepares the chunks, then extracts them per provider and writes `records.jsonl`, `trace.jsonl` and `run_state.json` |
-| 03 | `03_report.py` | writes `reports/extraction_phase/report.md` and `report.json` |
-| 04 | `04_resolve.py` | merges the per-chunk entities into one entry per real entity and writes `entities.json` plus `reports/extraction_phase/resolution.md` |
-| 05 | `05_write_graph.py` | writes the plan, the node rows and the edge rows; with `--write` it writes them to Neo4j |
-| 06 | `06_agent.py` | answers one question through a step budget: graph lookup, vector search and chunk fetch, with an evidence gate on the answer |
-| 07 | `07_api.py` | serves the loop over HTTP with one page: `/ask`, `/health`, `/runs/{id}`, `/confirm` |
-| 08 | `08_budget.py` | reads the trace and the run state and prints tokens, requests and wall clock per chunk, per document and for a whole corpus, with the paid-equivalent price and the caching rule |
-| 09 | `09_embed_chunks.py` | embeds every chunk once through Gemini's embedding endpoint and saves the vectors to `data/extraction_phase/chunk_embeddings.json`, keyed by chunk id |
-| 10 | `10_retrieve_chunks.py` | embeds one question and prints the five nearest chunks with their cosine scores; writes nothing |
-| 11 | `11_answer_question.py` | retrieves five chunks, asks the model at temperature zero, and refuses the answer unless every chunk id it cites is one of those five |
+| 01 | `data/chunks/chunks.jsonl`, `configs/ontology.json` | `data/extraction_phase/chunks.jsonl`, `data/extraction_phase/selection_manifest.json` |
+| 02 | `data/extraction_phase/chunks.jsonl`, `configs/backend.yaml`, `.env` | `data/extraction_phase/records.jsonl`, `trace.jsonl`, `run_state.json`, `cache.jsonl`, `records/` |
+| 03 | `run_state.json`, `records.jsonl`, `trace.jsonl` | `reports/extraction_phase/report.md`, `report.json` |
+| 04 | `records.jsonl` | `data/extraction_phase/entities.json`, `embeddings.json`, `reports/extraction_phase/resolution.json`, `resolution.md`, `resolution-pairs.jsonl` |
+| 05 | `records.jsonl`, `entities.json` | `data/extraction_phase/graph_plan.json`, `graph_nodes.json`, `graph_edges.json`; Neo4j with `--write` |
+| 06 | `chunks.jsonl`, `entities.json`, `graph_edges.json`, `chunk_vectors.json`, `configs/backend.yaml` | `data/extraction_phase/agent_runs.jsonl`, `agent_conversation.json`, `agent_memory.json` |
+| 07 | the same as 06 | the same as 06, plus the HTTP responses |
+| 08 | `trace.jsonl`, `chunks.jsonl`, `run_state.json` | nothing, it prints |
+| 09 | `records.jsonl`, `chunks.jsonl`, `configs/qa.yaml`, `.env` | `data/extraction_phase/chunk_embeddings.json` |
+| 10 | `chunk_embeddings.json`, `configs/qa.yaml` | nothing, it prints |
+| 11 | `chunk_embeddings.json`, `chunks.jsonl`, `configs/qa.yaml` | nothing, it prints |
+| 12 | `app/extraction/questions.json`, the graph path (06), the vector path (11) | `data/extraction_phase/answers.jsonl` |
+| 13 | `questions.json`, `answers.jsonl` | `data/extraction_phase/scores.json` |
 
-```
-python app/extraction/01_select_chunks.py --tickers MSFT,NVDA --years 2026
-python app/extraction/02_extract.py --concurrency 4
-python app/extraction/03_report.py
-python app/extraction/04_resolve.py
-python app/extraction/05_write_graph.py
-python app/extraction/06_agent.py --question "Which companies does Apple depend on?"
-python -m app.extraction.07_api
-python app/extraction/09_embed_chunks.py
-python app/extraction/10_retrieve_chunks.py --question "Which companies does Microsoft name as customers?"
-python app/extraction/11_answer_question.py --question "Which companies does Microsoft name as customers?"
-```
+Two vector paths exist, and they are not the same path:
 
-### Repairing a records file without a model call
+- 06 searches `chunk_vectors.json`, made locally with `all-MiniLM-L6-v2`.
+- 09, 10 and 11 search `chunk_embeddings.json`, made with Gemini `gemini-embedding-001`.
+
+The two vector files hold different models, so a score is never compared across them. Stage 12 calls the graph path through 06, which itself has a vector tool, and the vector path through 11. Read the two columns with that in mind.
+
+## One record
+
+`records.jsonl` has one line per chunk. The shape is her schema:
+
+    metadata        chunk_id, doc_id, company_ticker, filing_type, fiscal_year, section, page_number
+    entities        canonical_id, canonical_name, aliases, type, description
+    relationships   source, target, type, evidence, fiscal_year, source_chunk_id
+
+Metadata is filled from the chunk, never by the model. There is no confidence field. The per-call facts, provider, tokens, latency, cache key, go to `trace.jsonl`, joined by chunk id.
+
+## Rules a reader must know
+
+- No PERSON type. The vocabulary has eight types, and a person named in a filing lands in the nearest one, usually ORGANIZATION. Deliberate, with a known cost.
+- A self-reference such as "The Company", "we" or "the Registrant" resolves to the registrant. It never becomes its own node.
+- An entity whose name is only a heading is dropped, and the edges that used it are dropped with it.
+- The registrant's id is the slug of the ticker, always. `apple_inc` becomes `aapl`. The legal name stays the display name and goes in the aliases.
+- The registrant is found by the filing company's name from `configs/companies.json`, so a model writing "Apple Inc." or "AAPL" gives the same id.
+- The prompt version is in the cache key: `PROMPT_VERSION` is `canonical-id-v16`. A change to how an answer is judged needs a bump, or a cached chunk replays the old defect.
+- The cache stores the judged record, not the raw answer.
+- An evidence quote must appear in its chunk character for character, after whitespace and quote marks are normalised.
+- One rejected relationship rejects the whole record.
+- A record with no relationships is valid. `entity_only` and `evidence_rejected` say whether the model proposed none or all of them were rejected.
+- The extraction phase never writes to a database. 05 is the only stage that can, and only with `--write`.
+
+## Against architecture.md
+
+| architecture.md | state |
+| --- | --- |
+| Phase 1: a corpus with real relationships | built: ten companies in `configs/companies.json`, forms 10-K and 8-K |
+| Phase 1: the ontology fixed before the code | built: eight entity types and nine relationship types in `app/extraction/vocabulary.json` |
+| Phase 1: strict schema, validate, retry the failures | built: `extract_answers.py` validates, `extract_run.py` retries |
+| Phase 1: entity resolution by embedding similarity, aliases kept | built: `04_resolve.py`, `all-MiniLM-L6-v2`, 0.85 cut, blocked candidates, every original string kept |
+| Phase 1: MERGE rather than CREATE | built: `05_write_graph.py` merges on node id and on the edge key |
+| Phase 1: every edge carries its chunk id | built: `source_chunk_id` on every relationship |
+| Phase 1: budget per document, cache by document hash | built: `08_budget.py`, `result_cache.py` keyed on chunk text, prompt version, model and schema |
+| Phase 1: a confidence field | not built: her schema has none, by her decision |
+| Phase 2: embed the chunks into pgvector | not built: the vectors are one JSON file, `chunk_embeddings.json` |
+| Phase 2: HNSW, `ef_search`, recall at k | not built |
+| Phase 2: both stores share the chunk ids | built: the same chunk id in records, edges and vectors |
+| Phase 3: a cheap router with an enum and a fallback | not built: the model picks a tool each step, and no routing decision is logged |
+| Phase 3: parameterised Cypher, never model-written Cypher | built differently: the answer path reads `graph_edges.json`, so there is no Cypher at all |
+| Phase 4: paths as statements, labelled context, a citation per claim | partly: 06 and 11 both check every citation against what was retrieved; graph facts and passages are not labelled apart in the prompt |
+| Phase 5: fifty to a hundred questions with hop counts | partly: twenty slots with hops 0, 1 and 2, all twenty still `REPLACE`, plus two examples |
+| Phase 5: both systems, accuracy by hop count | not run: 12 and 13 are built, and neither answerer has run against a live model yet |
+| Phase 5: latency and cost per query | not measured |
+| Phase 5: the benchmark table at the top of the README | not built |
+| Done when: an API endpoint answers with validated citations | built: `07_api.py`, routes `/ask`, `/confirm`, `/runs/{id}`, `/health`, `/`. Never run against a live model here |
+
+## The numbers that are real
+
+| number | value | where it came from |
+| --- | --- | --- |
+| tests | 1158 pass, 0 fail | `python -m pytest -q` at commit `166f7e2`, 21 Dec 2026 |
+| entity precision | 0.969, 63 of 65 produced correct, 2 wrong, 66 missing | `evals/accuracy-2026-12-20.md`, sheet `evals/accuracy-2026-12-20-items.csv`, commit `ed3321e` |
+| entity recall | 0.488 | same |
+| relationship precision | 0.452, 14 of 31 correct, 17 wrong, 0 missing | same |
+| relationship recall | 1.000, inside the records scored | same |
+| the accuracy sample | 30 of 66 judgeable records, one reader, 10-K only | same |
+| records in the 20 Dec run | 77 | that run's `data/extraction_phase/records.jsonl`, counted 21 Dec |
+| records outside the accuracy sheet | 11, all from the older chunk config `04e605fe` | same file |
+| registrant id before the repair | `aapl` 3, `apple_inc` 36, no registrant 38 | `repair_registrant.py` on those 77 records, 21 Dec |
+| registrant id after the repair | `aapl` 39, 55 edges moved, 36 records repaired | same |
+| the question set | 22 rows: 2 examples, 20 unfilled, hops 0, 1, 2 | `app/extraction/questions.json` |
+| the corpus | 10 companies | `configs/companies.json` |
+| the vocabulary | 8 entity types, 9 relationship types, no PERSON | `app/extraction/vocabulary.json` |
+
+Not measured, and not to be quoted as a result:
+
+- Resolution quality. The merge pairs sheet exists and is unfilled: `evals/merge-pairs.csv`.
+- The graph itself. No measure of it exists.
+- Answer accuracy on either path. Neither has run against a live model.
+- Latency and cost of a real run. `08_budget.py` computes them from a trace, and no trace of a full corpus run exists.
+- Recall at k for either vector path.
+- Whether `05 --write` has ever written to a live Neo4j.
+
+## Repairing a records file without a model call
 
 `repair_registrant.py` reads an existing `records.jsonl`, finds the registrant in each record by the filing company's name, sets its id to the slug of the ticker, and moves the edges that pointed at the old id. Nothing else changes, and the input file is never written to: it writes `records_repaired.jsonl` next to it.
 
-```
-python app/extraction/repair_registrant.py --records data/extraction_phase/records.jsonl
-python app/extraction/repair_registrant.py --records data/extraction_phase/records.jsonl --dry-run
-```
+    python app/extraction/repair_registrant.py --records data/extraction_phase/records.jsonl
+    python app/extraction/repair_registrant.py --records data/extraction_phase/records.jsonl --dry-run
 
-Each record is printed with its id before, its id after, the edges moved, and the version it carries. A repaired record is marked `prompt_version: canonical-id-v16-repaired` in its metadata, so it is never mistaken for a freshly extracted one; an untouched record keeps the version it had. A record with no registrant entity, or with two, is left alone and reported: this pass never adds or removes an entity or a relationship.
+Each record is printed with its id before, its id after, the edges moved, and the version it carries. A repaired record is marked `prompt_version: canonical-id-v16-repaired` in its metadata, so it is never mistaken for a freshly extracted one. An untouched record keeps the version it had. A record with no registrant entity, or with two, is left alone and reported: this pass never adds or removes an entity or a relationship.
 
-Step 07 needs FastAPI and uvicorn, already in `requirements.txt`. The file name starts with a digit, so `uvicorn app.extraction.07_api:app` is not the way to start it: `python -m app.extraction.07_api` works because the module runs uvicorn itself on 127.0.0.1:8000. `python -m uvicorn app.extraction.07_api:app --port 8000` also works if the app is already importable in the environment.
+## Where the rest of the code is
 
-The API adds no answering logic: every route calls step 06's own functions. `POST /ask` returns the answer, the evidence chunk and entity ids, the stop reason, the steps used and the run id; an answer that failed the evidence gate, or a loop that ran out of steps, comes back as 422 with the reason rather than an empty body. `GET /health` reports five booleans with a line each: the graph file, the entity file, the chunk vectors, whether sentence-transformers imports, and whether a provider key is set. `GET /runs/{run_id}` returns one record out of `agent_runs.jsonl`. `POST /confirm` finishes a run that stopped at the gate: `/ask` returns 409 with the action it wants to take, and nothing that writes or spends runs until that confirmation arrives for the same run id. The page at `/` is one file with no framework, no build step and no CDN.
+Helpers beside the numbered stages, one job each:
 
-Step 04 needs `sentence-transformers` and the model `sentence-transformers/all-MiniLM-L6-v2`. The first run downloads it once, about 90 MB; after that it runs on the CPU. Vectors are cached in `data/extraction_phase/embeddings.json`, so a second run embeds only new text. If the package is missing, the step stops and names it rather than falling back to name-only matching.
+- `extract_prompts.py`: the system prompt, the JSON schema, the caps, `PROMPT_VERSION`.
+- `extract_client.py`: the request envelope, system message plus the chunk.
+- `extract_answers.py`: pre-flight screening, the validator, the registrant rule.
+- `extract_run.py`: calls, retries, breaker, cache, locked writes.
+- `company_names.py`: ticker and cik to the filing company's name.
+- `result_cache.py`: the cache key and the local store.
+- `qa_support.py`: the embedding call, the vector file, the settings in `configs/qa.yaml`.
+- `ask_paths.py`, `score_support.py`, `step_files.py`: the question set, the scoring rules, the file loading for 12 and 13.
+- `vocabulary.json`: the closed type lists. `questions.json`: the question set.
 
-Step 08 is the budget. It measures the newest run in `trace.jsonl` only, because the trace is append only and a figure taken over three generations would describe no run that happened. From that run it prints tokens in and out per chunk, requests per chunk including retries, and the wall clock from the first request to the last answer, which already includes the waiting the pacer did. It then costs a document of a given number of chunks, projects the whole corpus (300 and 1,887 by default, `--chunks` for others), and puts a dollar figure on the tokens at the published price with the page and the day it was read; that figure is labelled the paid equivalent because the free tier charges nothing for input or output. It also states the answer cache rule and what a re-run of the same corpus saves. Nothing is called and nothing is written.
+## Older notes, kept as they were
 
-Steps 09, 10 and 11 are the short question-answer path, and they need no database and no new dependency: 09 reads the chunk ids out of `records.jsonl` and the text out of `chunks.jsonl`, calls `gemini-embedding-001` once per chunk, and saves each vector under its chunk id together with a hash of the text it came from, so a second run embeds only what is new and a chunk whose text changed is embedded again; the file is rewritten after every chunk, so an interrupted run keeps its work. 10 embeds the question as a query and compares it with every saved vector by plain cosine similarity in Python, printing the top five with scores. 11 sends those five chunks and the question to the free-tier model at temperature zero and asks for one JSON object, `{"answer": ..., "chunk_ids": [...]}`; it then checks the cited ids against the five that were actually retrieved, and if one cited id is outside them the answer is refused and the refusal is printed as the result with exit code 1. An answer that cites no chunk is printed as no answer, exit code 2, because nothing traces it to the passages. Settings live in `configs/qa.yaml` with the pages and the day the model id and the two task types were read; changing the embedding model means running 09 again, since vectors from two models cannot be compared. The three steps print the path of anything they write, and 09 and 11 print what they are about to call before calling it.
-
-Step 06 is the agent loop. Each step the model picks graph_lookup, vector_search or fetch_chunk; every tool returns text with the chunk ids and entity ids it used. vector_search returns the top hits first and then, marked as neighbours, the chunk before and after each hit in its own document, read from the position in the chunk id rather than searched for; neighbours are capped at one each side per hit, never scored, and evidence quoted from one passes the gate. An answer is accepted only when every claim's evidence sentence appears in that text and every cited chunk id was returned by a tool, so an answer that invents evidence is rejected and the loop goes on. It stops on an accepted answer, on the step budget, or when a tool returns nothing twice, and the record names which: `no_usable_step` when the model never produced a step the parser accepts, `no_evidence_retrieved` when no tool returned a chunk, `answer_rejected` when every answer failed the evidence gate, and the printed record carries the first parser problem or the last rejection so the cause is read rather than guessed at. Before the first step it prints what it loaded, with the path and the count for the chunks, the entities, the edges and the vectors, plus the entities and edge types the graph holds, so a graph that cannot answer is visible before the budget is spent; a missing chunk file, entity file or embedding model stops the run there instead of looping eight times. The step call asks the provider for JSON without a strict schema, because a step is a choice between a tool call and an answer and no single schema expresses that choice. `gate_action` is the one gate for anything that writes or costs: without `--confirm-write` it asks instead of acting. Runs go to `agent_runs.jsonl`, append only; the last few turns go to `agent_conversation.json`; facts go to `agent_memory.json` only when added with `--remember --from-chunk`. It uses the free-tier provider already in `configs/backend.yaml` and the same local model step 04 uses for vectors.
-
-Step 05 is a dry run unless `--write` is passed, so nothing touches a database by accident. A dry run writes `graph_plan.json`, `graph_nodes.json` and `graph_edges.json` under `data/extraction_phase/`. `--write` reads `NEO4J_URI`, `NEO4J_USER` and `NEO4J_PASSWORD` from `.env` or the environment, a value already exported wins over the file, and the password is never asked for in chat. The write uses MERGE with a uniqueness constraint on the entity id, so re-running it updates the graph instead of duplicating it.
-
-`--list-sections` prints every distinct section value with its count, per filing type, plus how many chunks carry no section value, and then what the target list in `TARGET_SECTIONS` (10-K items 1, 1A, 7 and 8-K items 1.01, 2.02) would keep. It reads only and writes nothing, so it is the first command to run when the section labels are unknown. `--sections` takes a comma list of those values, matched exactly against the chunk's `item_id` after trimming and case folding, and filters before the cap so the cap applies to what survives. With no `--sections` the selection is exactly what it was before.
-
-`--max-chunks` keeps whole chunks in file order, so it can stop partway through a filing. When it does, step 01 prints which filing it cut and at which chunk, and records the same in `selection_manifest.json` as `truncated_filing`; a half filing is visible rather than silent.
-
-For a pilot, `--per-form N` takes up to N chunks of each filing type, skipping the chunks already recorded and the boilerplate ones, so every slot in the sample is a real call and the relationship yield is split across the forms. `--limit N` instead takes the first N chunks of the file, whatever their form.
-
-Helpers beside them: `extract_prompts.py` (the static system prompt, the JSON schema, the caps), `extract_client.py` (the request envelope: system message plus the chunk), `extract_answers.py` (pre-flight screening and the validator), `extract_run.py` (calls, retries, breaker, locked writes), `result_cache.py` (cache key and local store), `vocabulary.json` (the closed type lists).
-
-The record written for a chunk is her structure exactly: `metadata` (filled from the chunk record, not by the model), `entities` with `canonical_id`, `canonical_name`, `aliases`, `type`, `description`, and `relationships` with `source`, `target`, `type`, `evidence`, `fiscal_year`, `source_chunk_id`. There is no confidence field. The per-call facts (provider, tokens, latency, cache key) go to `trace.jsonl`, joined by chunk id.
-
-The output cap is `MAX_OUTPUT_TOKENS = 1500` in `extract_prompts.py`, sized for eight entities with descriptions and aliases plus twelve relationships each carrying an evidence quote. A provider's own ceiling in `configs/backend.yaml` wins when it is smaller, and step 02 prints which applied. An answer cut off at the cap - finish reason `length`, or a provider error naming max completion tokens - is retried once at double the cap (never past that ceiling) and counted as "truncated, retried at a higher cap"; a second truncation is a failed call, not a schema failure. The input slice, the entity and relationship caps and the prompt are unchanged.
-
-The evidence check compares the quote and the chunk after both are put in the same form: whitespace collapsed, curly quotes and dashes as ASCII, spaces removed before punctuation and between digits. That is what a PDF-extracted "April 2 8 , 2022" does to a sentence, and a model tidies it when it quotes, so without this a true quote was rejected and its whole record with it. The words, their order and their case must still match: it is not a fuzzy match. A rejected relationship rejects its record, so step 02 counts both reasons a run can end with no relationships: an answer with entities but no relationships, and relationships rejected for evidence.
-
-A 429 is handled by the limit it names, not by the status code alone. The body and the retry-after header say whether a per-minute limit (RPM, TPM) or a per-day limit (RPD, TPD) was hit: a per-minute one is waited out and never trips the breaker, a per-day one stops that provider for the run. After five per-minute limits in a row the provider is set aside for the run without tripping the breaker, and its chunks go to the next provider. When the response says nothing usable, it is treated as per-minute, because a wrongly retried call costs one request and a wrongly tripped breaker costs the run. The classification is on each trace row and counted separately in the report.
-
-Two modes. `chain` (the default) fills one corpus: the first provider takes chunks until its cap or breaker stops it, then the next provider takes what is left. `compare` sends every chunk to every provider and writes one records file per provider, which is the only way the provider columns are comparable.
-
-Step 03 prints relationship yield twice, and the two are not the same number. "Every record in the file" averages everything ever written, so it can mix prompt versions; it names the versions it is mixing, from the trace. "This run only" is the records this run wrote under the current prompt version, split by filing type, with the format probe counted apart from the extraction calls. Use the second one to judge a pilot. Step 02 prints the same block, so a pilot can be read without running step 03.
-
-**This phase is self-contained.** Nothing under `app/extraction/` imports the `pipeline` package, so it runs on a checkout where the `pipeline` directory is not there at all. `01_select_chunks.py` carries its own copy of the selection rules that stage `pipeline/01b_select_existing.py` also uses; `tests/test_extraction_phase.py` compares the two copies on the same file and fails if they ever disagree. Do not reconnect them.
-
-Because the prompt and the schema are her new ones, these numbers are not comparable with her older 12,000-chunk run or with stage 04.
-
-## Known limitations
-
-- The ontology has no PERSON type. A person named in a filing is forced into the nearest available type, usually ORGANIZATION. That is a deliberate choice with a known cost, not an oversight.
-- A self-reference such as "The Company" or "the Registrant" is renamed to the ticker's canonical id at extraction time, so the registrant never becomes its own node. A separate entity for the registrant's legal name is left to entity resolution.
+These sections describe the older `pipeline` package, the golden-run scripts and the observability layer. They are not part of the numbered stages above. Nothing in them changed.
 
 ## Run observability
 
