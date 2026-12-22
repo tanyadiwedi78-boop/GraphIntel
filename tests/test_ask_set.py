@@ -80,14 +80,34 @@ def test_a_missing_path_is_recorded_rather_than_raised():
     assert written[0]["status"] == "path_unavailable"
 
 
-def test_a_path_that_stops_is_recorded():
+def test_a_call_that_fails_is_path_error_not_unavailable():
+    # Changed 22 Dec: a failed call used to be recorded as path_unavailable, which reads as
+    # the graph having nothing to say. A path that never built is unavailable; a call that
+    # broke is an error, and its reason goes in its own field.
     def stopping(question):
         raise SystemExit("the graph is missing")
 
     rows, _ = ask_set.ready_questions(document([slot("q01", "One?")]))
     written = ask_set.run_set(rows, {"graph": stopping})
+    assert written[0]["status"] == "path_error"
+    assert "graph is missing" in written[0]["error"]
+    assert written[0]["answer"] == ""
+
+
+def test_a_path_that_never_built_is_path_unavailable_with_its_reason():
+    rows, _ = ask_set.ready_questions(document([slot("q01", "One?")]))
+    written = ask_set.run_set(rows, {"graph": "No vectors: run step 09 first."})
     assert written[0]["status"] == "path_unavailable"
-    assert "graph is missing" in written[0]["answer"]
+    assert "run step 09" in written[0]["error"]
+
+
+def test_an_error_row_prints_its_reason(capsys):
+    rows, _ = ask_set.ready_questions(document([slot("q01", "One?")]))
+    written = ask_set.run_set(rows, {"graph": "No vectors: run step 09 first."})
+    ask_set.print_rows(written, show=False)
+    printed = capsys.readouterr().out
+    assert "path_unavailable" in printed
+    assert "run step 09" in printed
 
 
 def test_write_rows_writes_one_json_object_per_line(tmp_path):
@@ -106,3 +126,94 @@ def test_main_refuses_a_set_with_no_ready_questions(tmp_path, capsys):
     code = ask_set.main(["--questions", str(path), "--out", str(tmp_path / "answers.jsonl")])
     assert code == 1
     assert "No ready questions" in capsys.readouterr().out
+
+
+def test_a_resumed_pass_keeps_answers_and_asks_only_what_is_missing(tmp_path, monkeypatch):
+    questions = tmp_path / "questions.json"
+    questions.write_text(json.dumps(document([slot("q01", "One?"), slot("q02", "Two?")])),
+                         encoding="utf-8")
+    out = tmp_path / "answers.jsonl"
+    asked = []
+
+    def graph(question):
+        asked.append(question)
+        return {"answer": "g", "cited": ["c1"], "status": "accepted", "model": "fake",
+                "evidence": []}
+
+    def vector(question):
+        return {"answer": "v", "cited": ["c1"], "status": "accepted", "model": "fake",
+                "evidence": []}
+
+    monkeypatch.setattr(ask_set, "graph_answerer", lambda: graph)
+    monkeypatch.setattr(ask_set, "vector_answerer", lambda: vector)
+    args = ["--questions", str(questions), "--out", str(out), "--batch", "1"]
+    assert ask_set.main(args) == 0
+    assert asked == ["One?"]
+    assert len(ask_set.load_rows(out)) == 2
+
+    assert ask_set.main(args) == 0
+    assert asked == ["One?", "Two?"]
+    rows = ask_set.load_rows(out)
+    assert len(rows) == 4
+    assert [row["question_id"] for row in rows] == ["q01", "q01", "q02", "q02"]
+
+
+def test_a_failed_row_is_asked_again_on_the_next_pass(tmp_path, monkeypatch):
+    questions = tmp_path / "questions.json"
+    questions.write_text(json.dumps(document([slot("q01", "One?")])), encoding="utf-8")
+    out = tmp_path / "answers.jsonl"
+    calls = []
+
+    def graph(question):
+        calls.append(question)
+        if len(calls) == 1:
+            raise SystemExit("the model call failed after 3 attempts: http_failure 429")
+        return {"answer": "g", "cited": [], "status": "accepted", "model": "fake", "evidence": []}
+
+    monkeypatch.setattr(ask_set, "graph_answerer", lambda: graph)
+    monkeypatch.setattr(ask_set, "vector_answerer",
+                        lambda: (lambda question: {"answer": "v", "cited": [], "status": "accepted",
+                                                   "model": "fake", "evidence": []}))
+    args = ["--questions", str(questions), "--out", str(out), "--resume"]
+    ask_set.main(args)
+    first = ask_set.load_rows(out)
+    assert [row["status"] for row in first if row["path"] == "graph"] == ["path_error"]
+    ask_set.main(args)
+    second = ask_set.load_rows(out)
+    graph_rows = [row for row in second if row["path"] == "graph"]
+    assert [row["status"] for row in graph_rows] == ["accepted"]
+    assert len(second) == 2
+
+
+def test_without_resume_the_file_is_written_fresh(tmp_path, monkeypatch):
+    questions = tmp_path / "questions.json"
+    questions.write_text(json.dumps(document([slot("q01", "One?")])), encoding="utf-8")
+    out = tmp_path / "answers.jsonl"
+    out.write_text(json.dumps({"question_id": "q09", "path": "graph", "status": "accepted",
+                               "answer": "old", "cited_chunk_ids": [], "error": ""}) + "\n",
+                   encoding="utf-8")
+    monkeypatch.setattr(ask_set, "graph_answerer",
+                        lambda: (lambda question: {"answer": "g", "cited": [], "status": "accepted",
+                                                   "model": "fake", "evidence": []}))
+    monkeypatch.setattr(ask_set, "vector_answerer",
+                        lambda: (lambda question: {"answer": "v", "cited": [], "status": "accepted",
+                                                   "model": "fake", "evidence": []}))
+    ask_set.main(["--questions", str(questions), "--out", str(out)])
+    assert [row["question_id"] for row in ask_set.load_rows(out)] == ["q01", "q01"]
+
+
+def test_nothing_left_to_ask_keeps_the_file_and_says_so(tmp_path, monkeypatch, capsys):
+    questions = tmp_path / "questions.json"
+    questions.write_text(json.dumps(document([slot("q01", "One?")])), encoding="utf-8")
+    out = tmp_path / "answers.jsonl"
+    monkeypatch.setattr(ask_set, "graph_answerer",
+                        lambda: (lambda question: {"answer": "g", "cited": [], "status": "accepted",
+                                                   "model": "fake", "evidence": []}))
+    monkeypatch.setattr(ask_set, "vector_answerer",
+                        lambda: (lambda question: {"answer": "v", "cited": [], "status": "accepted",
+                                                   "model": "fake", "evidence": []}))
+    ask_set.main(["--questions", str(questions), "--out", str(out)])
+    before = out.read_bytes()
+    assert ask_set.main(["--questions", str(questions), "--out", str(out), "--resume"]) == 0
+    assert out.read_bytes() == before
+    assert "nothing left to ask" in capsys.readouterr().out

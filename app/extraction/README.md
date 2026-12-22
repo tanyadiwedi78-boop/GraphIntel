@@ -26,6 +26,8 @@ Nothing under `app/extraction/` imports the `pipeline` package. This pipeline ru
 
 Run 01 to 05 once per corpus. Run 06 or 07 per question. Run 08 and 03 to read a run. Run 09 to 13 to compare the two answer paths. 09 must run before 06 or 12, because both answer paths search only the chunks that have an embedding.
 
+A set of twenty questions is more calls than a free tier gives in one pass: each question costs up to four graph calls plus one embedding and one answer call on the vector side. Ask it in small passes instead. `--batch 5` asks five questions and keeps the answers already in the file, so the next pass carries on where the last one stopped; `--resume` asks everything still missing; `--limit N` asks only the first N questions of the set.
+
 Before 12, run `python app/extraction/check_questions.py`. It reads the question set and the chunks, and flags any row whose expected evidence phrase is in no chunk. Read only, no model call.
 
 02 needs a free-tier key in `.env` and `live_authorized: true` in `configs/backend.yaml`. 06 and 07 need both as well. 09 and 11 need the Gemini key. 04 needs `sentence-transformers`, which downloads `all-MiniLM-L6-v2` once, about 90 MB. 05 needs `neo4j` only when `--write` is given.
@@ -82,6 +84,8 @@ Metadata is filled from the chunk, never by the model. There is no confidence fi
 - One rejected relationship rejects the whole record.
 - A record with no relationships is valid. `entity_only` and `evidence_rejected` say whether the model proposed none or all of them were rejected.
 - The extraction phase never writes to a database. 05 is the only stage that can, and only with `--write`.
+- A model call is retried three times on a rate limit, a server error or a transport failure, waiting the retry-after the provider names, capped at 30 seconds. A key, a payment wall, a quota wall or a bad request is not retried.
+- In the answers file, `path_unavailable` means a path never built, and `path_error` means a call failed. The reason is in the row's `error` field, and a failed row is asked again on the next pass.
 
 ## Against architecture.md
 

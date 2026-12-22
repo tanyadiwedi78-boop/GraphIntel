@@ -44,6 +44,7 @@ import math
 import os
 import re
 import sys
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -54,7 +55,8 @@ sys.path.insert(0, str(REPO_ROOT))
 
 from app.extraction import qa_support as qa
 from app.extraction.backend_config import BackendConfigError, load_backend_config
-from app.extraction.extract_client import Client
+from app.extraction.extract_answers import backoff_seconds, classify_error
+from app.extraction.extract_client import Client, is_quota_message
 from app.extraction.providers import CallFailure
 
 DATA_DIR = REPO_ROOT / "data" / "extraction_phase"
@@ -983,6 +985,56 @@ def print_record(record: Dict[str, Any], show_steps: bool) -> None:
     print("  run record -> " + shown_path(RUNS_PATH))
 
 
+RETRY_ATTEMPTS = 3
+RETRYABLE_KINDS = ("rate_limit", "server", "transport")
+MAX_RETRY_WAIT = 30.0
+
+
+def retryable(error: CallFailure) -> bool:
+    """True when waiting and asking again can work; a key, a payment or a bad request cannot."""
+    if is_quota_message(error):
+        return False
+    return classify_error(error) in RETRYABLE_KINDS
+
+
+def wait_seconds(error: CallFailure, attempt: int) -> float:
+    """How long to wait: the retry-after the provider names, capped, or the backoff for this attempt."""
+    wait = error.retry_after
+    if isinstance(wait, (int, float)) and float(wait) > 0:
+        return min(float(wait), MAX_RETRY_WAIT)
+    return backoff_seconds(attempt)
+
+
+def failure_text(error: CallFailure) -> str:
+    """One line on a failed call: what it was, its status, what class it is, what the provider said."""
+    status = "" if error.status is None else " " + str(error.status)
+    said = " ".join(str(error.message or "").split())
+    return (str(error.kind) + status + " (" + classify_error(error) + ")"
+            + (": " + said[:120] if said else ""))
+
+
+def call_with_retry(client: Any, system: str, user: str,
+                    sleep: Callable[[float], None] = None) -> str:
+    """One model call, retried on a limit or a server error, never on a key or a payment wall."""
+    pause = time.sleep if sleep is None else sleep
+    attempt = 1
+    while True:
+        try:
+            result = client.call(system, user, {})
+            return str(result.get("raw_text") or "")
+        except CallFailure as error:
+            if attempt >= RETRY_ATTEMPTS or not retryable(error):
+                raise SystemExit("the model call failed after " + str(attempt)
+                                 + (" attempt" if attempt == 1 else " attempts")
+                                 + ": " + failure_text(error)) from None
+            wait = wait_seconds(error, attempt)
+            print("  model call failed: " + failure_text(error) + ", waiting "
+                  + str(round(wait, 1)) + "s (retry " + str(attempt) + " of "
+                  + str(RETRY_ATTEMPTS - 1) + ")")
+            pause(wait)
+            attempt = attempt + 1
+
+
 def provider_model(plan: Any) -> Tuple[Optional[Callable[[str, str], str]], str, str]:
     """A model callable over the free-tier provider in configs/backend.yaml."""
     spec = None
@@ -1006,11 +1058,7 @@ def provider_model(plan: Any) -> Tuple[Optional[Callable[[str, str], str]], str,
     client.use_json_object()
 
     def ask(system: str, user: str) -> str:
-        try:
-            result = client.call(system, user, {})
-        except CallFailure as error:
-            raise SystemExit("the model call failed: " + str(error)) from None
-        return str(result.get("raw_text") or "")
+        return call_with_retry(client, system, user)
 
     return ask, spec.provider + "/" + spec.model, ""
 
