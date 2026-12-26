@@ -167,6 +167,7 @@ measurement of this pipeline on your data, with your judgement behind every numb
 | --- | --- |
 | `app/extraction/02_extract.py` | `--out-dir` (every file the run writes stays in that folder), `--sample N` (a spread of chunks, one call and one record each, deterministic), `.env` is read, and the run prints its folder and its sample |
 | `app/extraction/extract_run.py` | every record carries `run_id` and `prompt_version` in its metadata; a rejected answer is no longer written to the cache when the cache is off |
+| `app/extraction/extract_prompts.py`, `extract_client.py` | the schema sent to Gemini has `additionalProperties` and `maxItems` removed at every depth, because Gemini's responseSchema refuses them (400 "Unknown name additionalProperties"); the reply is still judged against the full schema, so nothing we enforce got weaker |
 | `app/extraction/03_report.py` | `--out-dir`; a cost-per-1,000-chunks line; a crash in the printed report whenever the cache was bypassed is fixed |
 | `app/extraction/08_budget.py` | `--out-dir` |
 | `evals/review_sheet.py` | an `evidence` column with the full quote and an `evidence_verdict` column |

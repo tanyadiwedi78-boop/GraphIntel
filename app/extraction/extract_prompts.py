@@ -162,11 +162,41 @@ def relationship_schema(vocabulary: Dict[str, Any]) -> Dict[str, Any]:
             "required": list(RELATIONSHIP_FIELDS), "additionalProperties": False}
 
 
+# The keys Gemini's responseSchema message has no field for, so they are dropped from the
+# request at every depth. additionalProperties is the one that is refused outright: a run on
+# 26 Dec came back 400 "Unknown name additionalProperties at
+# generation_config.response_schema.properties[0].value.items: Cannot find field", which is
+# the entity object's own additionalProperties, not the top-level one. The rest are
+# maxItems is left out for the same reason the code always left it out here, and because the
+# validator enforces both caps (extract_answers.py: more than 8 entities, more than 12
+# relationships), so a bounded request buys nothing the answer check does not already do.
+# The rest are JSON-Schema-only structural keywords the message cannot represent either, and
+# none of them is emitted by the schema below today.
+#
+# Dropping them weakens nothing we enforce: the reply is still judged against the full
+# schema and the closed vocabulary by extract_answers.judge_answer, which is where the
+# contract has always been enforced. The request is only what the model is asked to honour.
+GEMINI_UNSUPPORTED_KEYS = ("additionalProperties", "maxItems", "minItems", "$defs",
+                           "definitions", "$schema", "$id", "$ref", "patternProperties",
+                           "unevaluatedProperties", "dependencies", "dependentSchemas",
+                           "dependentRequired", "const", "if", "then", "else", "examples")
+
+
+def gemini_response_schema(schema: Any) -> Any:
+    """The same schema with the keys Gemini's responseSchema cannot take, removed everywhere."""
+    if isinstance(schema, dict):
+        return {key: gemini_response_schema(value) for key, value in schema.items()
+                if key not in GEMINI_UNSUPPORTED_KEYS}
+    if isinstance(schema, list):
+        return [gemini_response_schema(item) for item in schema]
+    return schema
+
+
 def strict_schema(vocabulary: Dict[str, Any], for_gemini: bool = False) -> Dict[str, Any]:
     """The whole answer as JSON Schema for providers that enforce one.
 
-    Gemini's responseSchema subset rejects additionalProperties and maxItems, so
-    those two are left out there and the validator enforces the caps instead.
+    Gemini's responseSchema subset rejects additionalProperties, at any depth, and the
+    code leaves maxItems out there too; the validator enforces the caps instead.
     """
     entities: Dict[str, Any] = {"type": "array", "items": entity_schema(vocabulary)}
     relationships: Dict[str, Any] = {"type": "array",
@@ -180,7 +210,8 @@ def strict_schema(vocabulary: Dict[str, Any], for_gemini: bool = False) -> Dict[
                               "required": ["entities", "relationships"]}
     if not for_gemini:
         schema["additionalProperties"] = False
-    return schema
+        return schema
+    return gemini_response_schema(schema)
 
 
 def json_object_hint() -> str:

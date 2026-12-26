@@ -22,6 +22,7 @@ from typing import Any, Dict, Optional
 from urllib.error import HTTPError
 from urllib.request import Request
 
+from app.extraction.extract_prompts import gemini_response_schema
 from app.extraction.providers import (CallFailure, JSONProvider, error_body_text,
                                       first_finish_reason, provider_error_codes,
                                       provider_error_message, transport_cause,
@@ -90,7 +91,10 @@ class Client:
                                       "responseMimeType": "application/json",
                                       "thinkingConfig": {"thinkingLevel": "LOW"}}
         if self.mode == SCHEMA_MODE:
-            generation["responseSchema"] = schema
+            # Whatever schema the caller built, Gemini only ever receives the keys its
+            # responseSchema message has a field for. The full schema still judges the
+            # answer on the way back.
+            generation["responseSchema"] = gemini_response_schema(schema)
         return {"systemInstruction": {"parts": [{"text": system}]},
                 "contents": [{"role": "user", "parts": [{"text": user}]}],
                 "generationConfig": generation}

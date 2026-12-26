@@ -17,6 +17,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 EXTRACTION_DIR = REPO_ROOT / "app" / "extraction"
 sys.path.insert(0, str(REPO_ROOT))
 
+from app.extraction import extract_answers as answers
+from app.extraction import extract_client as client_step
+from app.extraction import extract_prompts as prompts
 from app.extraction.backend_config import BackendPlan, BreakerPlan, ProviderPlan, RetryPlan
 from evals import review_sheet, score_review
 
@@ -150,6 +153,64 @@ def run_night(tmp_path: Path, monkeypatch, rows: list = None, sample: int = 4) -
                               "--no-cache", "--no-probe-formats"])
     assert code == 0
     return run_dir
+
+
+# ---------------------------------------------------------------- the Gemini request
+
+def every_key(node) -> set:
+    """Every dictionary key anywhere in a schema, at any depth."""
+    keys = set()
+    if isinstance(node, dict):
+        for key, value in node.items():
+            keys.add(key)
+            keys = keys | every_key(value)
+    elif isinstance(node, list):
+        for item in node:
+            keys = keys | every_key(item)
+    return keys
+
+
+def test_the_gemini_request_carries_no_key_gemini_rejects():
+    schema = prompts.strict_schema(extract_step.load_vocabulary())
+    body = client_step.Client("gemini", "gemini-4-hydrogen", 2000).body("system", "chunk", schema)
+    sent = body["generationConfig"]["responseSchema"]
+    sent_keys = every_key(sent)
+    # The one that failed a real run on 26 Dec, at the entity object, not at the top.
+    assert "additionalProperties" not in sent_keys
+    assert [key for key in sent_keys if key in prompts.GEMINI_UNSUPPORTED_KEYS] == []
+    # What Gemini does accept survives, so the request still describes the answer.
+    assert sent["type"] == "object"
+    assert set(sent["required"]) == {"entities", "relationships"}
+    entities = sent["properties"]["entities"]["items"]
+    assert set(entities["required"]) == {"canonical_name", "aliases", "type", "description"}
+    assert "ORGANIZATION" in entities["properties"]["type"]["enum"]
+    relationships = sent["properties"]["relationships"]["items"]
+    assert set(relationships["required"]) == {"source", "target", "type", "evidence",
+                                              "fiscal_year", "source_chunk_id"}
+    # The other providers are untouched: they still get the closed schema.
+    other = client_step.Client("openrouter", "meta/muse-ember-1.1:free", 2000).body(
+        "system", "chunk", schema)["response_format"]["json_schema"]["schema"]
+    assert other["additionalProperties"] is False
+    assert other["properties"]["entities"]["items"]["additionalProperties"] is False
+
+
+def test_a_valid_reply_still_validates_and_an_invalid_one_is_still_rejected():
+    vocabulary = extract_step.load_vocabulary()
+    prepared, _ = extract_step.prepare_chunks([chunk("c-1")])
+    good = answers.judge_answer(answer("c-1"), prepared[0]["chunk"], vocabulary)
+    assert good["accepted"] is True
+    assert len(good["entities"]) == 3
+    assert len(good["relationships"]) == 1
+
+    unknown_type = json.loads(answer("c-1"))
+    unknown_type["entities"][0]["type"] = "PERSON"
+    refused = answers.judge_answer(json.dumps(unknown_type), prepared[0]["chunk"], vocabulary)
+    assert refused["accepted"] is False
+
+    not_in_chunk = json.loads(answer("c-1"))
+    not_in_chunk["relationships"][0]["evidence"] = "A sentence that is nowhere in this chunk."
+    refused = answers.judge_answer(json.dumps(not_in_chunk), prepared[0]["chunk"], vocabulary)
+    assert refused["accepted"] is False
 
 
 # ---------------------------------------------------------------- the sample
