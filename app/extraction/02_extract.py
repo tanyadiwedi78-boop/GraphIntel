@@ -21,6 +21,17 @@ is how 2,000 chunks get done on free keys. `compare` sends every chunk to every
 provider, which is the only way the three columns are comparable, and writes one
 records file per provider.
 
+One clean run of its own, that cannot mix with anything already extracted:
+
+      python app/extraction/02_extract.py --out-dir data/runs/2026-12-26-night \
+          --sample 20 --concurrency 4 --no-cache
+
+--out-dir puts every file the run writes in that folder, so the records, the trace, the
+cache and the run state of an older run are neither read nor appended to. --sample N
+picks N chunks spread over filing type, section and company, each one exactly one call
+and one record, and writes their text into the same folder so the review sheet and the
+scorer can read the run on its own.
+
 Run:  python app/extraction/02_extract.py
       python app/extraction/02_extract.py --mode compare --providers gemini,groq
       python app/extraction/02_extract.py --limit 5 --concurrency 2
@@ -31,6 +42,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 import uuid
 from datetime import datetime, timezone
@@ -50,7 +62,8 @@ from app.extraction.extract_prompts import (MAX_ATTEMPTS, MAX_CHUNK_CHARS, MAX_E
                                             TEMPERATURE, load_vocabulary, strict_schema,
                                             system_prompt)
 from app.extraction.extract_run import (PROMPT_VERSION, Writer, build_user_message,
-                                        provider_row, recorded_ids, run_provider)
+                                        provider_row, recorded_ids, run_provider,
+                                        set_records_dir)
 
 DATA_DIR = REPO_ROOT / "data" / "extraction_phase"
 CHUNKS_PATH = DATA_DIR / "chunks.jsonl"
@@ -61,6 +74,9 @@ TRACE_PATH = DATA_DIR / "trace.jsonl"
 RUN_STATE_PATH = DATA_DIR / "run_state.json"
 CACHE_PATH = DATA_DIR / "cache.jsonl"
 CONFIG_PATH = REPO_ROOT / "configs" / "backend.yaml"
+ENV_PATH = REPO_ROOT / ".env"
+# Step 01's selection is shared by every run; a run folder keeps its own copy.
+SELECTED_CHUNKS_PATH = REPO_ROOT / "data" / "extraction_phase" / "chunks.jsonl"
 
 PROVIDER_CONCURRENCY = {"gemini": 10, "openrouter": 6, "groq": 3}
 DEFAULT_CONCURRENCY = 4
@@ -75,10 +91,205 @@ def shown_path(path: Path) -> str:
         return str(path)
 
 
+def run_paths(out_dir: str) -> Dict[str, Path]:
+    """Every file one run writes, all inside the folder that run owns.
+
+    With no --out-dir this is data/extraction_phase, exactly as before, so an ordinary
+    run is unchanged. With one, nothing outside that folder is read or written: the
+    records file, the trace, the cache and the run state belong to this run alone.
+    """
+    base = Path(out_dir).expanduser() if out_dir else DATA_DIR
+    if not base.is_absolute():
+        base = REPO_ROOT / base
+    return {"base": base,
+            "chunks": base / "chunks.jsonl",
+            "manifest": base / "selection_manifest.json",
+            "records": base / "records.jsonl",
+            "records_dir": base / "records",
+            "trace": base / "trace.jsonl",
+            "state": base / "run_state.json",
+            "cache": base / "cache.jsonl"}
+
+
+def use_run_dir(paths: Dict[str, Path]) -> None:
+    """Rebase this step, and the record writer, onto one run's own folder."""
+    global DATA_DIR, CHUNKS_PATH, MANIFEST_PATH, RECORDS_PATH, RECORDS_DIR
+    global TRACE_PATH, RUN_STATE_PATH, CACHE_PATH
+    DATA_DIR = paths["base"]
+    CHUNKS_PATH = paths["chunks"]
+    MANIFEST_PATH = paths["manifest"]
+    RECORDS_PATH = paths["records"]
+    RECORDS_DIR = paths["records_dir"]
+    TRACE_PATH = paths["trace"]
+    RUN_STATE_PATH = paths["state"]
+    CACHE_PATH = paths["cache"]
+    set_records_dir(RECORDS_PATH, RECORDS_DIR)
+
+
+def env_pairs(path: Path) -> List[Tuple[str, str]]:
+    """KEY=VALUE lines from an env file: comments skipped, quotes stripped, order kept."""
+    pairs: List[Tuple[str, str]] = []
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except OSError:
+        return pairs
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].strip()
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key:
+            pairs.append((key, value))
+    return pairs
+
+
+def load_env_file(path: Path = None) -> None:
+    """Read .env into the environment, leaving anything already set alone.
+
+    A key that lives in .env is then found the same way a key exported in the shell is,
+    which is what the README has always claimed. python-dotenv is used when it is
+    installed; without it the same file is read directly, so a missing package can never
+    turn into "provider key missing" halfway through a run.
+    """
+    env_path = Path(path) if path is not None else ENV_PATH
+    if not env_path.exists():
+        return
+    try:
+        from dotenv import load_dotenv
+    except ImportError:
+        for key, value in env_pairs(env_path):
+            if key not in os.environ:
+                os.environ[key] = value
+        return
+    load_dotenv(env_path, override=False)
+
+
+def sample_pool(prepared: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The chunks a clean sample can be drawn from: one call and one record each.
+
+    A boilerplate chunk gets an empty record without a request, so it is not a case worth
+    a person's time. A chunk longer than the slice becomes two records under two chunk
+    ids, so it would make the sample larger than the number asked for; both halves stay
+    out, and the number left out is printed rather than hidden.
+    """
+    split = set()
+    for item in prepared:
+        if item.get("tail"):
+            split.add(str(item["chunk_id"])[:-len("#tail")])
+    pool = []
+    for item in prepared:
+        if item["empty"] or item.get("tail"):
+            continue
+        if str(item["chunk_id"]) in split:
+            continue
+        pool.append(item)
+    return pool
+
+
+def spread_by_ticker(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """One chunk per company before any company gets a second, so no ticker dominates."""
+    by_ticker: Dict[str, List[Dict[str, Any]]] = {}
+    for item in items:
+        ticker = str((item.get("metadata") or {}).get("company_ticker") or "")
+        by_ticker.setdefault(ticker, []).append(item)
+    for ticker in by_ticker:
+        by_ticker[ticker].sort(key=lambda row: str(row["chunk_id"]))
+    ordered: List[Dict[str, Any]] = []
+    depth = 0
+    while True:
+        added = 0
+        for ticker in sorted(by_ticker):
+            rows = by_ticker[ticker]
+            if depth < len(rows):
+                ordered.append(rows[depth])
+                added = added + 1
+        if added == 0:
+            break
+        depth = depth + 1
+    return ordered
+
+
+def sample_chunks(pool: List[Dict[str, Any]], count: int) -> List[Dict[str, Any]]:
+    """A stratified pick: one from each filing type and section before any gets a second.
+
+    The pick is deterministic, so the same corpus always gives the same twenty chunks and
+    a score taken tonight is comparable with one taken later. The result comes back in
+    chunk id order, which is how it is written into the run folder.
+    """
+    groups: Dict[Any, List[Dict[str, Any]]] = {}
+    for item in pool:
+        metadata = item.get("metadata") or {}
+        key = (str(metadata.get("filing_type") or ""), str(metadata.get("section") or ""))
+        groups.setdefault(key, []).append(item)
+    for key in groups:
+        groups[key] = spread_by_ticker(groups[key])
+    keys = sorted(groups)
+    picked: List[Dict[str, Any]] = []
+    depth = 0
+    while len(picked) < count:
+        added = 0
+        for key in keys:
+            if depth < len(groups[key]):
+                picked.append(groups[key][depth])
+                added = added + 1
+                if len(picked) >= count:
+                    break
+        if added == 0:
+            break
+        depth = depth + 1
+    return sorted(picked, key=lambda row: str(row["chunk_id"]))
+
+
+def write_run_chunks(path: Path, prepared: List[Dict[str, Any]]) -> int:
+    """The chunks this run extracted, in the run's own folder, with the text it sent.
+
+    The review sheet, the scorer and the later stages all need the chunk text of exactly
+    this run. Writing it beside the records means the run is readable on its own and a
+    sheet can never be built from a different selection than the one that was extracted.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as handle:
+        for item in prepared:
+            row = dict(item["chunk"])
+            row["text"] = item["text"]
+            handle.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
+    return len(prepared)
+
+
+def print_sample(picked: List[Dict[str, Any]], asked: int, pool: int) -> None:
+    """The chunks this run will call, one line each, printed before any call is made."""
+    print("")
+    print("Sample: " + str(len(picked)) + " chunk(s) asked for " + str(asked)
+          + ", drawn from " + str(pool) + " usable chunk(s)")
+    for item in picked:
+        metadata = item.get("metadata") or {}
+        print("  " + str(metadata.get("company_ticker") or "").ljust(7)
+              + str(metadata.get("filing_type") or "").ljust(6)
+              + ("Item " + str(metadata.get("section") or "")).ljust(10)
+              + str(item["chunk_id"]).ljust(42)
+              + str(len(item["text"])) + " chars")
+    if len(picked) < asked:
+        print("  only " + str(len(picked)) + " usable chunk(s) were available, not "
+              + str(asked) + "; the score will rest on fewer cases than planned")
+    print("")
+
+
 def parse_args(argv: List[str] = None) -> argparse.Namespace:
     """Which chunks, which providers, how many at once, and how patient to be."""
     parser = argparse.ArgumentParser(description="Extract every selected chunk, one per request.")
-    parser.add_argument("--chunks", default=str(CHUNKS_PATH), help="the selected chunks file")
+    parser.add_argument("--chunks", default="",
+                        help="the selected chunks file (default: the run folder's own copy, "
+                             "else data/extraction_phase/chunks.jsonl)")
+    parser.add_argument("--out-dir", default="",
+                        help="the folder this run owns; every file it writes goes there and "
+                             "nothing outside it is read or appended to")
+    parser.add_argument("--sample", type=int, default=0,
+                        help="pick N chunks spread over filing type, section and company, one "
+                             "call and one record each (0 means off)")
     parser.add_argument("--mode", default="chain", choices=("chain", "compare"),
                         help="chain fills one corpus across providers (default); "
                              "compare sends every chunk to every provider")
@@ -592,6 +803,12 @@ def print_summary(state: Dict[str, Any]) -> None:
     print("  " + "self-reference entities dropped".ljust(40)
           + str(edge_count(state, "self_reference_dropped"))
           + "   (no ticker, or a relationship that would point at itself)")
+    sample = state.get("sample") or {}
+    if sample:
+        print("  " + "sample for this run".ljust(40) + str(sample.get("picked")) + " of "
+              + str(sample.get("asked")) + " asked, " + str(sample.get("pool"))
+              + " usable in the corpus")
+    print("  " + "run folder".ljust(40) + str(state.get("run_dir") or shown_path(DATA_DIR)))
     print("  run state -> " + shown_path(RUN_STATE_PATH))
     print("  records   -> " + shown_path(RECORDS_PATH if state["mode"] == "chain"
                                          else RECORDS_DIR))
@@ -599,13 +816,22 @@ def print_summary(state: Dict[str, Any]) -> None:
 
 
 def main(argv: List[str] = None) -> int:
+    load_env_file()
     args = parse_args(argv)
+    paths = run_paths(args.out_dir)
+    if args.out_dir:
+        use_run_dir(paths)
     if args.clean_records:
         return clean_records()
-    if args.per_form > 0 and args.limit > 0:
-        print("--limit and --per-form pick a run's chunks in two different ways.")
-        print("Use --per-form for a pilot that covers every filing type, or --limit for the "
-              "first N chunks of the file, not both.")
+    pickers = []
+    for name, value in (("--limit", args.limit), ("--per-form", args.per_form),
+                        ("--sample", args.sample)):
+        if value > 0:
+            pickers.append(name)
+    if len(pickers) > 1:
+        print(" and ".join(pickers) + " pick a run's chunks in different ways.")
+        print("Use --sample for a spread of chunks, --per-form for a pilot that covers every "
+              "filing type, or --limit for the first N chunks of the file, not more than one.")
         return 1
     try:
         plan = load_backend_config(CONFIG_PATH)
@@ -621,9 +847,16 @@ def main(argv: List[str] = None) -> int:
         print("Set it to true on run day; no provider is called before that.")
         return 2
     vocabulary = load_vocabulary()
-    chunks = load_chunks(Path(args.chunks))
+    if args.chunks:
+        chunks_path = Path(args.chunks)
+    elif args.out_dir and paths["chunks"].exists():
+        # A run folder that already has its own chunks is a resumed run of that sample.
+        chunks_path = paths["chunks"]
+    else:
+        chunks_path = SELECTED_CHUNKS_PATH
+    chunks = load_chunks(chunks_path)
     if not chunks:
-        print("No selected chunks at " + str(args.chunks) + ".")
+        print("No selected chunks at " + str(chunks_path) + ".")
         print("Run python app/extraction/01_select_chunks.py first.")
         return 1
     specs = build_specs(plan, args)
@@ -642,7 +875,18 @@ def main(argv: List[str] = None) -> int:
         for path in record_files():
             done = done | recorded_ids(path)
     pilot = None
-    if args.per_form > 0:
+    sample = {}
+    if args.sample > 0:
+        # A clean sample is drawn before the checkpoint can shrink it, so the run folder
+        # holds exactly the chunks this run was asked to extract.
+        pool = sample_pool(prepared)
+        prepared = sample_chunks(pool, args.sample)
+        sample = {"asked": args.sample, "picked": len(prepared), "pool": len(pool)}
+        print_sample(prepared, args.sample, len(pool))
+        if args.out_dir:
+            written_chunks = write_run_chunks(paths["chunks"], prepared)
+            sample["chunks_written"] = written_chunks
+    elif args.per_form > 0:
         # The sample needs the checkpoint first: a chunk that is already recorded must
         # not take one of its slots.
         pilot = per_form_sample(prepared, done, args.per_form)
@@ -718,6 +962,9 @@ def main(argv: List[str] = None) -> int:
     state["run_id"] = run_id
     state["pilot_yield"] = pilot_yield
     state["cache"] = {"bypassed": not args.use_cache, "ignored": cache_ignored}
+    state["sample"] = sample
+    state["run_dir"] = shown_path(paths["base"])
+    state["allow_paid"] = bool(getattr(plan, "allow_paid", False))
     state["settings"] = {"concurrency": args.concurrency, "attempts": args.attempts,
                          "temperature": TEMPERATURE, "max_output_tokens": MAX_OUTPUT_TOKENS,
                          "max_entities": MAX_ENTITIES, "max_relationships": MAX_RELATIONSHIPS,

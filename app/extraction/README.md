@@ -32,6 +32,42 @@ Before 12, run `python app/extraction/check_questions.py`. It reads the question
 
 02 needs a free-tier key in `.env` and `live_authorized: true` in `configs/backend.yaml`. 06 and 07 need both as well. 09 and 11 need the Gemini key. 04 needs `sentence-transformers`, which downloads `all-MiniLM-L6-v2` once, about 90 MB. 05 needs `neo4j` only when `--write` is given.
 
+## One clean run in its own folder
+
+A run that has to stand on its own, with nothing reused from an earlier one, gets its own
+folder:
+
+    python app/extraction/02_extract.py --out-dir data/runs/2026-12-26-night --sample 20 --no-cache
+    python app/extraction/03_report.py --out-dir data/runs/2026-12-26-night
+    python app/extraction/08_budget.py --out-dir data/runs/2026-12-26-night --chunks 1000
+
+- `--out-dir` moves every file the run writes into that folder: `chunks.jsonl`,
+  `records.jsonl`, `trace.jsonl`, `run_state.json`, the cache, and the report. Nothing
+  outside it is read or appended to, so the shared `data/extraction_phase/records.jsonl`
+  is left exactly as it was.
+- `--sample N` picks N chunks spread over filing type, section and company, keeping out
+  the boilerplate chunks and any chunk long enough to split into two calls, so N chunks
+  are N calls and N records. The pick is deterministic and is printed before the first
+  call. The chunks it picked, with the text that was sent, are written to the run
+  folder, which is what makes a review sheet of exactly that run possible.
+- `--no-cache` ignores stored answers and writes none. In a run folder there is nothing
+  to ignore, so the run is clean even if the flag is forgotten.
+- Every record now carries `run_id` and `prompt_version` in its metadata, so a line in a
+  results file can be traced to the run and the prompt that produced it.
+- `04_resolve.py` and `05_write_graph.py` take `--records` and `--entities`, so they can
+  read a run folder too.
+
+The sheet and the scorer for a run:
+
+    python evals/review_sheet.py --chunks data/runs/2026-12-26-night/chunks.jsonl \
+        --records data/runs/2026-12-26-night/records.jsonl \
+        --out evals/night/review-items.csv --text-out evals/night/review-chunks.txt --count 20
+    python evals/score_review.py --sheet evals/night/review-items.csv
+
+The sheet carries each relationship's quote in an `evidence` column with an
+`evidence_verdict` beside it, and the scorer prints evidence-quote accuracy from those
+answers. A blank cell is never counted as correct: it is counted as not reviewed.
+
 ## What each stage reads and writes
 
 All paths are under the repo root.

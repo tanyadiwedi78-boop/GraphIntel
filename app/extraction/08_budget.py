@@ -32,6 +32,20 @@ TRACE_PATH = DATA_DIR / "trace.jsonl"
 CHUNKS_PATH = DATA_DIR / "chunks.jsonl"
 STATE_PATH = DATA_DIR / "run_state.json"
 
+
+def use_run_dir(out_dir: str) -> Path:
+    """Measure one run's own folder, so a budget is never taken over an older trace."""
+    global DATA_DIR, TRACE_PATH, CHUNKS_PATH, STATE_PATH
+    base = Path(out_dir).expanduser()
+    if not base.is_absolute():
+        base = REPO_ROOT / base
+    DATA_DIR = base
+    TRACE_PATH = base / "trace.jsonl"
+    CHUNKS_PATH = base / "chunks.jsonl"
+    STATE_PATH = base / "run_state.json"
+    return base
+
+
 # Read from ai.google.dev/gemini-api/docs/pricing on the day below. Per 1M tokens, USD.
 PRICES = {
     "gemini-4-hydrogen": {"input_per_million": 1.50, "output_per_million": 7.50,
@@ -51,12 +65,14 @@ LIMITS_LINES = [
 def parse_args(argv: List[str] = None) -> argparse.Namespace:
     """Where the run's files are, and which corpus sizes to project to."""
     parser = argparse.ArgumentParser(description="Cost per chunk, per document and at scale.")
-    parser.add_argument("--trace", default=str(TRACE_PATH), help="the trace file")
-    parser.add_argument("--chunks-file", default=str(CHUNKS_PATH),
+    parser.add_argument("--trace", default="", help="the trace file")
+    parser.add_argument("--chunks-file", default="",
                         help="the selected chunks, for grouping by document")
-    parser.add_argument("--state", default=str(STATE_PATH), help="the run state file")
+    parser.add_argument("--state", default="", help="the run state file")
     parser.add_argument("--chunks", type=int, action="append", default=None,
                         help="a corpus size to project to; repeat for several")
+    parser.add_argument("--out-dir", default="",
+                        help="the folder one run owns, as given to step 02")
     return parser.parse_args(argv)
 
 
@@ -343,7 +359,11 @@ def print_cache(measured: Dict[str, Any]) -> None:
 
 def main(argv: List[str] = None) -> int:
     args = parse_args(argv)
-    trace = Path(args.trace)
+    if args.out_dir:
+        use_run_dir(args.out_dir)
+    trace = Path(args.trace) if args.trace else TRACE_PATH
+    chunks_file = Path(args.chunks_file) if args.chunks_file else CHUNKS_PATH
+    state_path = Path(args.state) if args.state else STATE_PATH
     rows = newest_run(read_json_lines(trace))
     measured = measure(rows)
     print("")
@@ -353,13 +373,13 @@ def main(argv: List[str] = None) -> int:
     print_measured(measured, trace)
     if not measured:
         return 1
-    chunk_counts = documents(read_json_lines(Path(args.chunks_file)))
+    chunk_counts = documents(read_json_lines(chunks_file))
     print_documents(chunk_counts, measured)
     sizes = args.chunks or [300, 1887]
     print_projection(sizes, measured)
     print_prices(measured)
     print_cache(measured)
-    state = load_json(Path(args.state))
+    state = load_json(state_path)
     chunks_state = state.get("chunks") or {}
     if chunks_state:
         print("")

@@ -50,6 +50,17 @@ def records_target(mode: str, provider: str) -> Path:
     return RECORDS_DIR / (provider + ".jsonl")
 
 
+def set_records_dir(records: Path, records_dir: Path) -> None:
+    """Point this phase's records at one run's own folder, for a run that must not mix.
+
+    A clean run writes into its own directory, so nothing it produces can land beside a
+    record an older prompt version wrote. Nothing else in this module changes.
+    """
+    global RECORDS_PATH, RECORDS_DIR
+    RECORDS_PATH = Path(records)
+    RECORDS_DIR = Path(records_dir)
+
+
 class Writer:
     """One lock around every append, so two workers can never interleave a line."""
 
@@ -130,9 +141,20 @@ class Writer:
         self.handles = {}
 
 
-def record_for(prepared: Dict[str, Any], judged: Dict[str, Any]) -> Dict[str, Any]:
-    """Her structure exactly: metadata we filled, then entities and relationships."""
-    return {"metadata": prepared["metadata"], "entities": judged["entities"],
+def record_for(prepared: Dict[str, Any], judged: Dict[str, Any],
+               run_id: str = "") -> Dict[str, Any]:
+    """Her structure exactly: metadata we filled, then entities and relationships.
+
+    The metadata also carries the prompt version and the run id, both filled by code
+    from facts known before the call, never by the model. Without them a record in a
+    shared results file cannot be traced to the run and the prompt that produced it,
+    which is exactly how the older records came to mix versions v4 to v15.
+    """
+    metadata = dict(prepared["metadata"])
+    metadata["prompt_version"] = PROMPT_VERSION
+    if run_id:
+        metadata["run_id"] = run_id
+    return {"metadata": metadata, "entities": judged["entities"],
             "relationships": judged["relationships"]}
 
 
@@ -490,7 +512,8 @@ async def write_empty(run: Dict[str, Any], prepared: Dict[str, Any], run_id: str
     run["counters"]["empty"] = run["counters"]["empty"] + 1
     run["edge"]["empty_but_valid"] = run["edge"]["empty_but_valid"] + 1
     key = result_key(prepared, settings["model"], settings.get("schema_version", ""))
-    await settings["writer"].write_record(settings["record_path"], record_for(prepared, judged))
+    await settings["writer"].write_record(settings["record_path"],
+                                          record_for(prepared, judged, run_id))
     await settings["writer"].write_trace(trace_row(run["spec"], prepared, run_id, key, settings,
                                                    judged, None, None, reason))
 
@@ -547,7 +570,7 @@ async def run_chunk(run: Dict[str, Any], client: Client, prepared: Dict[str, Any
             counters["relationships_total"] = counters["relationships_total"] + len(
                 judged["relationships"])
             await settings["writer"].write_record(settings["record_path"],
-                                                  record_for(prepared, judged))
+                                                  record_for(prepared, judged, run_id))
         else:
             # A stored refusal is a reused answer, not a call: counting it as a schema
             # error would blame this provider for a request it never sent.
@@ -641,7 +664,7 @@ async def run_chunk(run: Dict[str, Any], client: Client, prepared: Dict[str, Any
         counters["relationships_total"] = counters["relationships_total"] + len(
             judged["relationships"])
         await settings["writer"].write_record(settings["record_path"],
-                                              record_for(prepared, judged))
+                                              record_for(prepared, judged, run_id))
         if settings.get("use_cache", True):
             await settings["store"].set(key, json.dumps({"accepted": True,
                                                          "empty": judged["empty"],
@@ -662,9 +685,11 @@ async def run_chunk(run: Dict[str, Any], client: Client, prepared: Dict[str, Any
         for position, reason in enumerate(judged["reasons"]):
             count_reason(run, reason)
             remember_example(run, reason, judged["problems"][position])
-        await settings["store"].set(key, json.dumps({"accepted": False, "empty": False,
-                                                     "reasons": judged["reasons"],
-                                                     "entities": [], "relationships": []}))
+        if settings.get("use_cache", True):
+            await settings["store"].set(key, json.dumps({"accepted": False, "empty": False,
+                                                         "reasons": judged["reasons"],
+                                                         "entities": [],
+                                                         "relationships": []}))
     await settings["writer"].write_trace(trace_row(run["spec"], prepared, run_id, key, settings,
                                                    judged, result, latency, "model", "",
                                                    None, cap_used, escalated,
@@ -696,7 +721,9 @@ async def run_provider(spec: Dict[str, Any], prepared: List[Dict[str, Any]], run
                      "store": store,
                      "record_path": records_target(mode, spec["provider"]),
                      "accepted": accepted})
-    if settings.get("probe"):
+    if settings.get("probe") and prepared:
+        # A provider that has no chunks to send is not probed: that call would cost one
+        # of its daily requests to learn a format nothing will use.
         await probe_format(run, client, settings)
     started = time.monotonic()
     tasks = []

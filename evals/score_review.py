@@ -23,6 +23,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 DEFAULT_SHEET = REPO_ROOT / "evals" / "review-items.csv"
 VERDICTS = ("", "correct", "wrong", "missing")
+EVIDENCE_VERDICTS = ("", "yes", "no")
 EXTRACTED_KINDS = ("entity", "relationship")
 ADD_KINDS = ("add-entity", "add-relationship")
 
@@ -64,6 +65,12 @@ def read_sheet(path: Path) -> Tuple[List[Dict[str, str]], List[str]]:
             problems.append("row " + str(number) + ": verdict " + repr(verdict)
                             + " is not correct, wrong, missing or blank")
             continue
+        evidence_verdict = cleaned.get("evidence_verdict", "").lower()
+        if evidence_verdict not in EVIDENCE_VERDICTS:
+            problems.append("row " + str(number) + ": evidence_verdict "
+                            + repr(evidence_verdict) + " is not yes, no or blank")
+            continue
+        cleaned["evidence_verdict"] = evidence_verdict
         if kind in EXTRACTED_KINDS and verdict == "missing":
             problems.append("row " + str(number) + ": an item the extractor produced cannot "
                             "be missing; use correct, wrong, or leave it blank")
@@ -139,11 +146,12 @@ def print_kind(label: str, counts: Dict[str, int]) -> Dict[str, Optional[float]]
 
 
 def reviewed_chunks(rows: List[Dict[str, str]]) -> Dict[str, bool]:
-    """Which chunk ids have at least one decision on them."""
+    """Which chunk ids have at least one decision on them, a quote verdict included."""
     seen: Dict[str, bool] = {}
     for row in rows:
         key = row.get("case", "") + "|" + row.get("chunk_id", "")
-        decided = bool(row["verdict"]) or bool(row["item"] and row["kind"] in ADD_KINDS)
+        decided = (bool(row["verdict"]) or bool(row.get("evidence_verdict"))
+                   or bool(row["item"] and row["kind"] in ADD_KINDS))
         seen[key] = seen.get(key, False) or decided
     return seen
 
@@ -176,6 +184,55 @@ def chunk_table(rows: List[Dict[str, str]]) -> List[Dict[str, Any]]:
 def problems_first(entry: Dict[str, Any]) -> Tuple[int, str]:
     """The chunks with the most wrong and missing items first, then by chunk id."""
     return (-(entry["wrong"] + entry["missing"]), str(entry["chunk_id"]))
+
+
+def evidence_tally(rows: List[Dict[str, str]]) -> Dict[str, int]:
+    """Whether the quote the extractor gave supports the relationship it was given for.
+
+    This is a separate question from whether the relationship is true, and it is the one
+    a substring check cannot answer: a real quote can be attached to the wrong edge. A
+    blank cell is unreviewed and is never counted as either answer.
+    """
+    counts = {"supported": 0, "unsupported": 0, "unreviewed": 0, "no_quote": 0,
+              "correct_but_unsupported": 0, "wrong_but_supported": 0}
+    for row in rows:
+        if row["kind"] != "relationship":
+            continue
+        if not str(row.get("evidence") or "").strip():
+            counts["no_quote"] = counts["no_quote"] + 1
+            continue
+        answer = str(row.get("evidence_verdict") or "")
+        if answer == "yes":
+            counts["supported"] = counts["supported"] + 1
+            if row["verdict"] == "wrong":
+                counts["wrong_but_supported"] = counts["wrong_but_supported"] + 1
+        elif answer == "no":
+            counts["unsupported"] = counts["unsupported"] + 1
+            if row["verdict"] == "correct":
+                counts["correct_but_unsupported"] = counts["correct_but_unsupported"] + 1
+        else:
+            counts["unreviewed"] = counts["unreviewed"] + 1
+    return counts
+
+
+def print_evidence(counts: Dict[str, int]) -> Optional[float]:
+    """The evidence-quote accuracy, with the counts that produced it."""
+    judged = counts["supported"] + counts["unsupported"]
+    accuracy = share(counts["supported"], judged)
+    print("  " + "evidence quotes".ljust(34) + "supported " + str(counts["supported"])
+          + ", not supported " + str(counts["unsupported"])
+          + ", unreviewed " + str(counts["unreviewed"]))
+    print("    " + "evidence-quote accuracy".ljust(32) + str(counts["supported"]) + "/"
+          + str(judged) + " = " + shown(accuracy))
+    if counts["no_quote"]:
+        print("    " + "relationships with no quote".ljust(32) + str(counts["no_quote"]))
+    if counts["correct_but_unsupported"]:
+        print("    " + "true, but the quote does not support it".ljust(32)
+              + str(counts["correct_but_unsupported"]))
+    if counts["wrong_but_supported"]:
+        print("    " + "wrong, but the quote does support it".ljust(32)
+              + str(counts["wrong_but_supported"]))
+    return accuracy
 
 
 def print_problems(rows: List[Dict[str, str]], show: int) -> None:
@@ -218,6 +275,8 @@ def main(argv: List[str] = None) -> int:
     entity = print_kind("entities", tally(rows, "entity"))
     print("")
     relationship = print_kind("relationships", tally(rows, "relationship"))
+    print("")
+    evidence = print_evidence(evidence_tally(rows))
     print_problems(rows, args.show)
     print("")
     print("  per chunk, worst first:")
@@ -231,7 +290,7 @@ def main(argv: List[str] = None) -> int:
     print("  Entity precision " + shown(entity["precision"]) + ", recall "
           + shown(entity["recall"]) + ". Relationship precision "
           + shown(relationship["precision"]) + ", recall " + shown(relationship["recall"])
-          + ".")
+          + ". Evidence-quote accuracy " + shown(evidence) + ".")
     print("  These rest on " + str(decided) + " chunk(s); a bigger sheet moves them more.")
     return 0
 

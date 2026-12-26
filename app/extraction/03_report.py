@@ -50,6 +50,29 @@ REPORTS_DIR = REPO_ROOT / "reports" / "extraction_phase"
 REPORT_JSON = REPORTS_DIR / "report.json"
 REPORT_MARKDOWN = REPORTS_DIR / "report.md"
 
+
+def use_run_dir(out_dir: str) -> Path:
+    """Read one run's own folder and write the report back into it.
+
+    A run that was told to keep its files to itself must not have its report read from,
+    or written over, the folder an older run left behind. The default is unchanged.
+    """
+    global DATA_DIR, RUN_STATE_PATH, RECORDS_PATH, RECORDS_DIR, TRACE_PATH
+    global REPORTS_DIR, REPORT_JSON, REPORT_MARKDOWN
+    base = Path(out_dir).expanduser()
+    if not base.is_absolute():
+        base = REPO_ROOT / base
+    DATA_DIR = base
+    RUN_STATE_PATH = base / "run_state.json"
+    RECORDS_PATH = base / "records.jsonl"
+    RECORDS_DIR = base / "records"
+    TRACE_PATH = base / "trace.jsonl"
+    REPORTS_DIR = base
+    REPORT_JSON = base / "report.json"
+    REPORT_MARKDOWN = base / "report.md"
+    return base
+
+
 PROVIDER_COLUMNS = ("provider", "model", "format", "status", "attempted", "valid",
                     "reused", "records", "json_parsed", "schema_errors", "empty", "failed",
                     "refusals", "retries",
@@ -101,6 +124,9 @@ def parse_args(argv: List[str] = None) -> argparse.Namespace:
                         help="a JSON file of reviewed labels, for precision, recall and F1")
     parser.add_argument("--last", type=int, default=0,
                         help="print only the newest N records, one line each, and nothing else")
+    parser.add_argument("--out-dir", default="",
+                        help="the folder one run owns, as given to step 02; the report is "
+                             "read from it and written back into it")
     return parser.parse_args(argv)
 
 
@@ -185,6 +211,13 @@ def lead_numbers(state: Dict[str, Any]) -> Dict[str, Any]:
     edge = state.get("edge_cases") or {}
     chunks = state.get("chunks") or {}
     run_size = chunks.get("for_this_run", chunks.get("prepared", 0))
+    allow_paid = bool(state.get("allow_paid"))
+    if allow_paid:
+        money = ("not computed here: configs/backend.yaml allows paid models, so step 08 with "
+                 "--chunks 1000 prints the paid equivalent at the published prices")
+    else:
+        money = ("$0.00, every provider is on a free tier (configs/backend.yaml has "
+                 "allow_paid: false); step 08 with --chunks 1000 prints the paid equivalent")
     return {"chunks_selected": chunks.get("selected", 0),
             "chunks_prepared": chunks.get("prepared", 0),
             "chunks_in_this_run": run_size,
@@ -203,6 +236,7 @@ def lead_numbers(state: Dict[str, Any]) -> Dict[str, Any]:
             "relationships_per_chunk": ratio(relationships, valid),
             "requests": requests,
             "requests_per_thousand_chunks": per_thousand(requests, run_size),
+            "cost_per_thousand_chunks": money,
             "schema_error_rate": ratio(schema_errors, attempted),
             "rate_limit_failures": refusals,
             "chunks_lost_to_rate_limits": edge.get("rate_limit_failed", 0),
@@ -717,6 +751,7 @@ def markdown_report(report: Dict[str, Any]) -> str:
     lines.append("| relationships per chunk | " + cell(lead["relationships_per_chunk"]) + " |")
     lines.append("| requests per 1,000 chunks | "
                  + cell(lead["requests_per_thousand_chunks"]) + " |")
+    lines.append("| cost per 1,000 chunks | " + str(lead["cost_per_thousand_chunks"]) + " |")
     lines.append("| schema error rate | " + cell(lead["schema_error_rate"]) + " |")
     lines.append("| rate-limit failures | " + str(lead["rate_limit_failures"]) + " |")
     lines.append("| chunks lost to rate limits | " + str(lead["chunks_lost_to_rate_limits"]) + " |")
@@ -975,6 +1010,7 @@ def print_report(report: Dict[str, Any], show: int) -> None:
           + str(lead["entities_per_chunk"]) + " / " + str(lead["relationships_per_chunk"]))
     print("  " + "requests per 1,000 chunks".ljust(40)
           + str(lead["requests_per_thousand_chunks"]))
+    print("  " + "cost per 1,000 chunks".ljust(40) + str(lead["cost_per_thousand_chunks"]))
     print("  " + "rate-limit failures".ljust(40) + str(lead["rate_limit_failures"]))
     print("  " + "retries".ljust(40) + str(lead["retries"]))
     print("  " + "breaker trips".ljust(40) + str(lead["breaker_trips"]))
@@ -1008,12 +1044,6 @@ def print_report(report: Dict[str, Any], show: int) -> None:
               + row["reason"])
         if row["example"]:
             print("        example: " + row["example"])
-    cache = report.get("cache") or {}
-    if cache.get("bypassed"):
-        lines.append("The answer cache was bypassed for this run: "
-                     + str(cache.get("ignored")) + " stored answers were ignored and nothing "
-                     "was written to it.")
-        lines.append("")
     cache = report.get("cache") or {}
     if cache.get("bypassed"):
         print("  " + "answer cache bypassed".ljust(40) + str(cache.get("ignored"))
@@ -1105,6 +1135,8 @@ def shown(path: Path) -> str:
 
 def main(argv: List[str] = None) -> int:
     args = parse_args(argv)
+    if args.out_dir:
+        use_run_dir(args.out_dir)
     if args.last > 0:
         return print_last_records(args.last)
     state = load_json(RUN_STATE_PATH)

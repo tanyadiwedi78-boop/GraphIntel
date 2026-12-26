@@ -38,7 +38,7 @@ DEFAULT_OUT = REPO_ROOT / "evals" / "review-items.csv"
 DEFAULT_TEXT_OUT = REPO_ROOT / "evals" / "review-chunks.txt"
 
 COLUMNS = ["case", "chunk_id", "section", "kind", "item", "detail", "verdict",
-           "correction", "note"]
+           "evidence", "evidence_verdict", "correction", "note"]
 
 INSTRUCTIONS = [
     "# GraphIntel review sheet. One row is one decision.",
@@ -57,6 +57,12 @@ INSTRUCTIONS = [
     "# Do not edit case, chunk_id, section, kind, item or detail: the scorer reads them.",
     "#",
     "# When the verdicts are done, run:  python evals/score_review.py",
+    "#",
+    "# The evidence column holds the quote the extractor gave for a relationship. Put yes",
+    "# in evidence_verdict when that quote supports the relationship, no when it does not,",
+    "# and leave it blank when you are unsure; blank is never counted either way. A quote",
+    "# that is word for word in the chunk can still fail to support the claim, and only a",
+    "# person reading it can say so. That column is how evidence accuracy is measured.",
 ]
 
 
@@ -156,18 +162,20 @@ def relationship_rows(chunk: Dict[str, Any], record: Dict[str, Any]) -> List[Dic
                   + "; ids " + source + " -> " + target
                   + "; fiscal year " + str(relationship.get("fiscal_year"))
                   + "; evidence " + str(relationship.get("evidence") or "")[:240])
-        rows.append(row_of(chunk, "relationship", item, detail, ""))
+        rows.append(row_of(chunk, "relationship", item, detail, "",
+                           str(relationship.get("evidence") or "")))
     rows.append(row_of(chunk, "add-relationship", "",
                        "a relationship the extractor did not produce", "missing"))
     return rows
 
 
 def row_of(chunk: Dict[str, Any], kind: str, item: str, detail: str,
-           verdict: str) -> Dict[str, str]:
+           verdict: str, evidence: str = "") -> Dict[str, str]:
     """One sheet row, with the case and chunk id on it so the scorer can join."""
     return {"case": case_label(chunk), "chunk_id": str(chunk.get("chunk_id") or ""),
             "section": section_of(chunk), "kind": kind, "item": item, "detail": detail,
-            "verdict": verdict, "correction": "", "note": ""}
+            "verdict": verdict, "evidence": evidence, "evidence_verdict": "",
+            "correction": "", "note": ""}
 
 
 def write_sheet(path: Path, rows: List[Dict[str, str]]) -> None:
@@ -216,14 +224,17 @@ def summarise(path: Path, text_path: Path, chunks: List[Dict[str, Any]],
     print("  " + "entity rows to judge".ljust(34) + str(entities))
     print("  " + "relationship rows to judge".ljust(34) + str(relationships))
     print("  " + "rows for anything missed".ljust(34) + str(len(chunks) * 2))
+    quoted = len([row for row in rows if row["kind"] == "relationship" and row["evidence"]])
+    print("  " + "relationship quotes to judge".ljust(34) + str(quoted))
     if skipped:
         print("  " + "older records skipped".ljust(34) + str(skipped))
     print("  " + "sheet".ljust(34) + str(path))
     print("  " + "chunk text".ljust(34) + str(text_path))
     print("")
     print("  Open the sheet in Excel or Notepad, put correct or wrong in the verdict")
-    print("  column, add anything missed on the add- rows, then run:")
-    print("    python evals/score_review.py")
+    print("  column, yes or no in evidence_verdict where a quote is shown, add anything")
+    print("  missed on the add- rows, then run:")
+    print("    python evals/score_review.py --sheet " + str(path))
     print("")
 
 
