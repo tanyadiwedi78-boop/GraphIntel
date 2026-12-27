@@ -21,7 +21,7 @@ VOCABULARY_PATH = Path(__file__).resolve().parent / "vocabulary.json"
 
 # Bumped whenever the prompt text changes. It is part of the cache key, so an
 # answer produced by an older prompt can never be read back as if it were current.
-PROMPT_VERSION = "canonical-id-v16"
+PROMPT_VERSION = "canonical-id-v17"
 
 MAX_ENTITIES = 8
 MAX_RELATIONSHIPS = 12
@@ -62,6 +62,13 @@ def relationship_types(vocabulary: Dict[str, Any]) -> List[str]:
     return list(vocabulary["relationship_types"].keys())
 
 
+# MENTIONS stays in the vocabulary file, so a record that carries one is still valid, but it
+# is not offered to the model: "no other type fits" is a licence to label every sentence that
+# names two things, and v16 used it that way. The prompt asks for a specific type or no edge;
+# a stray MENTIONS that arrives anyway is accepted rather than failing the whole record.
+PROMPT_HIDDEN_RELATIONSHIPS = ("MENTIONS",)
+
+
 def type_lines(vocabulary: Dict[str, Any]) -> str:
     """The closed lists as one line each, so the model sees every name it may use."""
     entity_lines = []
@@ -69,6 +76,8 @@ def type_lines(vocabulary: Dict[str, Any]) -> str:
         entity_lines.append("- " + name + ": " + meaning)
     relationship_lines = []
     for name, meaning in vocabulary["relationship_types"].items():
+        if name in PROMPT_HIDDEN_RELATIONSHIPS:
+            continue
         relationship_lines.append("- " + name + ": " + meaning)
     return ("Entity types:\n" + "\n".join(entity_lines)
             + "\n\nRelationship types:\n" + "\n".join(relationship_lines))
@@ -103,7 +112,8 @@ RULES:
 5. No confidence field, no scores, no metadata block, no commentary outside the JSON.
 6. If the chunk states no entity other than the registrant, return the registrant on its own and an empty relationships list.
 7. The registrant is an entity in every record. When the chunk states the registrant's legal name, use that name; otherwise name it with the ticker on the first line of the user message. Put the chunk's "The Company", "we", "our", "us", "the Registrant" and "the issuer" in its aliases, and never use a self-reference phrase as the name of anything else.
-8. When two or more entities appear in the chunk, extract the relationships the chunk actually states between them. Return an empty relationships list only when the chunk states none. Never invent a relationship the text does not state, and never pad the list to look complete. When the sentence states no relationship of a listed type, the answer is MENTIONS, and a wrong specific type is worse than MENTIONS.
+8. When two or more entities appear in the chunk, extract the relationships the chunk actually states between them. Every relationship must use a specific type from the list above. If no specific type fits what the sentence says, emit no relationship for that sentence: a missing edge is a smaller error than a wrong one. A relationship is only emitted when its evidence sentence names both endpoints and states what one does to the other. A sentence that merely mentions two entities together, lists them, or puts them in the same table produces no edge. Never invent a relationship the text does not state. Return an empty relationships list only when the chunk states none, and never pad the list to look complete.
+9. When the user message names Item 1A, the chunk is the risk factors section: name the specific risks the text states, one RISK entity per risk, each written in a few words as the filing describes it rather than as a general category, and never fold two risks into one. Do not invent a risk the text does not state: if the chunk names none, return the entities it does name and no RISK entity.
 
 """ + type_lines(vocabulary) + """
 
@@ -135,9 +145,16 @@ either correct it to that name or add the missing entity."""
 
 
 def user_message(chunk: Dict[str, Any], text: str) -> str:
-    """The chunk id, the registrant's ticker and the chunk text: the per-chunk content."""
+    """The chunk id, the registrant's ticker, the section and the chunk text.
+
+    The section line is what rule 9 needs: a risk-factors chunk is asked for its named
+    risks, and a chunk with no item label is told so rather than guessed at.
+    """
+    section = str(chunk.get("item_id") or "").strip()
+    label = ("Item " + section) if section else "not labelled"
     return ("chunk_id: " + str(chunk.get("chunk_id") or "") + "\n"
-            + "registrant_ticker: " + str(chunk.get("ticker") or "") + "\n\n"
+            + "registrant_ticker: " + str(chunk.get("ticker") or "") + "\n"
+            + "section: " + label + "\n\n"
             + text)
 
 

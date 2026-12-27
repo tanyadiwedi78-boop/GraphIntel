@@ -2096,15 +2096,15 @@ def test_a_cache_entry_from_the_old_prompt_version_is_not_reused(tmp_path):
     assert "canonical-id-v5" in json.dumps({"key": new_key}) or new_key != old_key
 
 
-def test_the_prompt_version_is_v16_and_in_the_cache_key(tmp_path):
-    # v16 because the registrant rule changed the judged record the cache stores, and a stored
+def test_the_prompt_version_is_v17_and_in_the_cache_key(tmp_path):
+    # v17 because the relationship rules changed what the model is asked for, and a stored
     # record written before it must not be read back as if it were current.
-    assert prompts.PROMPT_VERSION == "canonical-id-v16"
+    assert prompts.PROMPT_VERSION == "canonical-id-v17"
     assert run_step.PROMPT_VERSION == prompts.PROMPT_VERSION
     chunk_list = prepared_chunks(1)
     key = run_step.result_key(chunk_list[0], "gemini-model")
     expected = "extractionphase:result:" + result_cache.cache_key(
-        chunk_list[0]["text"], "canonical-id-v16", ["gemini-model"])
+        chunk_list[0]["text"], "canonical-id-v17", ["gemini-model"])
     assert key == expected
 
 
@@ -2201,7 +2201,7 @@ def test_the_pilot_yield_counts_the_probe_apart_from_the_extraction_calls():
     by_form = {"10-K": {"records": 2, "relationships": 3, "zero": 0},
                "8-K": {"records": 2, "relationships": 0, "zero": 2}}
     block = extract_step.pilot_yield_block(by_form, [provider_row()])
-    assert block["prompt_version"] == "canonical-id-v16"
+    assert block["prompt_version"] == "canonical-id-v17"
     assert block["records"] == 4
     assert block["relationships"] == 3
     assert block["per_record"] == 0.75
@@ -3723,13 +3723,15 @@ def test_a_failed_probe_records_the_status_finish_reason_and_body(tmp_path, caps
 
 def test_the_prompt_asks_for_the_relationships_the_chunk_states():
     system = prompts.system_prompt(VOCABULARY)
-    assert prompts.PROMPT_VERSION == "canonical-id-v16"
+    assert prompts.PROMPT_VERSION == "canonical-id-v17"
     assert "extract the relationships the chunk actually states between them" in system
     assert "Return an empty relationships list only when the chunk states none" in system
     # It asks for what the text states, and never trades a reward for a longer list.
     assert "Never invent a relationship" in system
-    # MENTIONS is the stated fallback, so the nearest specific type is not the default.
-    assert "the answer is MENTIONS, and a wrong specific type is worse than MENTIONS" in system
+    # v17: a specific type or no edge, and MENTIONS is not offered as the fallback any more.
+    assert "Every relationship must use a specific type from the list above" in system
+    assert "the answer is MENTIONS" not in system
+    assert "- MENTIONS:" not in system
     assert "reward" not in system.lower()
 
 

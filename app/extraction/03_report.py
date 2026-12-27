@@ -403,6 +403,38 @@ def record_paths() -> List[Path]:
     return paths
 
 
+def risk_block(records: List[Dict[str, Any]]) -> Dict[str, int]:
+    """How many records named no RISK entity, and how many risk-factors chunks did.
+
+    A risk-factors chunk that comes back with only the registrant is a valid record, so
+    nothing else in this report would flag it. This counts it where it can be seen, and
+    counts the Item 1A share apart, because that is the section the risk rule is for.
+    """
+    total = 0
+    with_risk = 0
+    risks = 0
+    risk_chunks = 0
+    risk_chunks_empty = 0
+    for record in records:
+        total = total + 1
+        metadata = record.get("metadata") or {}
+        section = str(metadata.get("section") or "").strip().upper()
+        here = 0
+        for entity in record.get("entities") or []:
+            if str(entity.get("type") or "").strip().upper() == "RISK":
+                here = here + 1
+        risks = risks + here
+        if here:
+            with_risk = with_risk + 1
+        if section == "1A":
+            risk_chunks = risk_chunks + 1
+            if not here:
+                risk_chunks_empty = risk_chunks_empty + 1
+    return {"records": total, "records_with_risk": with_risk,
+            "records_without_risk": total - with_risk, "risk_entities": risks,
+            "item_1a_records": risk_chunks, "item_1a_without_risk": risk_chunks_empty}
+
+
 def zero_relationship_rows(providers: List[Dict[str, Any]]) -> Dict[str, int]:
     """The reasons a run can end with fewer relationships, counted apart."""
     entity_only = 0
@@ -752,6 +784,13 @@ def markdown_report(report: Dict[str, Any]) -> str:
     lines.append("| requests per 1,000 chunks | "
                  + cell(lead["requests_per_thousand_chunks"]) + " |")
     lines.append("| cost per 1,000 chunks | " + str(lead["cost_per_thousand_chunks"]) + " |")
+    risks = report.get("risks") or {}
+    if risks:
+        lines.append("| records with no RISK entity | " + str(risks["records_without_risk"])
+                     + " of " + str(risks["records"]) + " |")
+        lines.append("| Item 1A chunks with no RISK entity | "
+                     + str(risks["item_1a_without_risk"]) + " of "
+                     + str(risks["item_1a_records"]) + " |")
     lines.append("| schema error rate | " + cell(lead["schema_error_rate"]) + " |")
     lines.append("| rate-limit failures | " + str(lead["rate_limit_failures"]) + " |")
     lines.append("| chunks lost to rate limits | " + str(lead["chunks_lost_to_rate_limits"]) + " |")
@@ -821,6 +860,14 @@ def markdown_report(report: Dict[str, Any]) -> str:
                      + str(zeroes["heading_entities_dropped"]) + " |")
         lines.append("| relationships dropped with those entities | "
                      + str(zeroes["heading_relationships_dropped"]) + " |")
+    risks = report.get("risks") or {}
+    if risks:
+        print("  " + "records with no RISK entity".ljust(40)
+              + str(risks["records_without_risk"]) + " of " + str(risks["records"])
+              + "   (" + str(risks["risk_entities"]) + " RISK entities in the run)")
+        print("  " + "  of the Item 1A chunks".ljust(40)
+              + str(risks["item_1a_without_risk"]) + " of " + str(risks["item_1a_records"])
+              + " came back with none")
     split = report.get("edge_split") or {}
     if split:
         lines.append("")
@@ -1159,6 +1206,7 @@ def main(argv: List[str] = None) -> int:
     report["cache"] = state.get("cache") or {}
     report["failed_bodies"] = failed_body_rows(report["providers"])
     records = load_records()
+    report["risks"] = risk_block(records)
     report["yield"] = yield_block(records)
     report["yield_versions"] = versions_of_records(records)
     report["edge_split"] = edge_split(records, newest_versions())

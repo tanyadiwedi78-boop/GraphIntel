@@ -74,6 +74,33 @@ LEGAL_SUFFIXES = ("inc", "incorporated", "corp", "corporation", "ltd", "limited"
 STOP_TOKENS = ("the", "and", "for", "from", "with", "that", "this", "its", "our", "their")
 TOKEN_PATTERN = re.compile(r"[^a-z0-9]+")
 
+# The words a filing uses for itself. They name the issuer of that filing and nothing else:
+# "we" in Alphabet's 10-K and "we" in Amazon's are different companies, so a first-person
+# phrase must never be what two mentions are matched on, and must never travel on into a
+# graph node's aliases. The extraction prompt puts these phrases in the registrant's aliases
+# (rule 7), so they are in her records today: the guard belongs here, where the matching is.
+# "the" is in the set because normalise_name cannot strip it here: "The Company" reduces to
+# "the company" and then to nothing, so it comes back as its own words.
+SELF_REFERENCE_WORDS = frozenset({"the", "this", "we", "our", "us", "ourselves", "it", "its",
+                                  "s", "company", "companies", "registrant", "registrants",
+                                  "issuer", "issuers"})
+
+
+def is_self_reference(value: str) -> bool:
+    """True for a phrase that names the filing's own issuer and no company in particular.
+
+    "The Company", "we", "our", "us", "the Registrant", "the issuer" and their possessive
+    forms all reduce to those words once normalise_name has run. A name that carries any
+    other word ("US Foods", "Company X") is not one of them.
+    """
+    words = normalise_name(value).split()
+    if not words:
+        return False
+    for word in words:
+        if word not in SELF_REFERENCE_WORDS:
+            return False
+    return True
+
 
 def shown_path(path: Path) -> str:
     """A path as it reads from the repository root, or in full when it is elsewhere."""
@@ -152,17 +179,34 @@ def mentions_of(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             if not name or not kind:
                 continue
             normalised = normalise_name(name)
+            aliases: List[str] = []
+            dropped = 0
+            for alias in entity.get("aliases") or []:
+                text = str(alias)
+                if is_self_reference(text):
+                    dropped = dropped + 1
+                    continue
+                aliases.append(text)
             mentions.append({"chunk_id": chunk_id, "ticker": ticker,
                              "record_id": str(entity.get("canonical_id") or ""),
                              "name": name, "normalised": normalised, "type": kind,
                              "description": str(entity.get("description") or "").strip(),
-                             "aliases": [str(alias) for alias in entity.get("aliases") or []],
+                             "aliases": aliases, "self_reference": is_self_reference(name),
+                             "self_reference_aliases_dropped": dropped,
                              "mention_id": chunk_id + "|" + str(entity.get("canonical_id") or "")})
     return mentions
 
 
 def blocking_keys(mention: Dict[str, Any]) -> List[str]:
     """The keys that make two mentions candidates for a comparison."""
+    if mention.get("self_reference"):
+        # No name and no token key: a phrase that means "this filing's issuer" says nothing
+        # about identity, and blocking on it is exactly how two companies' "The Company"
+        # mentions end up in one block and merge into one node. Only the ticker key remains,
+        # so such a mention can still meet its own company's entities.
+        if mention["ticker"]:
+            return ["ticker:" + mention["ticker"] + "|" + mention["type"]]
+        return []
     keys = ["name:" + mention["normalised"]]
     for token in distinctive_tokens(mention["normalised"]):
         keys.append("token:" + token)
@@ -426,6 +470,17 @@ def resolve_mentions(mentions: List[Dict[str, Any]], vectors: List[List[float]],
                                  "similarity": round(similarity, 4), "blocking_key": key,
                                  "rule": "different entity types are never merged"})
             continue
+        if ((mentions[left].get("self_reference") or mentions[right].get("self_reference"))
+                and not same_ticker(mentions[left], mentions[right])):
+            row["settled_by"] = "self-reference"
+            if similarity >= threshold:
+                refusals.append({"left": mentions[left]["name"],
+                                 "right": mentions[right]["name"],
+                                 "left_type": mentions[left]["type"],
+                                 "right_type": mentions[right]["type"],
+                                 "similarity": round(similarity, 4), "blocking_key": key,
+                                 "rule": "a first-person name is never a match across companies"})
+            continue
         if is_name_variant(mentions[left], mentions[right]):
             # The same idea written with one word more, in the same company's filings.
             row["settled_by"] = "name variant"
@@ -579,9 +634,12 @@ def build_clusters(mentions: List[Dict[str, Any]], parents: Dict[int, int]) -> L
         chunk_ids: List[str] = []
         mentioned: List[Dict[str, str]] = []
         for mention in members:
-            if mention["name"] != name and mention["name"] not in aliases:
+            if (mention["name"] != name and not is_self_reference(mention["name"])
+                    and mention["name"] not in aliases):
                 aliases.append(mention["name"])
             for alias in mention["aliases"]:
+                if is_self_reference(alias):
+                    continue
                 if alias and alias != name and alias not in aliases:
                     aliases.append(alias)
             if mention["description"] and mention["description"] not in descriptions:
@@ -626,6 +684,11 @@ def build_report(records: int, mentions: List[Dict[str, Any]], clusters: List[Di
             "variant_merges": resolution.get("variant_merges", 0),
             "ticker_merges": resolution.get("ticker_merges", 0),
             "merges_refused_by_type_rule": len(resolution["refusals"]),
+            "self_reference_mentions": len([m for m in mentions if m.get("self_reference")]),
+            "self_reference_aliases_dropped": sum(m.get("self_reference_aliases_dropped", 0)
+                                                  for m in mentions),
+            "self_reference_refusals": len([r for r in resolution["refusals"]
+                                            if r.get("rule", "").startswith("a first-person")]),
             "blocking_keys": resolution["blocking"]["keys_used"],
             "blocking_keys_skipped": resolution["blocking"]["keys_skipped"],
             "pairs_compared": resolution["blocking"]["pairs_compared"],
@@ -722,6 +785,15 @@ def print_summary(report: Dict[str, Any], entities_path: Path) -> None:
           + str(report.get("ticker_merges", 0)))
     print("  " + "merges refused, different types".ljust(36)
           + str(report["merges_refused_by_type_rule"]))
+    print("  " + "first-person mentions".ljust(36)
+          + str(report.get("self_reference_mentions", 0))
+          + "   (a name like The Company, we or the registrant)")
+    print("  " + "first-person aliases dropped".ljust(36)
+          + str(report.get("self_reference_aliases_dropped", 0))
+          + "   (they never reach a node or a match)")
+    print("  " + "merges refused, first person".ljust(36)
+          + str(report.get("self_reference_refusals", 0))
+          + "   (across companies, whatever the vectors said)")
     print("  " + "pairs compared".ljust(36) + str(report["pairs_compared"]))
     print("  " + "pairs above the threshold".ljust(36) + str(report["pairs_above_threshold"]))
     print("  " + "blocking keys used".ljust(36) + str(report["blocking_keys"]))

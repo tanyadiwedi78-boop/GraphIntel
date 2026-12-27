@@ -114,7 +114,10 @@ Metadata is filled from the chunk, never by the model. There is no confidence fi
 - An entity whose name is only a heading is dropped, and the edges that used it are dropped with it.
 - The registrant's id is the slug of the ticker, always. `apple_inc` becomes `aapl`. The legal name stays the display name and goes in the aliases.
 - The registrant is found by the filing company's name from `configs/companies.json`, so a model writing "Apple Inc." or "AAPL" gives the same id.
-- The prompt version is in the cache key: `PROMPT_VERSION` is `canonical-id-v16`. A change to how an answer is judged needs a bump, or a cached chunk replays the old defect.
+- The prompt version is in the cache key: `PROMPT_VERSION` is `canonical-id-v17`. A change to how an answer is judged needs a bump, or a cached chunk replays the old defect.
+- v17 asks for a specific relationship type or no edge at all, and no longer offers `MENTIONS` as the fallback: "no other type fits" was a licence to label every sentence that named two things. `MENTIONS` stays in `vocabulary.json`, so a stray one is still a valid record rather than a lost one.
+- v17 also asks a risk-factors chunk (the user message now carries a `section:` line) for the specific risks it names, one `RISK` entity per risk, and never invents one. `03_report.py` counts the records that named no `RISK` entity, and the Item 1A share apart, so a risk chunk that came back with only the registrant is visible instead of silent.
+- `04_resolve.py` never matches on a first-person phrase. `we`, `our`, `us`, `the company`, `the registrant` and `the issuer` are dropped from the aliases before anything is compared, a mention named that way blocks on nothing but its own ticker, and two companies' "The Company" mentions can therefore never be compared, whatever the vectors say.
 - The cache stores the judged record, not the raw answer.
 - An evidence quote must appear in its chunk character for character, after whitespace and quote marks are normalised.
 - One rejected relationship rejects the whole record.
