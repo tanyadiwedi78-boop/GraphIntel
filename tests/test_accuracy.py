@@ -1,10 +1,4 @@
-"""Offline tests for accuracy.py: the counts without labels, the ratios with them.
-
-No network and no model. Every run folder is written here, so what is checked is the
-arithmetic and the honesty of it: a ratio that cannot be computed is never printed, a
-blank cell is never counted as wrong, and the labels file stays the review sheet's own
-format so the two cannot drift apart.
-"""
+"""Offline tests for accuracy.py: the counts without labels, the ratios with them."""
 from __future__ import annotations
 
 import csv
@@ -376,8 +370,11 @@ def test_prompt_version_is_read_from_the_records(tmp_path: Path,
 
 def test_all_labels_every_chunk(tmp_path: Path) -> None:
     """--all takes every chunk with a record, not the first ten."""
-    chunks = [chunk("c" + str(number), "MSFT", str(number)) for number in range(1, 13)]
-    records = [record("c" + str(number), two_entities(), []) for number in range(1, 13)]
+    chunks = []
+    records = []
+    for number in range(1, 13):
+        chunks.append(chunk("c" + str(number), "MSFT", str(number)))
+        records.append(record("c" + str(number), two_entities(), []))
     run = write_run(tmp_path / "run", chunks, records)
     accuracy.main(["--run", str(run), "--make-labels", "--all"])
     rows = read_labels(run / "labels.csv")
@@ -389,8 +386,11 @@ def test_all_labels_every_chunk(tmp_path: Path) -> None:
 
 def test_count_limits_the_chunks_to_label(tmp_path: Path) -> None:
     """--count is what keeps the sheet inside ten minutes of a person's evening."""
-    chunks = [chunk("c" + str(number), "MSFT", str(number)) for number in range(1, 13)]
-    records = [record("c" + str(number), two_entities(), []) for number in range(1, 13)]
+    chunks = []
+    records = []
+    for number in range(1, 13):
+        chunks.append(chunk("c" + str(number), "MSFT", str(number)))
+        records.append(record("c" + str(number), two_entities(), []))
     run = write_run(tmp_path / "run", chunks, records)
     accuracy.main(["--run", str(run), "--make-labels", "--count", "4"])
     chunk_ids = set()

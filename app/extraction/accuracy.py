@@ -1,27 +1,4 @@
-"""Accuracy on one run: precision, recall and F1, or the counts alone when unlabelled.
-
-A run can say how much it produced. Whether it was right needs a person, so this reads
-one run folder and does one of two honest things. With no labels file it prints only
-what needs no judgement: how many records came back with no entity or no relationship,
-entities and relationships per record, and how many evidence quotes are really in their
-chunk. With a labels file it prints precision, recall and F1 for entities and for
-relationships, type accuracy for both, and the evidence pass rate, each with a 95 percent
-interval and the counts behind it. It never prints a ratio it cannot compute, and a row
-left blank is never counted as wrong.
-
-The labels file is the review sheet's format, not a second one. The rows come from
-evals/review_sheet.py and are scored by evals/score_review.py, both imported here, so the
-sheet a person fills and the arithmetic that reads it cannot drift apart. The one
-addition is a type_verdict column beside the verdict, because a type can be wrong on an
-item that is right, and only a person reading the chunk can say so.
-
-Recall counts only what was labelled: a row left blank is not a miss, and the last line
-says how many chunks the number rests on.
-
-Run:  python app/extraction/accuracy.py --run data/runs/2026-12-26-night
-      python app/extraction/accuracy.py --run data/runs/2026-12-26-night --make-labels
-      python app/extraction/accuracy.py --run data/runs/2026-12-26-night --count 20
-"""
+"""Precision, recall and F1 for one extraction run, or the counts alone when it has no labels."""
 from __future__ import annotations
 
 import argparse
@@ -48,7 +25,7 @@ Z_95 = 1.96
 DEFAULT_COUNT = 10
 
 
-def parse_args(argv: List[str] = None) -> argparse.Namespace:
+def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     """Which run to read, and whether to write the labels file or score it."""
     parser = argparse.ArgumentParser(description="Precision, recall and F1 for one run.")
     parser.add_argument("--run", required=True,
@@ -85,21 +62,19 @@ def use_run(value: str) -> Path:
 
 
 def run_chunks(run_dir: Path, records: Dict[str, Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """The chunks this run extracted: its own file when it wrote one, else the corpus rows.
-
-    A run told to keep its files to itself writes chunks.jsonl into its own folder. An
-    older run did not, so the corpus is read instead and cut down to the ids this run has
-    a record for. Either way the text is the text the model saw, which is what a quote
-    has to be checked against.
-    """
+    """The chunks this run extracted: its own file when it wrote one, else the corpus rows."""
     own = Path(run_dir) / "chunks.jsonl"
     if own.exists():
         return load_chunks(own)
     if not CORPUS_PATH.exists():
         return []
     wanted = set(records)
-    return [chunk for chunk in load_chunks(CORPUS_PATH)
-            if str(chunk.get("chunk_id") or "") in wanted]
+    picked = []
+    for chunk in load_chunks(CORPUS_PATH):
+        chunk_id = str(chunk.get("chunk_id") or "")
+        if chunk_id in wanted:
+            picked.append(chunk)
+    return picked
 
 
 def texts_of(chunks: List[Dict[str, Any]]) -> Dict[str, str]:
@@ -145,13 +120,7 @@ def largest(values: List[int]) -> int:
 
 
 def evidence_counts(records: Dict[str, Dict[str, Any]], texts: Dict[str, str]) -> Dict[str, int]:
-    """How many relationship quotes are really in their chunk, and how many were checked.
-
-    This is the pipeline's own rule, imported rather than rewritten: the words, their
-    order and their case must match, with spacing and typography normalised on both
-    sides. It answers whether the quote is in the chunk, not whether it supports the
-    claim, which is the question only a person can answer.
-    """
+    """How many relationship quotes are really in their chunk, and how many were checked."""
     counts = {"quotes": 0, "in_chunk": 0, "unchecked": 0}
     for chunk_id, record in records.items():
         text = texts.get(chunk_id, "")
@@ -185,7 +154,10 @@ def coverage(records: Dict[str, Dict[str, Any]], chunks: List[Dict[str, Any]],
             no_relationships = no_relationships + 1
     known = set(texts)
     if known:
-        with_record = len([chunk_id for chunk_id in records if chunk_id in known])
+        with_record = 0
+        for chunk_id in records:
+            if chunk_id in known:
+                with_record = with_record + 1
         without_record = max(0, len(known) - with_record)
     else:
         with_record = len(records)
@@ -256,11 +228,7 @@ def make_labels_command(labels_path: Path) -> str:
 
 
 def label_columns() -> List[str]:
-    """The sheet's columns with the type verdict beside the verdict it qualifies.
-
-    Built from review_sheet.COLUMNS rather than typed out again, so a column added to
-    the shared sheet appears here too and the two formats cannot drift apart.
-    """
+    """The sheet's columns with the type verdict beside the verdict it qualifies."""
     columns = list(review_sheet.COLUMNS)
     columns.insert(columns.index("verdict") + 1, TYPE_COLUMN)
     return columns
@@ -310,8 +278,13 @@ def write_labels(path: Path, rows: List[Dict[str, str]]) -> None:
 def summarise_labels(labels_path: Path, text_path: Path, chunks: List[Dict[str, Any]],
                      rows: List[Dict[str, str]]) -> None:
     """How many rows she has to judge, and what to do with them."""
-    entities = len([row for row in rows if row["kind"] == "entity"])
-    relationships = len([row for row in rows if row["kind"] == "relationship"])
+    entities = 0
+    relationships = 0
+    for row in rows:
+        if row["kind"] == "entity":
+            entities = entities + 1
+        if row["kind"] == "relationship":
+            relationships = relationships + 1
     print("")
     print("Step: accuracy labels")
     print("")
@@ -346,8 +319,11 @@ def make_labels(run_dir: Path, records: Dict[str, Dict[str, Any]], count: int,
         print("")
         return 1
     chunks = run_chunks(run_dir, records)
-    extracted = [chunk for chunk in chunks
-                 if str(chunk.get("chunk_id") or "") in records]
+    extracted = []
+    for chunk in chunks:
+        chunk_id = str(chunk.get("chunk_id") or "")
+        if chunk_id in records:
+            extracted.append(chunk)
     if not extracted:
         print("")
         print("  No chunk in " + shown(run_dir) + " has a record, so there is nothing to label.")
@@ -367,12 +343,7 @@ def make_labels(run_dir: Path, records: Dict[str, Dict[str, Any]], count: int,
 
 
 def wilson(successes: int, total: int) -> Optional[Tuple[float, float]]:
-    """The 95 percent interval for a ratio, from the Wilson score formula.
-
-    Chosen over the textbook normal approximation because a labelled set is small and a
-    ratio near 0 or 1 is common, where that approximation gives an interval that runs
-    past zero or one and claims more precision than the sample holds.
-    """
+    """The 95 percent Wilson interval, chosen because a small labelled set has ratios near 0 or 1."""
     if total <= 0:
         return None
     share = float(successes) / float(total)
@@ -483,11 +454,7 @@ def print_evidence_block(rows: List[Dict[str, str]], texts: Dict[str, str]) -> N
 
 
 def judged_row(row: Dict[str, str]) -> bool:
-    """Whether a person has actually decided something on this row.
-
-    The add- rows leave the sheet with "missing" already in the verdict column, so a
-    verdict alone does not mean a decision was made; the item has to be filled in.
-    """
+    """Whether a person has actually decided something on this row."""
     if row["kind"] in score_review.ADD_KINDS:
         return bool(row["item"]) or str(row.get(TYPE_COLUMN) or "").strip() != ""
     if row["verdict"] in ("correct", "wrong"):
@@ -508,11 +475,7 @@ def judged_chunks(rows: List[Dict[str, str]]) -> Dict[str, bool]:
 
 def keep_this_run(rows: List[Dict[str, str]],
                   records: Dict[str, Dict[str, Any]]) -> Tuple[List[Dict[str, str]], int]:
-    """The rows for chunks this run recorded, and how many belong to some other run.
-
-    A labels file made from one run must never be scored against another run's records,
-    so a row whose chunk id this run did not record is left out and counted.
-    """
+    """The rows for chunks this run recorded, and how many belong to some other run."""
     kept: List[Dict[str, str]] = []
     foreign = 0
     for row in rows:
@@ -527,8 +490,14 @@ def print_scored(labels_path: Path, rows: List[Dict[str, str]], foreign: int,
                  problems: List[str], texts: Dict[str, str], show: int) -> None:
     """The labelled block: each ratio with its interval, and what rests on how much."""
     reviewed = judged_chunks(rows)
-    decided = len([key for key in reviewed if reviewed[key]])
-    judged = len([row for row in rows if judged_row(row)])
+    decided = 0
+    for key in reviewed:
+        if reviewed[key]:
+            decided = decided + 1
+    judged = 0
+    for row in rows:
+        if judged_row(row):
+            judged = judged + 1
     print("  " + "labels file".ljust(34) + shown(labels_path))
     print("  " + "chunks in the labels file".ljust(34) + str(len(reviewed)))
     print("  " + "chunks with at least one verdict".ljust(34) + str(decided))
@@ -572,7 +541,7 @@ def print_scored(labels_path: Path, rows: List[Dict[str, str]], foreign: int,
     print("")
 
 
-def main(argv: List[str] = None) -> int:
+def main(argv: Optional[List[str]] = None) -> int:
     """Read one run, write its labels file or score the one it has."""
     args = parse_args(argv)
     run_dir = use_run(args.run)
