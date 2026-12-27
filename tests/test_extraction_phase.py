@@ -3591,7 +3591,7 @@ def truncated_result(text: str = '{"entities": [') -> dict:
 
 
 def test_the_output_cap_is_sized_for_the_shape_it_asks_for():
-    assert prompts.MAX_OUTPUT_TOKENS == 2000
+    assert prompts.MAX_OUTPUT_TOKENS == 4000
     assert prompts.MAX_ENTITIES == 12
     assert prompts.MAX_RELATIONSHIPS == 12
 

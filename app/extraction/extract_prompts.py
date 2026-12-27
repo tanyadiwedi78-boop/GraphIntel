@@ -25,11 +25,13 @@ PROMPT_VERSION = "canonical-id-v18"
 
 MAX_ENTITIES = 12
 MAX_RELATIONSHIPS = 12
-# Sized for the shape this asks for, not copied from a screenshot: twelve entities with a
-# description and aliases plus twelve relationships each carrying an evidence quote, with
-# the JSON scaffolding, runs past 1,700 tokens; 2,000 leaves headroom on a dense chunk
-# rather than relying on the retry below. The caps are 12 entities and 12 relationships.
-MAX_OUTPUT_TOKENS = 2000
+# Sized for the shape this asks for, not copied from a screenshot. A maximal answer, twelve
+# entities with descriptions and aliases plus twelve relationships each carrying an eighty
+# word evidence quote and the chunk id, measures 2,743 tokens; at fifty words it is 2,347.
+# 4,000 leaves about 30% headroom over the long case rather than relying on the retry below,
+# and it stays under the smallest provider cap on the request path (4,096 in
+# configs/backend.yaml), so no provider clips it. The caps are 12 entities and 12 relationships.
+MAX_OUTPUT_TOKENS = 4000
 MAX_CHUNK_CHARS = 3500
 # A chunk shorter than this is a heading or a stray line, not text that can state a
 # relationship. Digits count as words, so a financial table is never dropped for
