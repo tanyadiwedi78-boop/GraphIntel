@@ -385,7 +385,7 @@ def test_boilerplate_is_marked_for_an_empty_record_and_no_call(tmp_path):
     FakeClient.reset()
     counts = {"preflight_short": 0, "sliced_text": 0, "sanitised_text": 0,
               "boilerplate_empty": 0}
-    text = ("Table of Contents. " + "Part " * 40
+    text = ("Table of Contents. " + "Part " * 11
             + "Exhibit 31.1 signature page follows this page intentionally.")
     item = extract_step.prepare_chunk(chunk("c1", text=text), counts)
     assert item is not None
@@ -430,7 +430,7 @@ def test_the_user_message_carries_the_chunk_id_and_the_text():
 
 def test_the_schema_caps_entities_and_relationships():
     schema = prompts.strict_schema(VOCABULARY)
-    assert schema["properties"]["entities"]["maxItems"] == 8
+    assert schema["properties"]["entities"]["maxItems"] == 12
     assert schema["properties"]["relationships"]["maxItems"] == 12
     assert schema["additionalProperties"] is False
     entity = schema["properties"]["entities"]["items"]
@@ -542,15 +542,15 @@ def test_evidence_that_is_not_verbatim_fails():
     assert any("evidence is not in the chunk" in problem for problem in judged["problems"])
 
 
-def test_more_than_eight_entities_fails():
+def test_more_than_twelve_entities_fails():
     payload = json.loads(answer("chunk-1"))
-    for number in range(9):
+    for number in range(13):
         payload["entities"].append({"canonical_id": "org_" + str(number),
                                     "canonical_name": "Org " + str(number), "aliases": [],
                                     "type": "ORGANIZATION", "description": "One."})
     judged = answers.judge_answer(json.dumps(payload), chunk("chunk-1"), VOCABULARY)
     assert judged["accepted"] is False
-    assert any("more than 8 entities" in problem for problem in judged["problems"])
+    assert any("more than 12 entities" in problem for problem in judged["problems"])
 
 
 def test_a_wrong_fiscal_year_and_chunk_id_are_fixed_and_counted(tmp_path):
@@ -1885,7 +1885,7 @@ def test_a_long_chunk_with_cover_markers_is_not_caught():
 
 
 def test_the_two_boilerplate_rules_are_counted_apart():
-    furniture = ("Table of Contents. " + "Part " * 40
+    furniture = ("Table of Contents. " + "Part " * 11
                  + "Exhibit 31.1 signature page follows this page intentionally.")
     counts = {"preflight_short": 0, "sliced_text": 0, "sanitised_text": 0,
               "boilerplate_empty": 0, "boilerplate_cover_page": 0,
@@ -2106,12 +2106,12 @@ def test_a_cache_entry_from_the_old_prompt_version_is_not_reused(tmp_path):
 def test_the_prompt_version_is_v17_and_in_the_cache_key(tmp_path):
     # v17 because the relationship rules changed what the model is asked for, and a stored
     # record written before it must not be read back as if it were current.
-    assert prompts.PROMPT_VERSION == "canonical-id-v17"
+    assert prompts.PROMPT_VERSION == "canonical-id-v18"
     assert run_step.PROMPT_VERSION == prompts.PROMPT_VERSION
     chunk_list = prepared_chunks(1)
     key = run_step.result_key(chunk_list[0], "gemini-model")
     expected = "extractionphase:result:" + result_cache.cache_key(
-        chunk_list[0]["text"], "canonical-id-v17", ["gemini-model"])
+        chunk_list[0]["text"], "canonical-id-v18", ["gemini-model"])
     assert key == expected
 
 
@@ -2208,7 +2208,7 @@ def test_the_pilot_yield_counts_the_probe_apart_from_the_extraction_calls():
     by_form = {"10-K": {"records": 2, "relationships": 3, "zero": 0},
                "8-K": {"records": 2, "relationships": 0, "zero": 2}}
     block = extract_step.pilot_yield_block(by_form, [provider_row()])
-    assert block["prompt_version"] == "canonical-id-v17"
+    assert block["prompt_version"] == "canonical-id-v18"
     assert block["records"] == 4
     assert block["relationships"] == 3
     assert block["per_record"] == 0.75
@@ -3592,7 +3592,7 @@ def truncated_result(text: str = '{"entities": [') -> dict:
 
 def test_the_output_cap_is_sized_for_the_shape_it_asks_for():
     assert prompts.MAX_OUTPUT_TOKENS == 2000
-    assert prompts.MAX_ENTITIES == 8
+    assert prompts.MAX_ENTITIES == 12
     assert prompts.MAX_RELATIONSHIPS == 12
 
 
@@ -3730,7 +3730,7 @@ def test_a_failed_probe_records_the_status_finish_reason_and_body(tmp_path, caps
 
 def test_the_prompt_asks_for_the_relationships_the_chunk_states():
     system = prompts.system_prompt(VOCABULARY)
-    assert prompts.PROMPT_VERSION == "canonical-id-v17"
+    assert prompts.PROMPT_VERSION == "canonical-id-v18"
     assert "extract the relationships the chunk actually states between them" in system
     assert "Return an empty relationships list only when the chunk states none" in system
     # It asks for what the text states, and never trades a reward for a longer list.

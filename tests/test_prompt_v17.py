@@ -106,7 +106,7 @@ def test_a_catch_all_edge_is_dropped_while_the_real_edges_beside_it_stay():
 
 def test_the_prompt_asks_for_a_specific_type_or_no_edge():
     system = prompts.system_prompt(VOCABULARY)
-    assert prompts.PROMPT_VERSION == "canonical-id-v17"
+    assert prompts.PROMPT_VERSION == "canonical-id-v18"
     assert "Every relationship must use a specific type from the list above" in system
     assert "emit no relationship for that sentence" in system
     assert ("A relationship is only emitted when its evidence sentence names both endpoints "

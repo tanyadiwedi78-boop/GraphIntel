@@ -44,7 +44,7 @@ SELF_REFERENCE_FORMS = ("the company", "the registrant", "the issuer", "we", "ou
 
 BOILERPLATE_MARKERS = ("table of contents", "exhibit index", "power of attorney",
                        "signature page", "this page intentionally left blank")
-BOILERPLATE_MAX_WORDS = 60
+BOILERPLATE_MAX_WORDS = 25
 BOILERPLATE_MIN_DISTINCT = 8
 # An 8-K cover page: the registrant, the Commission, the form and the check boxes.
 # Gated on length and on several markers together, so Item text that merely names

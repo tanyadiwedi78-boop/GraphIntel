@@ -21,14 +21,14 @@ VOCABULARY_PATH = Path(__file__).resolve().parent / "vocabulary.json"
 
 # Bumped whenever the prompt text changes. It is part of the cache key, so an
 # answer produced by an older prompt can never be read back as if it were current.
-PROMPT_VERSION = "canonical-id-v17"
+PROMPT_VERSION = "canonical-id-v18"
 
-MAX_ENTITIES = 8
+MAX_ENTITIES = 12
 MAX_RELATIONSHIPS = 12
-# Sized for the shape this asks for, not copied from a screenshot: eight entities with a
+# Sized for the shape this asks for, not copied from a screenshot: twelve entities with a
 # description and aliases plus twelve relationships each carrying an evidence quote, with
-# the JSON scaffolding, runs past 1,200 tokens; 2,000 leaves headroom on a dense chunk
-# rather than relying on the retry below. The entity and relationship caps stay at 8 and 12.
+# the JSON scaffolding, runs past 1,700 tokens; 2,000 leaves headroom on a dense chunk
+# rather than relying on the retry below. The caps are 12 entities and 12 relationships.
 MAX_OUTPUT_TOKENS = 2000
 MAX_CHUNK_CHARS = 3500
 # A chunk shorter than this is a heading or a stray line, not text that can state a
@@ -101,7 +101,7 @@ Every relationship is an object with exactly these fields:
 - type: one name from the relationship type list below, spelled exactly as listed.
 - evidence: the sentence from the chunk that states this relationship, copied character
   for character. Do not shorten it, correct it, or join two sentences.
-- fiscal_year: the four digit fiscal year this chunk belongs to, as an integer.
+- fiscal_year: the four digit year in the period line of the user message, as an integer.
 - source_chunk_id: the chunk id given at the top of the user message.
 
 RULES:
@@ -112,8 +112,9 @@ RULES:
 5. No confidence field, no scores, no metadata block, no commentary outside the JSON.
 6. If the chunk states no entity other than the registrant, return the registrant on its own and an empty relationships list.
 7. The registrant is an entity in every record. When the chunk states the registrant's legal name, use that name; otherwise name it with the ticker on the first line of the user message. Do not list "The Company", "we", "our", "us", "the Registrant" or "the issuer" as an alias: a self-reference names whichever company filed the document, so it says nothing about which company this is, and it is never the name of anything else.
-8. When two or more entities appear in the chunk, extract the relationships the chunk actually states between them. Every relationship must use a specific type from the list above. If no specific type fits what the sentence says, emit no relationship for that sentence: a missing edge is a smaller error than a wrong one. A relationship is only emitted when its evidence sentence names both endpoints and states what one does to the other. A sentence that merely mentions two entities together, lists them, or puts them in the same table produces no edge. Never invent a relationship the text does not state. Return an empty relationships list only when the chunk states none, and never pad the list to look complete.
+8. When two or more entities appear in the chunk, extract the relationships the chunk actually states between them. Every relationship must use a specific type from the list above. If no specific type fits what the sentence says, emit no relationship for that sentence: a missing edge is a smaller error than a wrong one. A relationship is only emitted when its evidence sentence names both endpoints and states what one does to the other. A sentence that merely mentions two entities together, lists them, or puts them in the same table produces no edge. The exception is a list that states the relation itself: when the text says that a set of named companies are its competitors, or names the suppliers, foundries or customers it depends on, emit one edge per named company, COMPETES_WITH for a competitor and DEPENDS_ON for a supplier, foundry or customer, with the sentence that introduces the list as the evidence. Never invent a relationship the text does not state. Return an empty relationships list only when the chunk states none, and never pad the list to look complete.
 9. When the user message names Item 1A, the chunk is the risk factors section: name the specific risks the text states, one RISK entity per risk, each written in a few words as the filing describes it rather than as a general category, and never fold two risks into one. Do not invent a risk the text does not state: if the chunk names none, return the entities it does name and no RISK entity.
+10. When the user message names Item 7, the chunk is management's discussion and analysis. Name each segment, product line, platform or geography the text reports on, name the measure it reports (revenue, operating income, margin or units), and connect the registrant to the measure with REPORTS, using the sentence or the table line that states the figure as the evidence. A table line that names the measure and the period counts as a stated relationship for this item.
 
 """ + type_lines(vocabulary) + """
 
@@ -154,6 +155,7 @@ def user_message(chunk: Dict[str, Any], text: str) -> str:
     label = ("Item " + section) if section else "not labelled"
     return ("chunk_id: " + str(chunk.get("chunk_id") or "") + "\n"
             + "registrant_ticker: " + str(chunk.get("ticker") or "") + "\n"
+            + "period: " + str(chunk.get("period") or "unknown") + "\n"
             + "section: " + label + "\n\n"
             + text)
 
