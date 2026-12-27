@@ -244,10 +244,10 @@ def print_problems(rows: List[Dict[str, str]], show: int) -> None:
     print("")
     print("  what to look at first:")
     for row in wrong[:show]:
-        print("    wrong    " + row["chunk_id"] + "  " + row["kind"].ljust(12)
+        print("    wrong    " + row["chunk_id"] + "  " + row["kind"].ljust(13)
               + str(row["item"])[:70])
     for row in missing[:show]:
-        print("    missing  " + row["chunk_id"] + "  " + kind_of_add(row["kind"]).ljust(12)
+        print("    missing  " + row["chunk_id"] + "  " + kind_of_add(row["kind"]).ljust(13)
               + "  " + str(row["item"])[:70])
 
 
