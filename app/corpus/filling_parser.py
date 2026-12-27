@@ -12,6 +12,9 @@ from bs4 import BeautifulSoup, NavigableString ,Tag
 PARSER_VERSION = "p3"  # bump when block extraction or normalization changes
 WHOLE_DOCUMENT = "DOCUMENT"
 MIN_ITEMS_FOR_SPLIT = 3
+# A real Item 1 heading sits near the front. A filing whose first heading is found past this
+# share of the text lists its items in a cross-reference index instead of heading the body.
+MAX_FIRST_HEADING_SHARE = 0.25
 CAPTION_MAX_CHARS = 300
 PAGE_FOOTER_MAX_CHARS = 60
 PAGE_FOOTER_FORM = re.compile(r"^.*\|\s*\d{4}\s+form\s+(10-K|10-Q|8-K)\s*\|\s*\d+\s*$", re.IGNORECASE)
@@ -326,6 +329,19 @@ def _section_start(section: FilingSection) -> int:
     return section.start
 
 
+def _headings_cover_document(sections: Sequence[FilingSection], text_length: int) -> bool:
+    """True when the first heading is early enough for the headings to be section starts.
+
+    Intel's 10-K is the case this guards: it writes the body as prose with no Item headings
+    and lists the items once in a cross-reference index at the end, so every heading the
+    detector finds sits in the last percent of the filing. Splitting there would leave almost
+    the whole document outside every section and silently drop it."""
+    if text_length == 0:
+        return False
+    first_start = sections[0].start
+    return first_start <= text_length * MAX_FIRST_HEADING_SHARE
+
+
 def _heading_pattern(item_id: str) -> "re.Pattern":
     # Matches a line like "Item 1A. Risk Factors" or "ITEM 7. MANAGEMENT'S..."
     return re.compile(rf"^\s*item\s+{re.escape(item_id)}[\s.:)\-\u2014]", re.IGNORECASE | re.MULTILINE)
@@ -347,6 +363,8 @@ def detect_sections(text: str, item_ids: Sequence[str]) -> Tuple[FilingSection, 
     if len(found) < MIN_ITEMS_FOR_SPLIT:
         return ()
     found.sort(key=_section_start)
+    if not _headings_cover_document(found, len(text)):
+        return ()
     sections = []
     for index, section in enumerate(found):
         if index + 1 < len(found):

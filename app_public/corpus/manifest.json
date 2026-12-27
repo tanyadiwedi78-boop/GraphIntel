@@ -1,5 +1,5 @@
 {
-  "built_at": "2026-12-27T16:13:11+00:00",
+  "built_at": "2026-12-27T16:25:42+00:00",
   "embedding_model": "sentence-transformers/all-MiniLM-L6-v2",
   "embedding_dim": 384,
   "token_limit": 800,
@@ -78,6 +78,16 @@
       "chunks": 170
     },
     {
+      "ticker": "INTC",
+      "company": "Intel",
+      "form": "10-K",
+      "accession": "0000050863-26-000011",
+      "filed": "2026-01-23",
+      "period": "2025-12-27",
+      "url": "https://www.sec.gov/Archives/edgar/data/50863/000005086326000011/intc-20251227.htm",
+      "chunks": 214
+    },
+    {
       "ticker": "ORCL",
       "company": "Oracle",
       "form": "10-K",
@@ -99,10 +109,10 @@
     }
   ],
   "totals": {
-    "filings": 9,
-    "chunks": 1343,
-    "table_chunks": 471,
-    "est_tokens": 817185,
-    "vectors": 1343
+    "filings": 10,
+    "chunks": 1557,
+    "table_chunks": 625,
+    "est_tokens": 953212,
+    "vectors": 1557
   }
 }

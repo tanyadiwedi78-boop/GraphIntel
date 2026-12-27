@@ -1,11 +1,11 @@
 {
   "corpus": {
-    "filings": 9,
-    "chunks": 1343,
-    "est_tokens": 817185,
-    "companies": 9,
+    "filings": 10,
+    "chunks": 1557,
+    "est_tokens": 953212,
+    "companies": 10,
     "embedding_model": "sentence-transformers/all-MiniLM-L6-v2",
-    "built_at": "2026-12-27T16:13:11+00:00"
+    "built_at": "2026-12-27T16:25:42+00:00"
   },
   "threshold_min_score": 0.42,
   "top_k": 5,
@@ -13,12 +13,12 @@
     "questions": 20,
     "with_evidence_phrase": 18,
     "evidence_phrase_present_in_corpus": 18,
-    "evidence_in_top5": 13,
-    "evidence_in_top1": 8,
+    "evidence_in_top5": 11,
+    "evidence_in_top1": 7,
     "evidence_in_answer": 5,
     "refused": 2,
-    "latency_ms_p50": 10.8,
-    "latency_ms_p95": 12.5,
+    "latency_ms_p50": 12.2,
+    "latency_ms_p95": 14.2,
     "details": [
       {
         "id": "q01",
@@ -28,9 +28,9 @@
         "evidence_in_top1": false,
         "evidence_in_answer": true,
         "refused": false,
-        "best_score": 0.634,
+        "best_score": 0.631,
         "top_label": "Apple 10-K filed 2022-10-28, Item 8",
-        "ms": 15.2
+        "ms": 12.2
       },
       {
         "id": "q02",
@@ -40,9 +40,9 @@
         "evidence_in_top1": true,
         "evidence_in_answer": true,
         "refused": false,
-        "best_score": 0.584,
+        "best_score": 0.582,
         "top_label": "Apple 10-K filed 2022-10-28, Item 7",
-        "ms": 10.8
+        "ms": 12.3
       },
       {
         "id": "q03",
@@ -54,7 +54,7 @@
         "refused": false,
         "best_score": 0.759,
         "top_label": "Apple 10-K filed 2022-10-28, Item 7",
-        "ms": 10.8
+        "ms": 12.4
       },
       {
         "id": "q04",
@@ -66,7 +66,7 @@
         "refused": false,
         "best_score": 0.748,
         "top_label": "Apple 10-K filed 2022-10-28, Item 7",
-        "ms": 10.3
+        "ms": 13.0
       },
       {
         "id": "q05",
@@ -76,9 +76,9 @@
         "evidence_in_top1": false,
         "evidence_in_answer": false,
         "refused": false,
-        "best_score": 0.536,
+        "best_score": 0.532,
         "top_label": "Apple 10-K filed 2022-10-28, Item 8",
-        "ms": 11.3
+        "ms": 14.2
       },
       {
         "id": "q06",
@@ -88,9 +88,9 @@
         "evidence_in_top1": false,
         "evidence_in_answer": false,
         "refused": false,
-        "best_score": 0.525,
-        "top_label": "NVIDIA 10-K filed 2026-02-25, Item 1A",
-        "ms": 12.3
+        "best_score": 0.524,
+        "top_label": "Intel 10-K filed 2026-01-23, Item DOCUMENT",
+        "ms": 13.4
       },
       {
         "id": "q07",
@@ -100,9 +100,9 @@
         "evidence_in_top1": false,
         "evidence_in_answer": false,
         "refused": false,
-        "best_score": 0.488,
+        "best_score": 0.49,
         "top_label": "Oracle 10-K filed 2026-06-22, Item 1A",
-        "ms": 11.1
+        "ms": 15.2
       },
       {
         "id": "q08",
@@ -114,19 +114,19 @@
         "refused": false,
         "best_score": 0.513,
         "top_label": "Apple 10-K filed 2022-10-28, Item 7",
-        "ms": 12.1
+        "ms": 13.2
       },
       {
         "id": "q09",
         "question": "Who manufactures Apple's hardware products?",
         "hops": 1,
-        "evidence_in_top5": true,
+        "evidence_in_top5": false,
         "evidence_in_top1": false,
         "evidence_in_answer": false,
         "refused": false,
         "best_score": 0.659,
         "top_label": "Apple 10-K filed 2022-10-28, Item 1",
-        "ms": 9.9
+        "ms": 10.9
       },
       {
         "id": "q10",
@@ -136,9 +136,9 @@
         "evidence_in_top1": false,
         "evidence_in_answer": false,
         "refused": false,
-        "best_score": 0.547,
-        "top_label": "Oracle 10-K filed 2026-06-22, Item 1",
-        "ms": 11.5
+        "best_score": 0.595,
+        "top_label": "Intel 10-K filed 2026-01-23, Item DOCUMENT",
+        "ms": 12.1
       },
       {
         "id": "q11",
@@ -148,9 +148,9 @@
         "evidence_in_top1": true,
         "evidence_in_answer": true,
         "refused": false,
-        "best_score": 0.514,
+        "best_score": 0.516,
         "top_label": "Apple 10-K filed 2022-10-28, Item 1A",
-        "ms": 10.0
+        "ms": 11.7
       },
       {
         "id": "q12",
@@ -162,7 +162,7 @@
         "refused": false,
         "best_score": 0.653,
         "top_label": "Apple 10-K filed 2022-10-28, Item 7",
-        "ms": 10.3
+        "ms": 11.2
       },
       {
         "id": "q13",
@@ -172,9 +172,9 @@
         "evidence_in_top1": true,
         "evidence_in_answer": true,
         "refused": false,
-        "best_score": 0.722,
+        "best_score": 0.721,
         "top_label": "Apple 10-K filed 2022-10-28, Item 7",
-        "ms": 10.3
+        "ms": 11.9
       },
       {
         "id": "q14",
@@ -184,9 +184,9 @@
         "evidence_in_top1": true,
         "evidence_in_answer": false,
         "refused": true,
-        "best_score": 0.416,
+        "best_score": 0.418,
         "top_label": "Apple 10-K filed 2022-10-28, Item 1A",
-        "ms": 10.3
+        "ms": 11.9
       },
       {
         "id": "q15",
@@ -196,9 +196,9 @@
         "evidence_in_top1": false,
         "evidence_in_answer": false,
         "refused": false,
-        "best_score": 0.671,
+        "best_score": 0.672,
         "top_label": "Apple 10-K filed 2022-10-28, Item 8",
-        "ms": 11.0
+        "ms": 11.7
       },
       {
         "id": "q16",
@@ -208,21 +208,21 @@
         "evidence_in_top1": false,
         "evidence_in_answer": false,
         "refused": false,
-        "best_score": 0.629,
+        "best_score": 0.569,
         "top_label": "Apple 10-K filed 2022-10-28, Item 7",
-        "ms": 10.7
+        "ms": 12.2
       },
       {
         "id": "q17",
         "question": "Which segment of Apple did the strength of the renminbi affect favorably?",
         "hops": 2,
-        "evidence_in_top5": true,
-        "evidence_in_top1": true,
+        "evidence_in_top5": false,
+        "evidence_in_top1": false,
         "evidence_in_answer": false,
         "refused": true,
-        "best_score": 0.319,
-        "top_label": "Apple 10-K filed 2022-10-28, Item 7",
-        "ms": 9.9
+        "best_score": 0.278,
+        "top_label": "Intel 10-K filed 2026-01-23, Item DOCUMENT",
+        "ms": 11.7
       },
       {
         "id": "q18",
@@ -232,9 +232,9 @@
         "evidence_in_top1": false,
         "evidence_in_answer": false,
         "refused": false,
-        "best_score": 0.574,
+        "best_score": 0.576,
         "top_label": "Apple 10-K filed 2022-10-28, Item 7",
-        "ms": 11.3
+        "ms": 12.3
       },
       {
         "id": "q19",
@@ -244,9 +244,9 @@
         "evidence_in_top1": false,
         "evidence_in_answer": false,
         "refused": false,
-        "best_score": 0.612,
+        "best_score": 0.609,
         "top_label": "Apple 10-K filed 2022-10-28, Item 7",
-        "ms": 10.9
+        "ms": 12.8
       },
       {
         "id": "q20",
@@ -258,32 +258,32 @@
         "refused": false,
         "best_score": 0.493,
         "top_label": "Apple 10-K filed 2022-10-28, Item 8",
-        "ms": 9.5
+        "ms": 11.5
       }
     ]
   },
   "off_topic": {
     "questions": 8,
     "refused": 8,
-    "latency_ms_p50": 7.9,
-    "latency_ms_p95": 8.6,
+    "latency_ms_p50": 9.1,
+    "latency_ms_p95": 10.5,
     "details": [
       {
         "question": "What is the capital of France?",
         "refused": true,
-        "best_score": 0.413,
+        "best_score": 0.419,
         "top_label": "Microsoft 10-K filed 2026-07-29, Item 2"
       },
       {
         "question": "Who won the football world cup in 2022?",
         "refused": true,
-        "best_score": 0.265,
+        "best_score": 0.263,
         "top_label": "Apple 10-K filed 2022-10-28, Item 7"
       },
       {
         "question": "What is the best phone to buy this year?",
         "refused": true,
-        "best_score": 0.335,
+        "best_score": 0.334,
         "top_label": "Apple 10-K filed 2022-10-28, Item 7"
       },
       {
@@ -295,7 +295,7 @@
       {
         "question": "Which actor played the lead in that film?",
         "refused": true,
-        "best_score": 0.2,
+        "best_score": 0.201,
         "top_label": "Advanced Micro Devices 10-K filed 2026-02-04, Item 1A"
       },
       {
@@ -313,7 +313,7 @@
       {
         "question": "What time does the supermarket close?",
         "refused": true,
-        "best_score": 0.347,
+        "best_score": 0.343,
         "top_label": "Apple 10-K filed 2022-10-28, Item 5"
       }
     ]

@@ -41,9 +41,8 @@ OUTPUT_DIR = REPO_ROOT / "app_public" / "corpus"
 EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 EMBEDDING_DIM = 384
 
-# Intel's 10-K does not survive the parser: every block lands in Item 16, so it is left out.
 # Apple comes in through its FY2022 10-K only, the filing the twenty questions were written against.
-SKIP_TICKERS = ("INTC", "AAPL")
+SKIP_TICKERS = ("AAPL",)
 
 # One extra filing, because the twenty-question set was written against it.
 EXTRA_FILINGS = (

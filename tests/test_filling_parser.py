@@ -181,3 +181,23 @@ def test_a_line_break_still_separates_two_words():
     html = "<html><body><p>Line one<br/>Line two</p></body></html>"
     blocks, text = to_blocks(html, ".htm")
     assert "Line one Line two" in text
+
+CROSS_REFERENCE_PROSE = "The company designs and sells chips and software. " * 60
+
+CROSS_REFERENCE_10K = (
+    "FORM 10-K\n\n" + CROSS_REFERENCE_PROSE + "\n\n"
+    "Form 10-K Cross-Reference Index\n"
+    "Item 1. Business: Pages 3-24\n"
+    "Item 1A. Risk Factors: Pages 37-51\n"
+    "Item 7. Management's Discussion and Analysis: Pages 20-30\n"
+    "Item 8. Financial Statements: Pages 52-90\n"
+)
+
+
+def test_headings_only_in_a_cross_reference_index_keep_the_whole_document():
+    parsed = parse_filing(CROSS_REFERENCE_10K, ".txt", "10-K", RULES)
+    assert parsed.sectioned is False
+    assert len(parsed.sections) == 1
+    assert parsed.sections[0].item_id == "DOCUMENT"
+    assert parsed.sections[0].start == 0
+    assert parsed.sections[0].end == len(parsed.text)
