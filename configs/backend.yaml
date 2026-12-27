@@ -35,14 +35,14 @@ backend:
     - provider: gemini
       # Free-tier text model (ai.google.dev/gemini-api/docs/pricing, Dec 10): free of charge, 1M context.
       # Free-tier ids only: 4 Carbon, 4 Neon and 4 Argon are paid only.
-      model: gemini-4-hydrogen
+      model: gemini-3.5-flash-lite
       max_output_tokens: 8192
       # Replace rpm and daily_request_cap with the numbers on her AI Studio rate-limits page.
       rpm: 5
       # Her figure, 16 Dec: 250,000 tokens a minute on the free tier. The pacer keeps 15%
       # of it in hand, so it paces against 212,500. Set null to leave this provider unpaced.
       tpm: 250000
-      daily_request_cap: 100
+      daily_request_cap: 500
     - provider: openrouter
       # Primary: the free catalogue entry that advertises structured_outputs
       # (checked against openrouter.ai/api/v1/models on 11 Dec).
