@@ -1,0 +1,322 @@
+{
+  "corpus": {
+    "filings": 9,
+    "chunks": 1343,
+    "est_tokens": 817185,
+    "companies": 9,
+    "embedding_model": "sentence-transformers/all-MiniLM-L6-v2",
+    "built_at": "2026-12-27T16:13:11+00:00"
+  },
+  "threshold_min_score": 0.42,
+  "top_k": 5,
+  "questions": {
+    "questions": 20,
+    "with_evidence_phrase": 18,
+    "evidence_phrase_present_in_corpus": 18,
+    "evidence_in_top5": 13,
+    "evidence_in_top1": 8,
+    "evidence_in_answer": 5,
+    "refused": 2,
+    "latency_ms_p50": 10.8,
+    "latency_ms_p95": 12.5,
+    "details": [
+      {
+        "id": "q01",
+        "question": "Which reportable segments does Apple report?",
+        "hops": 1,
+        "evidence_in_top5": true,
+        "evidence_in_top1": false,
+        "evidence_in_answer": true,
+        "refused": false,
+        "best_score": 0.634,
+        "top_label": "Apple 10-K filed 2022-10-28, Item 8",
+        "ms": 15.2
+      },
+      {
+        "id": "q02",
+        "question": "Which product categories does Apple report net sales for?",
+        "hops": 1,
+        "evidence_in_top5": true,
+        "evidence_in_top1": true,
+        "evidence_in_answer": true,
+        "refused": false,
+        "best_score": 0.584,
+        "top_label": "Apple 10-K filed 2022-10-28, Item 7",
+        "ms": 10.8
+      },
+      {
+        "id": "q03",
+        "question": "What were Apple's total net sales in 2022, in millions of dollars?",
+        "hops": 1,
+        "evidence_in_top5": true,
+        "evidence_in_top1": true,
+        "evidence_in_answer": false,
+        "refused": false,
+        "best_score": 0.759,
+        "top_label": "Apple 10-K filed 2022-10-28, Item 7",
+        "ms": 10.8
+      },
+      {
+        "id": "q04",
+        "question": "What were Apple's iPhone net sales in 2022, in millions of dollars?",
+        "hops": 1,
+        "evidence_in_top5": true,
+        "evidence_in_top1": true,
+        "evidence_in_answer": false,
+        "refused": false,
+        "best_score": 0.748,
+        "top_label": "Apple 10-K filed 2022-10-28, Item 7",
+        "ms": 10.3
+      },
+      {
+        "id": "q05",
+        "question": "Where are substantially all of Apple's hardware products manufactured?",
+        "hops": 1,
+        "evidence_in_top5": false,
+        "evidence_in_top1": false,
+        "evidence_in_answer": false,
+        "refused": false,
+        "best_score": 0.536,
+        "top_label": "Apple 10-K filed 2022-10-28, Item 8",
+        "ms": 11.3
+      },
+      {
+        "id": "q06",
+        "question": "What risk does Apple's filing attach to its manufacturing concentration?",
+        "hops": 1,
+        "evidence_in_top5": false,
+        "evidence_in_top1": false,
+        "evidence_in_answer": false,
+        "refused": false,
+        "best_score": 0.525,
+        "top_label": "NVIDIA 10-K filed 2026-02-25, Item 1A",
+        "ms": 12.3
+      },
+      {
+        "id": "q07",
+        "question": "Which effect of adverse macroeconomic conditions does Apple's filing name for demand?",
+        "hops": 1,
+        "evidence_in_top5": false,
+        "evidence_in_top1": false,
+        "evidence_in_answer": false,
+        "refused": false,
+        "best_score": 0.488,
+        "top_label": "Oracle 10-K filed 2026-06-22, Item 1A",
+        "ms": 11.1
+      },
+      {
+        "id": "q08",
+        "question": "Which supply problem does Apple's filing say affected sales worldwide?",
+        "hops": 1,
+        "evidence_in_top5": false,
+        "evidence_in_top1": false,
+        "evidence_in_answer": false,
+        "refused": false,
+        "best_score": 0.513,
+        "top_label": "Apple 10-K filed 2022-10-28, Item 7",
+        "ms": 12.1
+      },
+      {
+        "id": "q09",
+        "question": "Who manufactures Apple's hardware products?",
+        "hops": 1,
+        "evidence_in_top5": true,
+        "evidence_in_top1": false,
+        "evidence_in_answer": false,
+        "refused": false,
+        "best_score": 0.659,
+        "top_label": "Apple 10-K filed 2022-10-28, Item 1",
+        "ms": 9.9
+      },
+      {
+        "id": "q10",
+        "question": "How does Apple's filing say many competitors compete?",
+        "hops": 1,
+        "evidence_in_top5": true,
+        "evidence_in_top1": false,
+        "evidence_in_answer": false,
+        "refused": false,
+        "best_score": 0.547,
+        "top_label": "Oracle 10-K filed 2026-06-22, Item 1",
+        "ms": 11.5
+      },
+      {
+        "id": "q11",
+        "question": "What does Apple's filing say its ability to compete depends heavily on?",
+        "hops": 1,
+        "evidence_in_top5": true,
+        "evidence_in_top1": true,
+        "evidence_in_answer": true,
+        "refused": false,
+        "best_score": 0.514,
+        "top_label": "Apple 10-K filed 2022-10-28, Item 1A",
+        "ms": 10.0
+      },
+      {
+        "id": "q12",
+        "question": "Which reportable segment of Apple includes India?",
+        "hops": 2,
+        "evidence_in_top5": true,
+        "evidence_in_top1": true,
+        "evidence_in_answer": true,
+        "refused": false,
+        "best_score": 0.653,
+        "top_label": "Apple 10-K filed 2022-10-28, Item 7",
+        "ms": 10.3
+      },
+      {
+        "id": "q13",
+        "question": "Which reportable segment of Apple includes China mainland, Hong Kong and Taiwan?",
+        "hops": 2,
+        "evidence_in_top5": true,
+        "evidence_in_top1": true,
+        "evidence_in_answer": true,
+        "refused": false,
+        "best_score": 0.722,
+        "top_label": "Apple 10-K filed 2022-10-28, Item 7",
+        "ms": 10.3
+      },
+      {
+        "id": "q14",
+        "question": "Which countries does Apple's filing name as locations of its outsourcing partners?",
+        "hops": 2,
+        "evidence_in_top5": true,
+        "evidence_in_top1": true,
+        "evidence_in_answer": false,
+        "refused": true,
+        "best_score": 0.416,
+        "top_label": "Apple 10-K filed 2022-10-28, Item 1A",
+        "ms": 10.3
+      },
+      {
+        "id": "q15",
+        "question": "Which reportable segment of Apple had lower net sales in 2022 than in 2021?",
+        "hops": 2,
+        "evidence_in_top5": true,
+        "evidence_in_top1": false,
+        "evidence_in_answer": false,
+        "refused": false,
+        "best_score": 0.671,
+        "top_label": "Apple 10-K filed 2022-10-28, Item 8",
+        "ms": 11.0
+      },
+      {
+        "id": "q16",
+        "question": "Which products drove the increase in Apple's Americas net sales in 2022?",
+        "hops": 2,
+        "evidence_in_top5": true,
+        "evidence_in_top1": false,
+        "evidence_in_answer": false,
+        "refused": false,
+        "best_score": 0.629,
+        "top_label": "Apple 10-K filed 2022-10-28, Item 7",
+        "ms": 10.7
+      },
+      {
+        "id": "q17",
+        "question": "Which segment of Apple did the strength of the renminbi affect favorably?",
+        "hops": 2,
+        "evidence_in_top5": true,
+        "evidence_in_top1": true,
+        "evidence_in_answer": false,
+        "refused": true,
+        "best_score": 0.319,
+        "top_label": "Apple 10-K filed 2022-10-28, Item 7",
+        "ms": 9.9
+      },
+      {
+        "id": "q18",
+        "question": "Which item of Apple's 2022 Form 10-K holds the risk factors?",
+        "hops": 1,
+        "evidence_in_top5": false,
+        "evidence_in_top1": false,
+        "evidence_in_answer": false,
+        "refused": false,
+        "best_score": 0.574,
+        "top_label": "Apple 10-K filed 2022-10-28, Item 7",
+        "ms": 11.3
+      },
+      {
+        "id": "q19",
+        "question": "What were Apple's net sales in Brazil in 2022?",
+        "hops": 2,
+        "evidence_in_top5": false,
+        "evidence_in_top1": false,
+        "evidence_in_answer": false,
+        "refused": false,
+        "best_score": 0.612,
+        "top_label": "Apple 10-K filed 2022-10-28, Item 7",
+        "ms": 10.9
+      },
+      {
+        "id": "q20",
+        "question": "Which supplier does Apple name as its largest component supplier?",
+        "hops": 2,
+        "evidence_in_top5": false,
+        "evidence_in_top1": false,
+        "evidence_in_answer": false,
+        "refused": false,
+        "best_score": 0.493,
+        "top_label": "Apple 10-K filed 2022-10-28, Item 8",
+        "ms": 9.5
+      }
+    ]
+  },
+  "off_topic": {
+    "questions": 8,
+    "refused": 8,
+    "latency_ms_p50": 7.9,
+    "latency_ms_p95": 8.6,
+    "details": [
+      {
+        "question": "What is the capital of France?",
+        "refused": true,
+        "best_score": 0.413,
+        "top_label": "Microsoft 10-K filed 2026-07-29, Item 2"
+      },
+      {
+        "question": "Who won the football world cup in 2022?",
+        "refused": true,
+        "best_score": 0.265,
+        "top_label": "Apple 10-K filed 2022-10-28, Item 7"
+      },
+      {
+        "question": "What is the best phone to buy this year?",
+        "refused": true,
+        "best_score": 0.335,
+        "top_label": "Apple 10-K filed 2022-10-28, Item 7"
+      },
+      {
+        "question": "How do I bake sourdough bread at home?",
+        "refused": true,
+        "best_score": 0.071,
+        "top_label": "Amazon 10-K filed 2026-02-06, Item 7"
+      },
+      {
+        "question": "Which actor played the lead in that film?",
+        "refused": true,
+        "best_score": 0.2,
+        "top_label": "Advanced Micro Devices 10-K filed 2026-02-04, Item 1A"
+      },
+      {
+        "question": "What is the weather in Lucknow tomorrow?",
+        "refused": true,
+        "best_score": 0.381,
+        "top_label": "Advanced Micro Devices 10-K filed 2026-02-04, Item 1A"
+      },
+      {
+        "question": "How many kilometres are there in a mile?",
+        "refused": true,
+        "best_score": 0.401,
+        "top_label": "Meta Platforms 10-K filed 2026-01-29, Item 1A"
+      },
+      {
+        "question": "What time does the supermarket close?",
+        "refused": true,
+        "best_score": 0.347,
+        "top_label": "Apple 10-K filed 2022-10-28, Item 5"
+      }
+    ]
+  },
+  "note": "Retrieval and quoting numbers only. No model writes the answer, so answer accuracy is not measured here."
+}
