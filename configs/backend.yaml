@@ -35,7 +35,7 @@ backend:
     - provider: gemini
       # Free-tier text model (ai.google.dev/gemini-api/docs/pricing, Dec 10): free of charge, 1M context.
       # Free-tier ids only: 4 Carbon, 4 Neon and 4 Argon are paid only.
-      model: gemini-3.5-flash-lite
+      model: gemini-3.1-flash-lite
       max_output_tokens: 8192
       # Replace rpm and daily_request_cap with the numbers on her AI Studio rate-limits page.
       rpm: 5
