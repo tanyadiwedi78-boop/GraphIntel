@@ -28,8 +28,8 @@ MAX_ANSWER_PASSAGES = 3
 
 # The example questions shown in the app. Each one is answerable from the corpus.
 EXAMPLE_QUESTIONS = (
-    "Which reportable segments does Apple report?",
-    "What does Microsoft say about its cloud revenue growth?",
-    "Which risks does NVIDIA name in Item 1A?",
-    "How much did Amazon spend on research and development?",
+    "What were Apple's total net sales in 2022, in millions of dollars?",
+    "Which reportable segment of Apple includes China mainland, Hong Kong and Taiwan?",
+    "What does Amazon say about AWS segment net sales?",
+    "How much did Microsoft spend on research and development?",
 )
