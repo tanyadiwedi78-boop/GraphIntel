@@ -7,6 +7,8 @@ Built by Tanya Diwedi.
 **Live app:** [streamlit link, add on deploy]
 **Measured results:** [add the accuracy table link here, or the numbers with the sample size]
 
+The dated build log for this project is in [BUILD-LOG.md](BUILD-LOG.md).
+
 ## The problem
 
 A question like "which company supplies the firm that NVIDIA invested in" cannot be answered by retrieving one chunk of text. The two facts sit in different filings, and neither sentence names the other. A graph makes that link explicit, and the baseline is there so the graph has to earn its place against plain similarity search.
