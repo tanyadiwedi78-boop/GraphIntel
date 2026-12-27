@@ -18,7 +18,8 @@ from typing import Any, Dict, List, Tuple
 import numpy as np
 
 import config
-import corpus_store
+from corpus import store
+from retrieval import embedder, text
 
 # How many chunks the vector search hands to the rerank, and how the two scores combine.
 POOL_SIZE = 50
@@ -30,7 +31,7 @@ WORD_WEIGHT = 0.4
 def chunk_words() -> Tuple[frozenset, ...]:
     """The distinct words of every chunk, in corpus order."""
     found = []
-    for chunk in corpus_store.load_chunks():
+    for chunk in store.load_chunks():
         found.append(frozenset(re.findall(r"[a-z0-9]+", chunk["text"].lower())))
     return tuple(found)
 
@@ -86,9 +87,7 @@ def nearest(scores_row: np.ndarray, size: int) -> List[int]:
 def combined_scores(question: str, question_vector: np.ndarray,
                     vectors: np.ndarray) -> List[Tuple[int, float]]:
     """Every chunk in the pool, scored on the vector and on the question's words."""
-    import answerer
-
-    words = answerer.content_words(question)
+    words = text.content_words(question)
     scores_row = cosine_scores(question_vector, vectors)
     scored = []
     for index in nearest(scores_row, POOL_SIZE):
@@ -101,11 +100,9 @@ def combined_scores(question: str, question_vector: np.ndarray,
 
 def search(question: str, top_k: int = config.TOP_K) -> List[Dict[str, Any]]:
     """The nearest chunks for one question, each with its score and its citation number."""
-    import embedder
-
     question_vector = embedder.embed_question(question)
-    vectors = corpus_store.load_vectors()
-    chunks = corpus_store.load_chunks()
+    vectors = store.load_vectors()
+    chunks = store.load_chunks()
     scored = combined_scores(question, question_vector, vectors)
     matches = []
     rank = 0
@@ -116,6 +113,6 @@ def search(question: str, top_k: int = config.TOP_K) -> List[Dict[str, Any]]:
             "rank": rank,
             "score": score,
             "chunk": chunk,
-            "label": corpus_store.filing_label(chunk),
+            "label": store.filing_label(chunk),
         })
     return matches

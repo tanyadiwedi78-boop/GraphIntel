@@ -11,33 +11,13 @@ import re
 from typing import Any, Dict, List
 
 import config
-
-STOPWORDS = frozenset((
-    "a", "about", "an", "and", "any", "are", "as", "at", "be", "by", "did", "do",
-    "does", "for", "from", "has", "have", "how", "in", "is", "it", "its", "of",
-    "on", "or", "say", "says", "that", "the", "their", "them", "there", "these",
-    "they", "this", "to", "was", "were", "what", "when", "which", "who", "why",
-    "with", "would",
-))
+from retrieval import text
 
 # A passage needs this share of the question's words to be quoted on its own merit.
 MIN_COVERAGE = 0.34
 
 # A chunk far below the best one is another company's filing; it is not quoted.
 MIN_RELATIVE_SCORE = 0.85
-
-
-def content_words(question: str) -> List[str]:
-    """The question's words, lowercased, without the ones that carry no topic."""
-    found = re.findall(r"[a-z0-9]+", question.lower())
-    words = []
-    for word in found:
-        if word in STOPWORDS:
-            continue
-        if len(word) < 2:
-            continue
-        words.append(word)
-    return words
 
 
 def clean_row(line: str) -> str:
@@ -123,7 +103,7 @@ def build_answer(question: str, matches: List[Dict[str, Any]]) -> Dict[str, Any]
     if matches[0]["score"] < config.MIN_SCORE:
         return refuse("the nearest passage scores below the refusal threshold")
 
-    words = content_words(question)
+    words = text.content_words(question)
     close_matches = []
     for match in matches:
         if match["score"] >= matches[0]["score"] * MIN_RELATIVE_SCORE:

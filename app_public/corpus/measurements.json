@@ -17,8 +17,8 @@
     "evidence_in_top1": 7,
     "evidence_in_answer": 5,
     "refused": 2,
-    "latency_ms_p50": 12.2,
-    "latency_ms_p95": 14.2,
+    "latency_ms_p50": 11.8,
+    "latency_ms_p95": 14.6,
     "details": [
       {
         "id": "q01",
@@ -30,7 +30,7 @@
         "refused": false,
         "best_score": 0.631,
         "top_label": "Apple 10-K filed 2022-10-28, Item 8",
-        "ms": 12.2
+        "ms": 12.7
       },
       {
         "id": "q02",
@@ -42,7 +42,7 @@
         "refused": false,
         "best_score": 0.582,
         "top_label": "Apple 10-K filed 2022-10-28, Item 7",
-        "ms": 12.3
+        "ms": 14.6
       },
       {
         "id": "q03",
@@ -54,7 +54,7 @@
         "refused": false,
         "best_score": 0.759,
         "top_label": "Apple 10-K filed 2022-10-28, Item 7",
-        "ms": 12.4
+        "ms": 14.1
       },
       {
         "id": "q04",
@@ -66,7 +66,7 @@
         "refused": false,
         "best_score": 0.748,
         "top_label": "Apple 10-K filed 2022-10-28, Item 7",
-        "ms": 13.0
+        "ms": 13.3
       },
       {
         "id": "q05",
@@ -78,7 +78,7 @@
         "refused": false,
         "best_score": 0.532,
         "top_label": "Apple 10-K filed 2022-10-28, Item 8",
-        "ms": 14.2
+        "ms": 13.2
       },
       {
         "id": "q06",
@@ -90,7 +90,7 @@
         "refused": false,
         "best_score": 0.524,
         "top_label": "Intel 10-K filed 2026-01-23, Item DOCUMENT",
-        "ms": 13.4
+        "ms": 13.8
       },
       {
         "id": "q07",
@@ -102,7 +102,7 @@
         "refused": false,
         "best_score": 0.49,
         "top_label": "Oracle 10-K filed 2026-06-22, Item 1A",
-        "ms": 15.2
+        "ms": 15.3
       },
       {
         "id": "q08",
@@ -114,7 +114,7 @@
         "refused": false,
         "best_score": 0.513,
         "top_label": "Apple 10-K filed 2022-10-28, Item 7",
-        "ms": 13.2
+        "ms": 12.0
       },
       {
         "id": "q09",
@@ -126,7 +126,7 @@
         "refused": false,
         "best_score": 0.659,
         "top_label": "Apple 10-K filed 2022-10-28, Item 1",
-        "ms": 10.9
+        "ms": 13.1
       },
       {
         "id": "q10",
@@ -138,7 +138,7 @@
         "refused": false,
         "best_score": 0.595,
         "top_label": "Intel 10-K filed 2026-01-23, Item DOCUMENT",
-        "ms": 12.1
+        "ms": 11.5
       },
       {
         "id": "q11",
@@ -150,7 +150,7 @@
         "refused": false,
         "best_score": 0.516,
         "top_label": "Apple 10-K filed 2022-10-28, Item 1A",
-        "ms": 11.7
+        "ms": 9.8
       },
       {
         "id": "q12",
@@ -162,7 +162,7 @@
         "refused": false,
         "best_score": 0.653,
         "top_label": "Apple 10-K filed 2022-10-28, Item 7",
-        "ms": 11.2
+        "ms": 10.6
       },
       {
         "id": "q13",
@@ -174,7 +174,7 @@
         "refused": false,
         "best_score": 0.721,
         "top_label": "Apple 10-K filed 2022-10-28, Item 7",
-        "ms": 11.9
+        "ms": 10.5
       },
       {
         "id": "q14",
@@ -186,7 +186,7 @@
         "refused": true,
         "best_score": 0.418,
         "top_label": "Apple 10-K filed 2022-10-28, Item 1A",
-        "ms": 11.9
+        "ms": 12.5
       },
       {
         "id": "q15",
@@ -198,7 +198,7 @@
         "refused": false,
         "best_score": 0.672,
         "top_label": "Apple 10-K filed 2022-10-28, Item 8",
-        "ms": 11.7
+        "ms": 11.0
       },
       {
         "id": "q16",
@@ -210,7 +210,7 @@
         "refused": false,
         "best_score": 0.569,
         "top_label": "Apple 10-K filed 2022-10-28, Item 7",
-        "ms": 12.2
+        "ms": 11.1
       },
       {
         "id": "q17",
@@ -222,7 +222,7 @@
         "refused": true,
         "best_score": 0.278,
         "top_label": "Intel 10-K filed 2026-01-23, Item DOCUMENT",
-        "ms": 11.7
+        "ms": 10.4
       },
       {
         "id": "q18",
@@ -234,7 +234,7 @@
         "refused": false,
         "best_score": 0.576,
         "top_label": "Apple 10-K filed 2022-10-28, Item 7",
-        "ms": 12.3
+        "ms": 9.9
       },
       {
         "id": "q19",
@@ -246,7 +246,7 @@
         "refused": false,
         "best_score": 0.609,
         "top_label": "Apple 10-K filed 2022-10-28, Item 7",
-        "ms": 12.8
+        "ms": 10.4
       },
       {
         "id": "q20",
@@ -258,15 +258,15 @@
         "refused": false,
         "best_score": 0.493,
         "top_label": "Apple 10-K filed 2022-10-28, Item 8",
-        "ms": 11.5
+        "ms": 9.4
       }
     ]
   },
   "off_topic": {
     "questions": 8,
     "refused": 8,
-    "latency_ms_p50": 9.1,
-    "latency_ms_p95": 10.5,
+    "latency_ms_p50": 7.7,
+    "latency_ms_p95": 8.4,
     "details": [
       {
         "question": "What is the capital of France?",

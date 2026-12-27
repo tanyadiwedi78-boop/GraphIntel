@@ -1,19 +1,14 @@
-"""GraphIntel live demo: ask a question, get quoted filing passages with citations.
-
-Run locally:  streamlit run app_public/streamlit_app.py
-"""
+"""The page only: ask a question, then show the answer, the evidence and the timings."""
 
 from __future__ import annotations
 
-import time
-from typing import Any, Dict, List
+from typing import Any, Dict
 
 import streamlit as st
 
-import answerer
 import config
-import corpus_store
-import retriever
+from corpus import store
+from retrieval import ask
 
 
 def show_page_setup() -> None:
@@ -50,22 +45,11 @@ def show_sidebar(summary: Dict[str, Any]) -> None:
                  "Neo4j or a built edge file, and neither is committed.")
 
         st.subheader("In the corpus")
-        for filing in corpus_store.filings():
+        for filing in store.filings():
             st.write(filing["company"] + " " + filing["form"] + " filed " + filing["filed"]
                      + " (" + str(filing["chunks"]) + " chunks)")
 
         st.caption("Source: SEC EDGAR. Built from public filings only.")
-
-
-def run_question(question: str) -> Dict[str, Any]:
-    """Retrieve, quote, and time each part."""
-    started = time.perf_counter()
-    matches = retriever.search(question)
-    search_ms = (time.perf_counter() - started) * 1000.0
-    answer = answerer.build_answer(question, matches)
-    total_ms = (time.perf_counter() - started) * 1000.0
-    return {"matches": matches, "answer": answer, "search_ms": search_ms,
-            "total_ms": total_ms}
 
 
 def show_answer(result: Dict[str, Any]) -> None:
@@ -77,17 +61,17 @@ def show_answer(result: Dict[str, Any]) -> None:
         return
     st.markdown("#### Answer")
     st.info(answer["answer"])
-    st.caption("Quoted from the filings above, not written by a model. "
-               "The number in brackets is the evidence row below.")
+    st.caption("Quoted from the filings below, not written by a model. "
+               "The number in brackets is the evidence row.")
 
 
-def show_evidence(matches: List[Dict[str, Any]], result: Dict[str, Any]) -> None:
-    """The retrieved chunks, best first, with the metadata a reader needs to check them."""
+def show_evidence(result: Dict[str, Any]) -> None:
+    """The retrieved chunks, best first, with what a reader needs to check them."""
     quoted = set()
     for quote in result["answer"]["quotes"]:
         quoted.add(quote["citation"])
     st.markdown("#### Evidence")
-    for match in matches:
+    for match in result["matches"]:
         chunk = match["chunk"]
         marker = ""
         if match["rank"] in quoted:
@@ -111,7 +95,7 @@ def show_timing(result: Dict[str, Any]) -> None:
 
 def main() -> None:
     show_page_setup()
-    summary = corpus_store.corpus_summary()
+    summary = store.corpus_summary()
     show_header(summary)
     show_sidebar(summary)
 
@@ -136,9 +120,9 @@ def main() -> None:
         return
 
     with st.spinner("Searching the filings"):
-        result = run_question(question.strip())
+        result = ask.answer_question(question.strip())
     show_answer(result)
-    show_evidence(result["matches"], result)
+    show_evidence(result)
     show_timing(result)
 
 

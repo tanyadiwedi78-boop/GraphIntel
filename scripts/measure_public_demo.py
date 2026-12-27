@@ -24,10 +24,9 @@ sys.path.insert(0, str(REPO_ROOT / "app_public"))
 
 import numpy as np
 
-import answerer
 import config
-import corpus_store
-import retriever
+from corpus import store
+from retrieval import answer, search
 
 QUESTIONS_PATH = REPO_ROOT / "app" / "extraction" / "questions.json"
 
@@ -64,7 +63,7 @@ def evidence_in_corpus(phrase: str) -> bool:
     wanted = normalise(phrase)
     if not wanted:
         return False
-    for chunk in corpus_store.load_chunks():
+    for chunk in store.load_chunks():
         if wanted in normalise(chunk["text"]):
             return True
     return False
@@ -116,20 +115,20 @@ def measure_questions(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
             if evidence_in_corpus(phrase):
                 present = present + 1
         started = time.perf_counter()
-        matches = retriever.search(row["question"])
-        answer = answerer.build_answer(row["question"], matches)
+        matches = search.search(row["question"])
+        answer_result = answer.build_answer(row["question"], matches)
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         latencies.append(elapsed_ms)
         top5 = phrase_in_matches(phrase, matches)
         top1 = phrase_in_matches(phrase, matches[:1])
-        in_quotes = phrase_in_quotes(phrase, answer)
+        in_quotes = phrase_in_quotes(phrase, answer_result)
         if top5:
             hit_top5 = hit_top5 + 1
         if top1:
             hit_top1 = hit_top1 + 1
         if in_quotes:
             quoted = quoted + 1
-        if answer["refused"]:
+        if answer_result["refused"]:
             refused = refused + 1
         details.append({
             "id": row["id"],
@@ -138,7 +137,7 @@ def measure_questions(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
             "evidence_in_top5": top5,
             "evidence_in_top1": top1,
             "evidence_in_answer": in_quotes,
-            "refused": answer["refused"],
+            "refused": answer_result["refused"],
             "best_score": round(matches[0]["score"], 3) if matches else 0.0,
             "top_label": matches[0]["label"] if matches else "",
             "ms": round(elapsed_ms, 1),
@@ -164,15 +163,15 @@ def measure_off_topic(rows: List[str]) -> Dict[str, Any]:
     latencies = []
     for question in rows:
         started = time.perf_counter()
-        matches = retriever.search(question)
-        answer = answerer.build_answer(question, matches)
+        matches = search.search(question)
+        answer_result = answer.build_answer(question, matches)
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         latencies.append(elapsed_ms)
-        if answer["refused"]:
+        if answer_result["refused"]:
             refusals = refusals + 1
         details.append({
             "question": question,
-            "refused": answer["refused"],
+            "refused": answer_result["refused"],
             "best_score": round(matches[0]["score"], 3) if matches else 0.0,
             "top_label": matches[0]["label"] if matches else "",
         })
@@ -187,11 +186,11 @@ def measure_off_topic(rows: List[str]) -> Dict[str, Any]:
 
 def main() -> int:
     print("loading the corpus")
-    summary = corpus_store.corpus_summary()
+    summary = store.corpus_summary()
     print("  " + str(summary["filings"]) + " filings, " + str(summary["chunks"]) + " chunks")
 
     print("warming the model")
-    retriever.search("What does the company report?")
+    search.search("What does the company report?")
 
     print("measuring the twenty questions")
     question_rows = measure_questions(read_questions())
