@@ -84,6 +84,15 @@ wrong. The instructions are the `#` lines at the top of the file, and `review-ch
 holds the text of every chunk in the same order, because a 4,000 character cell is
 unreadable in a spreadsheet. `score_review.py` prints the counts behind every number.
 
+One command for a whole run, which writes that sheet and scores it:
+
+    python app/extraction/accuracy.py --run data/runs/2026-12-26-night --make-labels
+    python app/extraction/accuracy.py --run data/runs/2026-12-26-night
+
+It writes `labels.csv` inside the run folder in the format above, with one added
+`type_verdict` column, and scores it with `score_review.py`'s functions rather than a
+second copy of them. With no labels file it prints the counts alone and says so.
+
     python evals/make_merge_pairs.py # writes evals/merge-pairs.csv from step 04's pairs
     python evals/sweep_threshold.py  # precision and recall at every threshold
 

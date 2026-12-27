@@ -68,6 +68,20 @@ The sheet carries each relationship's quote in an `evidence` column with an
 `evidence_verdict` beside it, and the scorer prints evidence-quote accuracy from those
 answers. A blank cell is never counted as correct: it is counted as not reviewed.
 
+The same thing from one run folder, with intervals, and without writing the sheet by hand:
+
+    python app/extraction/accuracy.py --run data/runs/2026-12-26-night --make-labels
+    python app/extraction/accuracy.py --run data/runs/2026-12-26-night
+
+`accuracy.py` writes `labels.csv` inside the run folder in the review sheet's own format,
+one row per extracted entity and relationship plus the rows for anything missed, and one
+extra `type_verdict` column for whether the type on that row is right. It scores that file
+with `score_review.py`'s own arithmetic, so `evals/score_review.py` reads the same file if
+you want its view. Every ratio comes with a 95 percent interval and the counts behind it.
+With no labels file it prints only what needs no judgement: records with no entity, records
+with no relationship, entities and edges per record, and how many quotes are really in
+their chunk. It never prints a precision it cannot compute.
+
 ## What each stage reads and writes
 
 All paths are under the repo root.
