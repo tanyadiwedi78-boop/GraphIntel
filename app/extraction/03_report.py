@@ -441,6 +441,7 @@ def zero_relationship_rows(providers: List[Dict[str, Any]]) -> Dict[str, int]:
     evidence = 0
     heading_entities = 0
     heading_relationships = 0
+    catch_all = 0
     for provider in providers:
         entity_only = entity_only + int(provider.get("entity_only") or 0)
         evidence = evidence + int(provider.get("evidence_rejected") or 0)
@@ -448,6 +449,7 @@ def zero_relationship_rows(providers: List[Dict[str, Any]]) -> Dict[str, int]:
                             + int(provider.get("heading_entities_dropped") or 0))
         heading_relationships = (heading_relationships
                                  + int(provider.get("heading_relationships_dropped") or 0))
+        catch_all = catch_all + int(provider.get("catch_all_dropped") or 0)
     retried = 0
     failed = 0
     for provider in providers:
@@ -456,6 +458,7 @@ def zero_relationship_rows(providers: List[Dict[str, Any]]) -> Dict[str, int]:
     return {"entity_only": entity_only, "evidence_rejected": evidence,
             "heading_entities_dropped": heading_entities,
             "heading_relationships_dropped": heading_relationships,
+            "catch_all_dropped": catch_all,
             "truncated_retried": retried, "truncated_failed": failed}
 
 
@@ -784,6 +787,10 @@ def markdown_report(report: Dict[str, Any]) -> str:
     lines.append("| requests per 1,000 chunks | "
                  + cell(lead["requests_per_thousand_chunks"]) + " |")
     lines.append("| cost per 1,000 chunks | " + str(lead["cost_per_thousand_chunks"]) + " |")
+    zeroes = report.get("zero_relationship") or {}
+    if zeroes:
+        lines.append("| catch-all edges dropped | "
+                     + str(zeroes.get("catch_all_dropped", 0)) + " |")
     risks = report.get("risks") or {}
     if risks:
         lines.append("| records with no RISK entity | " + str(risks["records_without_risk"])
@@ -1104,6 +1111,9 @@ def print_report(report: Dict[str, Any], show: int) -> None:
               + str(zeroes["heading_entities_dropped"]))
         print("  " + "relationships dropped with them".ljust(40)
               + str(zeroes["heading_relationships_dropped"]))
+        print("  " + "catch-all edges dropped".ljust(40)
+              + str(zeroes.get("catch_all_dropped", 0))
+              + "   (a MENTIONS edge: no query value, so it never becomes one)")
     split = report.get("edge_split") or {}
     if split:
         print("  " + "edges off the registrant as source".ljust(40)

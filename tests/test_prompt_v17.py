@@ -53,7 +53,7 @@ def test_mentions_and_reports_are_in_the_vocabulary_and_types_are_enforced():
     assert "MENTIONS" in allowed and "REPORTS" in allowed
 
 
-def test_an_unknown_relationship_type_is_rejected_and_mentions_is_still_accepted():
+def test_an_unknown_relationship_type_is_rejected_and_a_mentions_edge_is_dropped():
     chunk = {"chunk_id": "c1", "ticker": "MSFT", "form": "10-K", "item_id": "1",
              "text": QUOTE + " " + ("The company reports segment revenue each year. " * 4)}
     entities = [
@@ -71,10 +71,35 @@ def test_an_unknown_relationship_type_is_rejected_and_mentions_is_still_accepted
     refused = answers.judge_answer(payload("PARTNERS_WITH"), chunk, VOCABULARY)
     assert refused["accepted"] is False
     assert any("is not in the vocabulary" in problem for problem in refused["problems"])
-    # MENTIONS stays valid in the schema even though the prompt no longer offers it, so a
-    # stray one cannot throw away a whole record's entities.
-    accepted = answers.judge_answer(payload("MENTIONS"), chunk, VOCABULARY)
-    assert accepted["accepted"] is True
+    # v17: a MENTIONS edge is dropped and counted, and the record keeps its entities and its
+    # real edges. It is not rejected, because that would throw away the whole record.
+    dropped = answers.judge_answer(payload("MENTIONS"), chunk, VOCABULARY)
+    assert dropped["accepted"] is True
+    assert dropped["relationships"] == []
+    assert dropped["catch_all_dropped"] == 1
+    # Two entities from the answer plus the registrant, which every record carries.
+    assert len(dropped["entities"]) == 3
+
+
+def test_a_catch_all_edge_is_dropped_while_the_real_edges_beside_it_stay():
+    chunk = {"chunk_id": "c1", "ticker": "MSFT", "form": "10-K", "item_id": "1",
+             "text": QUOTE + " The company reports segment revenue each year."}
+    entities = [
+        {"canonical_id": "acme_corp", "canonical_name": "Acme Corp", "aliases": [],
+         "type": "ORGANIZATION", "description": "d"},
+        {"canonical_id": "widget_labs", "canonical_name": "Widget Labs", "aliases": [],
+         "type": "ORGANIZATION", "description": "d"}]
+    relationships = [
+        {"source": "acme_corp", "target": "widget_labs", "type": "MENTIONS",
+         "evidence": QUOTE, "fiscal_year": 2026, "source_chunk_id": "c1"},
+        {"source": "acme_corp", "target": "widget_labs", "type": "DEPENDS_ON",
+         "evidence": QUOTE, "fiscal_year": 2026, "source_chunk_id": "c1"}]
+    judged = answers.judge_answer(json.dumps({"entities": entities,
+                                              "relationships": relationships}),
+                                  chunk, VOCABULARY)
+    assert judged["accepted"] is True
+    assert [row["type"] for row in judged["relationships"]] == ["DEPENDS_ON"]
+    assert judged["catch_all_dropped"] == 1
 
 
 # ---------------------------------------------------------------- the prompt

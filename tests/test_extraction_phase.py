@@ -613,7 +613,10 @@ def test_the_registrant_is_injected_when_the_record_has_none():
     assert registrant["description"] != ""
 
 
-def test_the_registrant_carries_the_self_reference_phrases_the_chunk_uses():
+def test_the_registrant_does_not_carry_the_self_reference_phrases_the_chunk_uses():
+    # v17: "The Company" and "we" are true of every filing, so they identify nothing. The
+    # registrant is still found and still gets its ticker; the phrases are not carried into
+    # the record, where they used to merge two companies into one node.
     text = ("The Company depends on Acme Corp for supply. " + QUOTE
             + " We expect the arrangement to continue.")
     payload = json.dumps({"entities": [{"canonical_name": "Acme Corp", "aliases": [],
@@ -622,7 +625,7 @@ def test_the_registrant_carries_the_self_reference_phrases_the_chunk_uses():
     judged = answers.judge_answer(payload, chunk("chunk-1", text=text), VOCABULARY)
     registrant = [entity for entity in judged["entities"]
                   if entity["canonical_id"] == "msft"][0]
-    assert registrant["aliases"] == ["The Company", "we"]
+    assert registrant["aliases"] == []
 
 
 def test_the_registrant_is_not_injected_twice_when_the_model_emitted_it():
@@ -675,7 +678,8 @@ def test_two_registrant_entities_merge_into_one_with_the_ticker_id():
     assert registrant["canonical_id"] == "aapl"
     assert registrant["canonical_name"] == "Apple Inc."
     assert "AAPL" in registrant["aliases"]
-    assert "The Company" in registrant["aliases"]
+    # v17 drops the self-reference the model offered: it is not carried into the record.
+    assert "The Company" not in registrant["aliases"]
 
 
 def test_a_registrant_carrying_the_ticker_as_an_alias_is_not_injected_again():
@@ -816,13 +820,15 @@ def test_a_named_entity_inside_a_sentence_is_kept_with_its_edge():
     payload = heading_payload(
         [{"canonical_name": "Apple University", "aliases": [], "type": "ORGANIZATION",
           "description": "A training body."}],
-        [{"source": "MSFT", "target": "Apple University", "type": "MENTIONS",
+        [{"source": "MSFT", "target": "Apple University", "type": "DEPENDS_ON",
           "evidence": "The Company offers programs through Apple University on leadership.",
           "fiscal_year": 2026, "source_chunk_id": "chunk-1"}])
     judged = answers.judge_answer(payload, chunk("chunk-1", text=text), VOCABULARY)
     assert judged["accepted"] is True
     assert judged["heading_entities_dropped"] == 0
+    # A specific type survives; a MENTIONS edge is dropped and counted instead (v17).
     assert judged["relationships"][0]["target"] == "apple_university"
+    assert judged["catch_all_dropped"] == 0
 
 
 def test_a_name_that_is_a_heading_and_also_inline_is_kept():
@@ -2054,7 +2060,8 @@ def test_the_prompt_carries_the_registrant_rule_as_number_seven():
     assert "7. The registrant is an entity in every record." in system
     assert "ticker on the first line" in system
     assert "the Registrant" in system
-    assert "never use a self-reference phrase as the name of anything else" in system
+    assert "never the name of anything else" in system
+    assert "Do not list \"The Company\", \"we\", \"our\", \"us\"" in system
 
 
 def test_the_user_message_carries_the_registrant_ticker():

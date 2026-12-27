@@ -634,6 +634,8 @@ async def run_chunk(run: Dict[str, Any], client: Client, prepared: Dict[str, Any
                           company=company_names.name_for(prepared["chunk"]))
     counters["evidence_rejected"] = (counters["evidence_rejected"]
                                      + int(judged.get("evidence_rejected") or 0))
+    counters["catch_all_dropped"] = (counters["catch_all_dropped"]
+                                     + int(judged.get("catch_all_dropped") or 0))
     counters["heading_entities_dropped"] = (counters["heading_entities_dropped"]
                                             + int(judged.get("heading_entities_dropped") or 0))
     counters["heading_relationships_dropped"] = (
@@ -771,6 +773,7 @@ def provider_row(run: Dict[str, Any]) -> Dict[str, Any]:
             "skipped_checkpoint": counters["skipped_checkpoint"],
             "minute_limits": counters["minute_limits"],
             "evidence_rejected": counters["evidence_rejected"],
+            "catch_all_dropped": counters["catch_all_dropped"],
             "heading_entities_dropped": counters["heading_entities_dropped"],
             "heading_relationships_dropped": counters["heading_relationships_dropped"],
             "entity_only": counters["entity_only"],

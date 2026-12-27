@@ -766,6 +766,9 @@ def print_summary(state: Dict[str, Any]) -> None:
     print("    " + str(sum(int(row.get("evidence_rejected") or 0)
                           for row in state["providers"]))
           + "   (one rejected relationship rejects its whole record)")
+    print("  catch-all edges dropped")
+    print("    " + str(sum(int(row.get("catch_all_dropped") or 0) for row in state["providers"]))
+          + "   (a MENTIONS edge: the record keeps its entities and its real edges)")
     print("")
     print("  failed calls, with the body that came back:")
     shown = 0

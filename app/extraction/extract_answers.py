@@ -367,6 +367,11 @@ def resolve_self_references(entities: List[Dict[str, Any]],
             "dropped": dropped, "loops": loops, "target": target_id}
 
 
+# A type that only says "this sentence named two things". The prompt no longer offers it
+# (see PROMPT_HIDDEN_RELATIONSHIPS in extract_prompts.py), and an answer that carries one
+# anyway loses that edge and keeps everything else, counted so the loss is visible.
+CATCH_ALL_RELATIONSHIPS = ("MENTIONS",)
+
 REGISTRANT_ALIASES = ("The Company", "the Company", "we", "our", "us", "the Registrant",
                       "the issuer")
 
@@ -516,7 +521,14 @@ def normalise_registrant(entity: Dict[str, Any], ticker: str,
     if not name or name_key(name) == name_key(ticker):
         name = company or name or ticker
     normalised["canonical_name"] = name
-    aliases = [str(alias) for alias in entity.get("aliases") or []]
+    aliases = []
+    for alias in entity.get("aliases") or []:
+        text = str(alias)
+        if is_self_reference(text):
+            # "The Company", "we", "our": true of every filing, so they identify nothing.
+            # They are not carried into the record, whatever the model wrote.
+            continue
+        add_alias(aliases, text)
     add_alias(aliases, name)
     add_alias(aliases, ticker)
     normalised["aliases"] = aliases
@@ -555,11 +567,14 @@ def settle_registrant(entities: List[Dict[str, Any]], chunk: dict,
             settled.append(registrant)
             continue
         for alias in entity.get("aliases") or []:
+            if is_self_reference(str(alias)):
+                continue
             add_alias(registrant["aliases"], str(alias))
-        add_alias(registrant["aliases"], str(entity.get("canonical_name") or ""))
+        if not is_self_reference(str(entity.get("canonical_name") or "")):
+            add_alias(registrant["aliases"], str(entity.get("canonical_name") or ""))
     if registrant is None:
         settled.append({"canonical_id": ticker_id, "canonical_name": company or ticker,
-                        "aliases": registrant_aliases(str(chunk.get("text") or "")),
+                        "aliases": [],
                         "type": "ORGANIZATION",
                         "description": "The registrant of this filing."})
     return settled
@@ -663,9 +678,11 @@ def check_relationships(relationships: Any, entities: List[Dict[str, Any]], chun
     fixes: List[str] = []
     stripped = 0
     evidence_rejected = 0
+    catch_all_dropped = 0
     if not isinstance(relationships, list):
         return {"relationships": [], "problems": ["relationships is not a list"],
-                "fixes": [], "stripped": 0, "evidence_rejected": 0, "proposed": 0}
+                "fixes": [], "stripped": 0, "evidence_rejected": 0, "proposed": 0,
+                "catch_all_dropped": 0}
     if len(relationships) > MAX_RELATIONSHIPS:
         problems.append("more than " + str(MAX_RELATIONSHIPS) + " relationships")
     allowed = relationship_types(vocabulary)
@@ -691,6 +708,11 @@ def check_relationships(relationships: Any, entities: List[Dict[str, Any]], chun
             problems.append("relationship " + str(position) + " points at itself")
             continue
         kind = str(row.get("type") or "").strip()
+        if kind in CATCH_ALL_RELATIONSHIPS:
+            # Dropped, not rejected: the edge carries no query value, and failing the whole
+            # record over it would throw away the entities and the real edges beside it.
+            catch_all_dropped = catch_all_dropped + 1
+            continue
         if kind not in allowed:
             problems.append("relationship " + str(position) + " type " + kind
                             + " is not in the vocabulary")
@@ -720,7 +742,7 @@ def check_relationships(relationships: Any, entities: List[Dict[str, Any]], chun
                         "source_chunk_id": row_chunk})
     return {"relationships": cleaned, "problems": problems, "fixes": fixes,
             "stripped": stripped, "evidence_rejected": evidence_rejected,
-            "proposed": len(relationships)}
+            "proposed": len(relationships), "catch_all_dropped": catch_all_dropped}
 
 
 def judge_answer(raw_text: Any, chunk: dict, vocabulary: Dict[str, Any],
@@ -731,6 +753,7 @@ def judge_answer(raw_text: Any, chunk: dict, vocabulary: Dict[str, Any],
         return {"accepted": False, "empty": False, "problems": ["no usable response text"],
                 "reasons": ["no usable response text"], "fixes": [], "malformed": True,
                 "entities": [], "relationships": [], "evidence_rejected": 0,
+                "catch_all_dropped": 0,
                 "relationships_proposed": 0, "entity_only": False}
     model_entities = check_entities(assign_canonical_ids(payload.get("entities")), vocabulary)
     headed = drop_heading_only_entities(model_entities["entities"], chunk)
@@ -768,6 +791,7 @@ def judge_answer(raw_text: Any, chunk: dict, vocabulary: Dict[str, Any],
     entity_only = bool(model_entities["entities"]) and proposed == 0
     return {"accepted": not problems, "empty": empty and not problems, "problems": problems,
             "reasons": reasons, "fixes": fixes, "malformed": False,
+            "catch_all_dropped": relationships.get("catch_all_dropped", 0),
             "heading_entities_dropped": len(headed["dropped"]),
             "heading_relationships_dropped": heading_relationships,
             "self_reference": self_reference,
@@ -998,6 +1022,7 @@ def new_run(spec: Dict[str, Any]) -> Dict[str, Any]:
                 "generation_seconds": 0.0, "probe_requests": 0, "examples": {},
                 "minute_limits": 0, "minute_streak": 0, "daily_limits": 0,
                 "throttle_skips": 0, "evidence_rejected": 0, "entity_only": 0,
+                "catch_all_dropped": 0,
                 "heading_entities_dropped": 0, "heading_relationships_dropped": 0,
                 "cache_ignored": 0, "truncated_retried": 0, "truncated_failed": 0,
                 "server_errors": 0, "server_retries": 0, "probe_failures": 0,
