@@ -61,9 +61,9 @@ from app.extraction.extract_prompts import (MAX_ATTEMPTS, MAX_CHUNK_CHARS, MAX_E
                                             MAX_OUTPUT_TOKENS, MAX_RELATIONSHIPS, MIN_WORDS,
                                             TEMPERATURE, load_vocabulary, strict_schema,
                                             system_prompt)
-from app.extraction.extract_run import (PROMPT_VERSION, Writer, build_user_message,
-                                        provider_row, recorded_ids, run_provider,
-                                        set_records_dir)
+from app.extraction.extract_run import (PROMPT_VERSION, Writer, backpressure_block,
+                                        backpressure_lines, build_user_message, provider_row,
+                                        recorded_ids, run_provider, set_records_dir)
 
 DATA_DIR = REPO_ROOT / "data" / "extraction_phase"
 CHUNKS_PATH = DATA_DIR / "chunks.jsonl"
@@ -966,6 +966,7 @@ def main(argv: List[str] = None) -> int:
     state["pilot_yield"] = pilot_yield
     state["cache"] = {"bypassed": not args.use_cache, "ignored": cache_ignored}
     state["sample"] = sample
+    state["backpressure"] = backpressure_block(rows)
     state["run_dir"] = shown_path(paths["base"])
     state["allow_paid"] = bool(getattr(plan, "allow_paid", False))
     state["settings"] = {"concurrency": args.concurrency, "attempts": args.attempts,
@@ -985,6 +986,20 @@ def main(argv: List[str] = None) -> int:
     RUN_STATE_PATH.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n",
                               encoding="utf-8")
     print_summary(state)
+    stopped = []
+    for row in rows:
+        if str(row.get("status") or "").startswith("stopped"):
+            stopped.append(row)
+    if stopped:
+        attempted_total = 0
+        for row in rows:
+            attempted_total = attempted_total + int(row.get("attempted") or 0)
+        print("")
+        print("This run stopped before the corpus was finished: "
+              + str(prepared_total - attempted_total) + " of " + str(prepared_total)
+              + " chunks were not attempted.")
+        for line in backpressure_lines(state["backpressure"]):
+            print(line)
     return 0
 
 

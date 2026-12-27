@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Optional
 
 from app.extraction import company_names, result_cache
 from app.extraction.extract_answers import (MAX_MINUTE_LIMITS, MAX_SERVER_ATTEMPTS,
+                                            MAX_SERVER_STREAK,
                                             backoff_seconds, breaker_reason,
                                             classify_error, failure_info, limit_type,
                                             remember_failure, truncated_failure,
@@ -192,6 +193,46 @@ def trace_row(spec: Dict[str, Any], prepared: Dict[str, Any], run_id: str, key: 
             "extracted_at": datetime.now(timezone.utc).isoformat()}
 
 
+def count_call_failure(run: Dict[str, Any], error: CallFailure) -> None:
+    """One failed attempt, counted by what came back, and the server streak it feeds."""
+    counters = run["counters"]
+    status = error.status
+    if status is not None and status >= 500:
+        counters["calls_503"] = counters["calls_503"] + 1
+        counters["server_streak"] = counters["server_streak"] + 1
+        return
+    if status == 429:
+        counters["calls_429"] = counters["calls_429"] + 1
+        return
+    counters["calls_other_error"] = counters["calls_other_error"] + 1
+
+
+def count_call_accepted(run: Dict[str, Any]) -> None:
+    """One answered attempt: the server streak ends here, because the provider answered."""
+    run["counters"]["calls_accepted"] = run["counters"]["calls_accepted"] + 1
+    run["counters"]["server_streak"] = 0
+
+
+def server_breaker_message(run: Dict[str, Any]) -> str:
+    """Why the run stopped when the provider answered 5xx to everything."""
+    return ("the provider refused every call: " + str(MAX_SERVER_STREAK)
+            + " server errors in a row")
+
+
+def trip_server_breaker(run: Dict[str, Any], prepared: Dict[str, Any]) -> bool:
+    """Stop the provider when it has answered 5xx to every call in a row, and say so once."""
+    if run["breaker"] or run["counters"]["server_streak"] < MAX_SERVER_STREAK:
+        return False
+    run["breaker"] = server_breaker_message(run)
+    run["status"] = "stopped: " + run["breaker"]
+    run["breaker_chunk"] = str(prepared.get("chunk_id") or "")
+    run["breaker_requests"] = run["requests"]
+    run["counters"]["breaker_opens"] = run["counters"]["breaker_opens"] + 1
+    print("  " + str(run["spec"]["provider"]) + " stopped: " + run["breaker"]
+          + "; " + str(run["requests"]) + " requests spent; the chunks not yet sent are skipped")
+    return True
+
+
 async def call_once(run: Dict[str, Any], client: Client, prepared: Dict[str, Any],
                     settings: Dict[str, Any]) -> Dict[str, Any]:
     """One request, with the schema-to-json_object fallback for a provider that refuses."""
@@ -239,16 +280,23 @@ async def call_in_provider_slot(run: Dict[str, Any], client: Client,
             # semaphores would only queue work the event loop then does one at a time.
             result = await asyncio.to_thread(client.call, settings["system"],
                                              settings["user_for"](prepared), settings["schema"])
+            count_call_accepted(run)
             return {"result": result, "error": None}
         except CallFailure as error:
+            count_call_failure(run, error)
             if settings.get("ladder") and client.mode == "schema" and rejects_strict_schema(error):
                 client.use_json_object()
                 run["counters"]["json_object_switches"] = \
                     run["counters"]["json_object_switches"] + 1
                 run["edge"]["json_object_switch"] = run["edge"]["json_object_switch"] + 1
-                result = await asyncio.to_thread(client.call, settings["system"],
-                                                 settings["user_for"](prepared),
-                                                 settings["schema"])
+                try:
+                    result = await asyncio.to_thread(client.call, settings["system"],
+                                                     settings["user_for"](prepared),
+                                                     settings["schema"])
+                except CallFailure as second:
+                    count_call_failure(run, second)
+                    return {"result": None, "error": second}
+                count_call_accepted(run)
                 return {"result": result, "error": None}
             return {"result": None, "error": error}
 
@@ -423,10 +471,15 @@ async def call_with_retries(run: Dict[str, Any], client: Client, prepared: Dict[
             # its own small budget of jittered retries and never trips the breaker; once the
             # budget is spent the chunk moves to the next provider.
             run["counters"]["server_errors"] = run["counters"]["server_errors"] + 1
+            if trip_server_breaker(run, prepared):
+                return {"result": None, "kind": "breaker", "retries": retries,
+                        "error": run["breaker"]}
             while server_retries < MAX_SERVER_ATTEMPTS:
                 server_retries = server_retries + 1
                 run["counters"]["server_retries"] = run["counters"]["server_retries"] + 1
-                pause = backoff_seconds(attempt)
+                # The wait grows with the server retry, not with the outer attempt, which
+                # never moves inside this loop: about 1, 2 and 4 seconds.
+                pause = backoff_seconds(server_retries - 1)
                 run["counters"]["waited_seconds"] = run["counters"]["waited_seconds"] + pause
                 print("  " + str(run["spec"]["provider"]) + ": http " + str(last.status)
                       + " from the provider, retrying in " + str(round(pause, 1))
@@ -449,6 +502,12 @@ async def call_with_retries(run: Dict[str, Any], client: Client, prepared: Dict[
                 if classify_error(last) != "server":
                     break
                 run["counters"]["server_errors"] = run["counters"]["server_errors"] + 1
+                if trip_server_breaker(run, prepared):
+                    return {"result": None, "kind": "breaker", "retries": retries,
+                            "error": run["breaker"]}
+            if trip_server_breaker(run, prepared):
+                return {"result": None, "kind": "breaker", "retries": retries,
+                        "error": run["breaker"]}
             return {"result": None, "kind": classify_error(last), "retries": retries,
                     "error": str(last), "failure": failure_info(last),
                     "server_retries": server_retries}
@@ -599,6 +658,8 @@ async def run_chunk(run: Dict[str, Any], client: Client, prepared: Dict[str, Any
                 else (outcome.get("failure") or {}))
         counters["truncated_failed"] = counters["truncated_failed"] + 1
         counters["failed"] = counters["failed"] + 1
+        counters["calls_without_record"] = (counters["calls_without_record"]
+                                           + 1 + int(outcome.get("retries") or 0))
         count_kind(run, "truncated")
         remember_failure(run, "truncated", info)
         await settings["writer"].write_trace(trace_row(run["spec"], prepared, run_id, key,
@@ -607,6 +668,8 @@ async def run_chunk(run: Dict[str, Any], client: Client, prepared: Dict[str, Any
         return
     if outcome["result"] is None:
         counters["failed"] = counters["failed"] + 1
+        counters["calls_without_record"] = (counters["calls_without_record"]
+                                           + 1 + int(outcome.get("retries") or 0))
         count_kind(run, outcome["kind"])
         remember_failure(run, outcome["kind"], outcome.get("failure") or {})
         if outcome["kind"] == "rate_limit":
@@ -676,6 +739,8 @@ async def run_chunk(run: Dict[str, Any], client: Client, prepared: Dict[str, Any
         settings["accepted"].add(prepared["chunk_id"])
     else:
         counters["schema_errors"] = counters["schema_errors"] + 1
+        counters["calls_without_record"] = (counters["calls_without_record"]
+                                           + 1 + int(outcome.get("retries") or 0))
         run["edge"]["schema_failure"] = run["edge"]["schema_failure"] + 1
         dump = settings.get("dump_path")
         if dump and not settings.get("dumped"):
@@ -782,6 +847,15 @@ def provider_row(run: Dict[str, Any]) -> Dict[str, Any]:
             "throttle_skips": counters["throttle_skips"],
             "server_errors": counters["server_errors"],
             "server_retries": counters["server_retries"],
+            "server_streak": counters["server_streak"],
+            "calls_accepted": counters["calls_accepted"],
+            "calls_503": counters["calls_503"],
+            "calls_429": counters["calls_429"],
+            "calls_other_error": counters["calls_other_error"],
+            "calls_without_record": counters["calls_without_record"],
+            "breaker_opens": counters["breaker_opens"],
+            "breaker_chunk": run.get("breaker_chunk", ""),
+            "breaker_requests": run.get("breaker_requests", 0),
             "probe_failures": counters["probe_failures"],
             "tail_requests": counters["tail_requests"],
             "token_waits": counters["token_waits"],
@@ -798,6 +872,72 @@ def provider_row(run: Dict[str, Any]) -> Dict[str, Any]:
             "schema_error_rate": share(counters["schema_errors"], attempted),
             "schema_errors_by_reason": dict(counters["by_reason"]),
             "failed_by_kind": dict(counters["by_kind"])}
+
+
+def backpressure_block(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """What the calls cost when the provider pushed back, summed over every provider."""
+    requests = 0
+    accepted = 0
+    http_503 = 0
+    http_429 = 0
+    other_error = 0
+    retries = 0
+    wait_seconds = 0.0
+    wasted = 0
+    records = 0
+    breaker_opens = 0
+    breaker_chunk = ""
+    breaker_requests = 0
+    for row in rows:
+        requests = requests + int(row.get("requests") or 0)
+        accepted = accepted + int(row.get("calls_accepted") or 0)
+        http_503 = http_503 + int(row.get("calls_503") or 0)
+        http_429 = http_429 + int(row.get("calls_429") or 0)
+        other_error = other_error + int(row.get("calls_other_error") or 0)
+        retries = retries + int(row.get("retries") or 0)
+        wait_seconds = wait_seconds + float(row.get("waited_seconds") or 0.0)
+        wasted = wasted + int(row.get("calls_without_record") or 0)
+        records = records + int(row.get("records") or 0)
+        breaker_opens = breaker_opens + int(row.get("breaker_opens") or 0)
+        if row.get("breaker_chunk"):
+            breaker_chunk = str(row["breaker_chunk"])
+            breaker_requests = int(row.get("breaker_requests") or 0)
+    per_record = None
+    if records > 0:
+        per_record = round(float(requests) / float(records), 3)
+    return {"requests": requests, "accepted_calls": accepted,
+            "http_503": http_503, "http_429": http_429, "other_error": other_error,
+            "retries": retries, "retry_wait_seconds": round(wait_seconds, 2),
+            "calls_on_chunks_without_record": wasted, "records_written": records,
+            "calls_per_accepted_record": per_record,
+            "breaker_opens": breaker_opens, "breaker_chunk": breaker_chunk,
+            "breaker_requests": breaker_requests}
+
+
+def backpressure_lines(block: Dict[str, Any]) -> List[str]:
+    """The backpressure numbers as lines, so a terminal and a report say the same thing."""
+    per_record = block["calls_per_accepted_record"]
+    if per_record is None:
+        per_record_text = "no records written, so no ratio"
+    else:
+        per_record_text = str(per_record)
+    lines = ["backpressure",
+             "  requests made                  " + str(block["requests"]),
+             "  answered by the provider       " + str(block["accepted_calls"]),
+             "  503                            " + str(block["http_503"]),
+             "  429                            " + str(block["http_429"]),
+             "  other error                    " + str(block["other_error"]),
+             "  retries                        " + str(block["retries"]),
+             "  time spent waiting to retry    " + str(block["retry_wait_seconds"]) + " s",
+             "  calls on chunks with no record " + str(block["calls_on_chunks_without_record"]),
+             "  calls per accepted record      " + per_record_text]
+    if block["breaker_opens"]:
+        lines.append("  breaker opened                 " + str(block["breaker_opens"])
+                     + " time(s), at chunk " + str(block["breaker_chunk"])
+                     + " after " + str(block["breaker_requests"]) + " requests")
+    else:
+        lines.append("  breaker opened                 never")
+    return lines
 
 
 def share(numerator: int, denominator: int) -> Optional[float]:

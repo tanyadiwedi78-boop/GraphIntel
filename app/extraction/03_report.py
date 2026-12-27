@@ -40,6 +40,7 @@ sys.path.insert(0, str(REPO_ROOT))
 
 from app.extraction.extract_answers import (is_the_registrant, read_json_lines,
                                                 say_unreadable, slugify)
+from app.extraction.extract_run import backpressure_block, backpressure_lines
 
 DATA_DIR = REPO_ROOT / "data" / "extraction_phase"
 RUN_STATE_PATH = DATA_DIR / "run_state.json"
@@ -263,6 +264,7 @@ def build_report(state: Dict[str, Any]) -> Dict[str, Any]:
     return {"step": "03_report", "built_at": datetime.now(timezone.utc).isoformat(),
             "run_id": state.get("run_id"), "mode": state.get("mode"),
             "lead": lead_numbers(state), "providers": providers,
+            "backpressure": backpressure_block(providers),
             "settings": state.get("settings") or {},
             "reconciliation": state.get("reconciliation") or {},
             "preflight": [{"rule": name, "count": preflight.get(name, 0),
@@ -1039,6 +1041,39 @@ def markdown_report(report: Dict[str, Any]) -> str:
     lines.append("Not measured:")
     for note in report["not_measured"]:
         lines.append("- " + note)
+    lines.append("")
+    backpressure = report.get("backpressure") or backpressure_block([])
+    lines.append("")
+    lines.append("## Backpressure")
+    lines.append("")
+    lines.append("What the calls cost when the provider pushed back. Every attempt counts, "
+                 "retries included, because the provider counts them too.")
+    lines.append("")
+    lines.append("| measure | value |")
+    lines.append("| --- | --- |")
+    lines.append("| requests made | " + str(backpressure["requests"]) + " |")
+    lines.append("| answered by the provider | " + str(backpressure["accepted_calls"]) + " |")
+    lines.append("| 503 | " + str(backpressure["http_503"]) + " |")
+    lines.append("| 429 | " + str(backpressure["http_429"]) + " |")
+    lines.append("| other error | " + str(backpressure["other_error"]) + " |")
+    lines.append("| retries | " + str(backpressure["retries"]) + " |")
+    lines.append("| time spent waiting to retry (s) | "
+                 + str(backpressure["retry_wait_seconds"]) + " |")
+    lines.append("| calls on chunks that never produced a record | "
+                 + str(backpressure["calls_on_chunks_without_record"]) + " |")
+    lines.append("| records written | " + str(backpressure["records_written"]) + " |")
+    per_record = backpressure["calls_per_accepted_record"]
+    if per_record is None:
+        per_record_text = "no records written, so no ratio"
+    else:
+        per_record_text = str(per_record)
+    lines.append("| calls per accepted record | " + per_record_text + " |")
+    if backpressure["breaker_opens"]:
+        lines.append("| breaker opened | " + str(backpressure["breaker_opens"])
+                     + " time(s) at chunk " + str(backpressure["breaker_chunk"])
+                     + " after " + str(backpressure["breaker_requests"]) + " requests |")
+    else:
+        lines.append("| breaker opened | never |")
     return "\n".join(lines) + "\n"
 
 
@@ -1068,6 +1103,8 @@ def print_report(report: Dict[str, Any], show: int) -> None:
     print("  " + "rate-limit failures".ljust(40) + str(lead["rate_limit_failures"]))
     print("  " + "retries".ljust(40) + str(lead["retries"]))
     print("  " + "breaker trips".ljust(40) + str(lead["breaker_trips"]))
+    for line in backpressure_lines(report.get("backpressure") or backpressure_block([])):
+        print(line)
     check = report.get("reconciliation") or {}
     if check:
         print("  " + "chunks in this run".ljust(40) + str(check.get("in_run")))

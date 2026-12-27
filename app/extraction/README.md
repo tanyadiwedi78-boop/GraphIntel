@@ -30,6 +30,10 @@ A set of twenty questions is more calls than a free tier gives in one pass: each
 
 Before 12, run `python app/extraction/check_questions.py`. It reads the question set and the chunks, and flags any row whose expected evidence phrase is in no chunk. Read only, no model call.
 
+What happens when a provider pushes back, pacing, retries, the breaker, the cache and the
+backpressure numbers a run prints, is written up as design in
+[FAILURE-HANDLING.md](FAILURE-HANDLING.md).
+
 02 needs a free-tier key in `.env` and `live_authorized: true` in `configs/backend.yaml`. 06 and 07 need both as well. 09 and 11 need the Gemini key. 04 needs `sentence-transformers`, which downloads `all-MiniLM-L6-v2` once, about 90 MB. 05 needs `neo4j` only when `--write` is given.
 
 ## One clean run in its own folder

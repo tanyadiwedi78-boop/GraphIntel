@@ -71,6 +71,10 @@ MAX_MINUTE_LIMITS = 5
 # How many times a 5xx is retried before the chunk moves to the next provider. A 503 is a
 # provider under load, not a broken request, so it deserves the same backoff as a throttle.
 MAX_SERVER_ATTEMPTS = 3
+# How many 5xx answers in a row, across chunks, before the provider is treated as refusing
+# every call and the run stops. Nine rather than five because one bad chunk can legitimately
+# answer 5xx four times on its own (one attempt and three retries) before it is given up.
+MAX_SERVER_STREAK = 9
 MAX_SLOWDOWN = 8.0
 CHARS_PER_TOKEN = 4
 
@@ -1026,12 +1030,15 @@ def new_run(spec: Dict[str, Any]) -> Dict[str, Any]:
                 "heading_entities_dropped": 0, "heading_relationships_dropped": 0,
                 "cache_ignored": 0, "truncated_retried": 0, "truncated_failed": 0,
                 "server_errors": 0, "server_retries": 0, "probe_failures": 0,
+                "server_streak": 0, "calls_accepted": 0, "calls_503": 0, "calls_429": 0,
+                "calls_other_error": 0, "calls_without_record": 0, "breaker_opens": 0,
                 "tail_requests": 0, "token_waits": 0, "token_wait_seconds": 0.0,
                 "rpm_waits": 0, "rpm_wait_seconds": 0.0,
                 "failed_examples": {}}
     return {"spec": spec, "counters": counters, "edge": empty_edges(), "slowdown": 1.0,
             "breaker": "", "skipped": False, "status": "ran", "records": 0, "requests": 0,
-            "latencies": [], "probe": "not probed", "last_limit": ""}
+            "latencies": [], "probe": "not probed", "last_limit": "",
+            "breaker_chunk": "", "breaker_requests": 0}
 
 
 def count_reason(run: Dict[str, Any], reason: str) -> None:
