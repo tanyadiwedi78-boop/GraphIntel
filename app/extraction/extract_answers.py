@@ -2,8 +2,11 @@
 
 Before a call: sanitise the text, hard-slice it, drop the chunks that cannot hold a
 relationship, and recognise boilerplate so it never costs a request. After a call:
-strip fences, parse, and validate her exact shape, including the rule that every
-evidence string must appear in the chunk character for character.
+strip fences, parse, and validate her exact shape, including the evidence rule. The
+model names the sentence it used and this module copies that sentence out of the chunk,
+so the stored quote is a slice of the chunk and is verbatim by construction. A
+relationship that breaks a rule is dropped and counted; the record it came in keeps
+the entities and the relationships that did pass.
 
 Nothing here does I/O, retries or concurrency; 02_extract.py owns those.
 
@@ -17,7 +20,6 @@ import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.extraction.company_names import name_key
-from app.extraction.contracts import squash_spaces
 from app.extraction.extract_prompts import (MAX_ENTITIES, MAX_RELATIONSHIPS, MAX_CHUNK_CHARS,
                                             MIN_WORDS, entity_types, relationship_types)
 
@@ -30,7 +32,7 @@ from app.extraction.providers import CallFailure
 EDGE_CASES = ("preflight_short", "boilerplate_empty", "boilerplate_cover_page",
               "boilerplate_furniture",
               "checkpoint_skipped", "cache_hit", "sliced_text", "sanitised_text",
-              "schema_failure", "malformed_json", "empty_but_valid", "evidence_not_verbatim",
+              "schema_failure", "malformed_json", "empty_but_valid", "evidence_not_located",
               "chunk_id_fixed", "fiscal_year_fixed", "extra_field_stripped",
               "json_object_switch", "duplicate_record_skipped", "self_reference_resolved",
               "self_reference_dropped", "rate_limit_failed",
@@ -253,43 +255,220 @@ def slugify(name: str) -> str:
     return SLUG_STRIP.sub("_", str(name).strip().lower()).strip("_")
 
 
-# Typography a model tidies without changing a word: the chunker leaves "April 2 8 , 2022"
-# and a curly quote where the filing had a straight one, and a quote that tidies either
-# is still the same sentence. Nothing else is normalised: this stays a substring test.
-EVIDENCE_REPLACEMENTS = (("\u2019", "'"), ("\u2018", "'"), ("\u201c", '"'), ("\u201d", '"'),
-                         ("\u2013", "-"), ("\u2014", "-"), ("\u2026", "..."), ("\u00a0", " "))
+# THE EVIDENCE LOCATOR
+#
+# The model does not write the quote any more. It names the sentence it used by its first
+# few words, and the code copies that sentence out of the chunk itself. A stored quote is
+# then a slice of the chunk, so it cannot differ from the chunk in a single character, and
+# the whole class of failures where a correct answer died because the model tidied a curly
+# quote or dropped a registered sign is gone by construction.
+#
+# Finding the sentence still has to survive the difference between the chunk's characters
+# and the model's. A PDF-extracted chunk carries curly quotes, registered and trademark
+# signs, non-breaking spaces, several hyphen characters, and spaced-out digits
+# ("April 2 8 , 2022"). The fold below is used for finding only. Nothing it does can reach
+# the stored quote, because the quote is copied from the chunk once the sentence is found.
+TYPOGRAPHY_FOLD = {"\u2018": "'", "\u2019": "'", "\u201a": "'", "\u201b": "'",
+                   "\u2032": "'", "\u00b4": "'", "\u0060": "'",
+                   "\u201c": '"', "\u201d": '"', "\u201e": '"', "\u201f": '"',
+                   "\u2033": '"', "\u00ab": '"', "\u00bb": '"',
+                   "\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-",
+                   "\u2014": "-", "\u2015": "-", "\u2212": "-", "\u2043": "-",
+                   "\u00ad": "", "\u2026": "...",
+                   "\u00ae": "", "\u2122": "", "\u00a9": "",
+                   "\u200b": "", "\u200c": "", "\u200d": "", "\u2060": "",
+                   "\ufeff": "",
+                   "\ufb00": "ff", "\ufb01": "fi", "\ufb02": "fl", "\ufb03": "ffi",
+                   "\ufb04": "ffl"}
+# Every Unicode space that is not U+0020 folds to one plain space: a filing's table cells
+# and a model's copy of them disagree on which one they used, and the words are the same.
+SPACE_FOLD = ("\u00a0", "\u1680", "\u2000", "\u2001", "\u2002", "\u2003", "\u2004",
+              "\u2005", "\u2006", "\u2007", "\u2008", "\u2009", "\u200a", "\u202f",
+              "\u205f", "\u3000")
+for space_character in SPACE_FOLD:
+    TYPOGRAPHY_FOLD[space_character] = " "
+# A space before one of these, or between two digits, is what a PDF text layer produces
+# and what a model tidies away, so neither side is punished for the difference.
+SPACE_BEFORE_PUNCTUATION = ",.;:)%]}?!"
+# The shortest locator still worth trusting. Below this a phrase is a common one, and
+# finding it in the wrong sentence would attach the edge to evidence that does not state it.
+MIN_ANCHOR_WORDS = 4
+# A sentence longer than this is a table block or a run-on. The quote falls back to the line
+# the locator sits on, and then to a word boundary under the cap, so it always stays a slice
+# of the chunk.
+MAX_QUOTE_CHARS = 600
+SENTENCE_ENDS = ".?!"
 
 
-SPACE_BEFORE_PUNCTUATION = re.compile(r" (?=[,.;:)%])")
-SPACE_BETWEEN_DIGITS = re.compile(r"(?<=\d) (?=\d)")
+def match_form(text: Any) -> Tuple[str, List[int]]:
+    """Text as the locator compares it, with the chunk offset each folded character came from.
+
+    The offsets are what makes the copy exact: a position found in the folded string maps
+    straight back to the chunk, so the sentence is cut out of the original text rather than
+    reconstructed from the folded one. Case is folded here for the same reason typography
+    is: the locator only has to find the sentence, and the sentence is then copied as the
+    chunk writes it, so a model that lowercases a word still lands on the right sentence
+    without any chance of changing the quote.
+    """
+    original = str(text or "")
+    folded_chars: List[str] = []
+    folded_where: List[int] = []
+    in_space = False
+    for position, character in enumerate(original):
+        replacement = TYPOGRAPHY_FOLD.get(character)
+        if replacement is not None:
+            if replacement == "":
+                continue
+            for piece in replacement:
+                folded_chars.append(piece)
+                folded_where.append(position)
+            in_space = False
+            continue
+        if character.isspace():
+            if in_space:
+                continue
+            in_space = True
+            folded_chars.append(" ")
+            folded_where.append(position)
+            continue
+        in_space = False
+        folded_chars.append(character)
+        folded_where.append(position)
+    kept_chars: List[str] = []
+    kept_where: List[int] = []
+    for position, character in enumerate(folded_chars):
+        if character == " ":
+            before = kept_chars[-1] if kept_chars else ""
+            after = folded_chars[position + 1] if position + 1 < len(folded_chars) else ""
+            if after in SPACE_BEFORE_PUNCTUATION:
+                continue
+            if before.isdigit() and after.isdigit():
+                continue
+        kept_chars.append(character)
+        kept_where.append(folded_where[position])
+    folded = ""
+    for character in kept_chars:
+        lowered = character.lower()
+        folded = folded + (lowered if len(lowered) == 1 else character)
+    return folded, kept_where
 
 
 def evidence_form(text: Any) -> str:
-    """Text as the evidence check compares it: one space between words, ASCII quotes.
-
-    The two spacing rules are what a PDF-extracted chunk does to numbers and punctuation
-    - "April 2 8 , 2022" - and a model tidies that when it quotes, so both sides are put
-    in the same form before the substring test. The words themselves are untouched.
-    """
-    cleaned = str(text or "")
-    for source, target in EVIDENCE_REPLACEMENTS:
-        cleaned = cleaned.replace(source, target)
-    cleaned = squash_spaces(cleaned)
-    cleaned = SPACE_BEFORE_PUNCTUATION.sub("", cleaned)
-    cleaned = SPACE_BETWEEN_DIGITS.sub("", cleaned)
-    return cleaned
+    """Text as the locator compares it: folded typography, one space, lower case."""
+    return match_form(text)[0]
 
 
 def evidence_in_text(quote: str, text: str) -> bool:
-    """True when the quote appears in the chunk, after both sides are normalised.
+    """True when the quote appears in the chunk, after both sides are folded.
 
-    The comparison is still verbatim: the words, their order and their case must match.
-    What it no longer punishes is spacing and typography that the chunker or the model
-    changed, which is what a PDF-extracted "April 2 8 , 2022" produces on both sides.
+    The words, their order and their spelling must match; what is no longer punished is
+    typography and spacing that the chunker or the model changed, which is what a
+    PDF-extracted "April 2 8 , 2022" produces on both sides.
     """
-    if not quote.strip():
+    if not str(quote or "").strip():
         return False
     return evidence_form(quote) in evidence_form(text)
+
+
+def sentence_span(text: str, start: int, end: int) -> Tuple[int, int]:
+    """The whole sentence around text[start:end]: back to the last full stop, forward to the next.
+
+    A blank line counts as a boundary as well, because a table row and the row under it are
+    separate statements even when neither ends in a full stop.
+    """
+    begin = 0
+    index = start - 1
+    while index >= 0:
+        character = text[index]
+        if (character in SENTENCE_ENDS
+                and (index + 1 >= len(text) or text[index + 1].isspace())):
+            begin = index + 1
+            break
+        if character == "\n" and index - 1 >= 0 and text[index - 1] == "\n":
+            begin = index + 1
+            break
+        index = index - 1
+    finish = len(text)
+    # Start at the last character of the locator: a locator that ends on the sentence's own
+    # full stop has already found the end, and looking past it would swallow the sentence
+    # that follows.
+    index = max(end - 1, start)
+    while index < len(text):
+        character = text[index]
+        if (character in SENTENCE_ENDS
+                and (index + 1 >= len(text) or text[index + 1].isspace())):
+            finish = index + 1
+            break
+        if character == "\n" and index - 1 >= 0 and text[index - 1] == "\n":
+            finish = index
+            break
+        index = index + 1
+    return begin, finish
+
+
+def quoted_span(text: str, start: int, end: int) -> str:
+    """The sentence around text[start:end] as the chunk writes it, cut to a readable length.
+
+    Every branch of this returns a slice of the chunk, never a rebuilt string, which is the
+    property that makes the stored quote verbatim whatever the model did.
+
+    A sentence in this corpus never wraps inside a line: paragraphs are separated by a blank
+    line, so a newline inside the sentence span means the locator sits on a table row or a
+    heading, where the line is the statement. The line is used then, and the sentence
+    otherwise.
+    """
+    begin, finish = sentence_span(text, start, end)
+    quote = text[begin:finish].strip()
+    if "\n" in quote:
+        line_begin = text.rfind("\n", 0, start) + 1
+        line_end = text.find("\n", end)
+        if line_end < 0:
+            line_end = len(text)
+        line = text[line_begin:line_end].strip()
+        if line:
+            quote = line
+    if len(quote) <= MAX_QUOTE_CHARS:
+        return quote
+    cut = text[begin:begin + MAX_QUOTE_CHARS]
+    space = cut.rfind(" ")
+    if space > 0:
+        cut = cut[:space]
+    return cut.strip()
+
+
+def locate_evidence(anchor: Any, text: str) -> Dict[str, Any]:
+    """The sentence the locator names, copied out of the chunk, or why it was not found.
+
+    A locator is the first few words of the sentence. If the whole locator is not in the
+    chunk, shorter prefixes of it are tried, because a model that adds a word at the end of
+    a locator has still identified the right sentence, and the copy that follows is the
+    chunk's own text either way. A locator that matches nowhere is a real failure: the edge
+    it belongs to is dropped and the reason says the sentence was not found.
+    """
+    needle = evidence_form(anchor)
+    if not needle:
+        return {"found": False, "quote": "", "start": -1, "end": -1, "shortened": False,
+                "reason": "no evidence locator was given"}
+    haystack, where = match_form(text)
+    candidates = [needle]
+    words = needle.split(" ")
+    for size in (12, 10, 8, 6, MIN_ANCHOR_WORDS):
+        if MIN_ANCHOR_WORDS <= size < len(words):
+            candidates.append(" ".join(words[:size]))
+    position = -1
+    used = needle
+    for candidate in candidates:
+        position = haystack.find(candidate)
+        if position >= 0:
+            used = candidate
+            break
+    if position < 0:
+        return {"found": False, "quote": "", "start": -1, "end": -1, "shortened": False,
+                "reason": "the sentence was not found in the chunk"}
+    first = where[position]
+    last = where[position + len(used) - 1] + 1
+    return {"found": True, "quote": quoted_span(text, first, last), "start": first,
+            "end": last, "shortened": used != needle, "reason": ""}
 
 
 def is_self_reference(name: str) -> bool:
@@ -676,19 +855,32 @@ def check_entities(entities: Any, vocabulary: Dict[str, Any]) -> Dict[str, Any]:
 
 def check_relationships(relationships: Any, entities: List[Dict[str, Any]], chunk: dict,
                         vocabulary: Dict[str, Any]) -> Dict[str, Any]:
-    """Validate the relationship list, fixing the two fields the chunk already knows."""
+    """Validate the relationship list, dropping a bad edge and keeping the rest.
+
+    A relationship that breaks a rule is dropped on its own and counted under the reason,
+    so one wrong edge costs one edge instead of the whole chunk's work. The record-level
+    problems that remain are the ones that make the list unusable as a list. Every edge
+    that survives carries the sentence copied out of the chunk, never text the model wrote.
+    """
     problems: List[str] = []
     cleaned: List[Dict[str, Any]] = []
     fixes: List[str] = []
     stripped = 0
     evidence_rejected = 0
     catch_all_dropped = 0
+    dropped_by_reason: Dict[str, int] = {}
+    dropped: List[Dict[str, Any]] = []
+
+    def drop(position: int, reason: str) -> None:
+        """One edge out, one count up, and the reason kept with the position it had."""
+        dropped_by_reason[reason] = dropped_by_reason.get(reason, 0) + 1
+        dropped.append({"position": position, "reason": reason})
+
     if not isinstance(relationships, list):
         return {"relationships": [], "problems": ["relationships is not a list"],
                 "fixes": [], "stripped": 0, "evidence_rejected": 0, "proposed": 0,
-                "catch_all_dropped": 0}
-    if len(relationships) > MAX_RELATIONSHIPS:
-        problems.append("more than " + str(MAX_RELATIONSHIPS) + " relationships")
+                "catch_all_dropped": 0, "dropped_by_reason": {}, "dropped": [],
+                "over_cap": 0}
     allowed = relationship_types(vocabulary)
     known = []
     for entity in entities:
@@ -696,20 +888,21 @@ def check_relationships(relationships: Any, entities: List[Dict[str, Any]], chun
     chunk_id = str(chunk.get("chunk_id") or "")
     fiscal_year = fiscal_year_of(chunk)
     text = str(chunk.get("text") or "")
+    over_cap = 0
     for position, row in enumerate(relationships, start=1):
         if not isinstance(row, dict):
-            problems.append("relationship " + str(position) + " is not an object")
+            drop(position, "the relationship is not an object")
             continue
         source = str(row.get("source") or "").strip()
         target = str(row.get("target") or "").strip()
         if source not in known:
-            problems.append("relationship " + str(position) + " source is not an entity in this record")
+            drop(position, "source is not an entity in this record")
             continue
         if target not in known:
-            problems.append("relationship " + str(position) + " target is not an entity in this record")
+            drop(position, "target is not an entity in this record")
             continue
         if source == target:
-            problems.append("relationship " + str(position) + " points at itself")
+            drop(position, "points at itself")
             continue
         kind = str(row.get("type") or "").strip()
         if kind in CATCH_ALL_RELATIONSHIPS:
@@ -718,20 +911,26 @@ def check_relationships(relationships: Any, entities: List[Dict[str, Any]], chun
             catch_all_dropped = catch_all_dropped + 1
             continue
         if kind not in allowed:
-            problems.append("relationship " + str(position) + " type " + kind
-                            + " is not in the vocabulary")
+            drop(position, "type is not in the vocabulary")
             continue
-        evidence = str(row.get("evidence") or "").strip()
-        if not evidence:
-            problems.append("relationship " + str(position) + " has no evidence")
+        if len(cleaned) >= MAX_RELATIONSHIPS:
+            over_cap = over_cap + 1
+            drop(position, "over the relationship cap")
             continue
-        if not evidence_in_text(evidence, text):
+        anchor = row.get("evidence_start")
+        if anchor is None:
+            # An answer from an older prompt carries the quote itself. It is read as the
+            # locator, so it still lands on the sentence it names; the stored quote is the
+            # chunk's own sentence either way.
+            anchor = row.get("evidence")
+        located = locate_evidence(anchor, text)
+        if not located["found"]:
             evidence_rejected = evidence_rejected + 1
-            problems.append("relationship " + str(position) + " evidence is not in the chunk")
+            drop(position, located["reason"])
             continue
         for field in row:
-            if field not in ("source", "target", "type", "evidence", "fiscal_year",
-                             "source_chunk_id"):
+            if field not in ("source", "target", "type", "evidence", "evidence_start",
+                             "fiscal_year", "source_chunk_id"):
                 stripped = stripped + 1
         row_year = row.get("fiscal_year")
         if row_year != fiscal_year:
@@ -742,11 +941,13 @@ def check_relationships(relationships: Any, entities: List[Dict[str, Any]], chun
             row_chunk = chunk_id
             fixes.append("chunk_id_fixed")
         cleaned.append({"source": source, "target": target, "type": kind,
-                        "evidence": evidence, "fiscal_year": row_year,
+                        "evidence": located["quote"], "fiscal_year": row_year,
                         "source_chunk_id": row_chunk})
     return {"relationships": cleaned, "problems": problems, "fixes": fixes,
             "stripped": stripped, "evidence_rejected": evidence_rejected,
-            "proposed": len(relationships), "catch_all_dropped": catch_all_dropped}
+            "proposed": len(relationships), "catch_all_dropped": catch_all_dropped,
+            "dropped_by_reason": dropped_by_reason, "dropped": dropped,
+            "over_cap": over_cap}
 
 
 def judge_answer(raw_text: Any, chunk: dict, vocabulary: Dict[str, Any],
@@ -757,7 +958,8 @@ def judge_answer(raw_text: Any, chunk: dict, vocabulary: Dict[str, Any],
         return {"accepted": False, "empty": False, "problems": ["no usable response text"],
                 "reasons": ["no usable response text"], "fixes": [], "malformed": True,
                 "entities": [], "relationships": [], "evidence_rejected": 0,
-                "catch_all_dropped": 0,
+                "catch_all_dropped": 0, "relationships_dropped": 0,
+                "dropped_by_reason": {}, "all_edges_dropped": False,
                 "relationships_proposed": 0, "entity_only": False}
     model_entities = check_entities(assign_canonical_ids(payload.get("entities")), vocabulary)
     headed = drop_heading_only_entities(model_entities["entities"], chunk)
@@ -793,6 +995,14 @@ def judge_answer(raw_text: Any, chunk: dict, vocabulary: Dict[str, Any],
     self_reference["loops"] = self_reference["loops"] + loops
     proposed = relationships["proposed"]
     entity_only = bool(model_entities["entities"]) and proposed == 0
+    dropped_by_reason = dict(relationships.get("dropped_by_reason") or {})
+    relationships_dropped = 0
+    for reason in dropped_by_reason:
+        relationships_dropped = relationships_dropped + int(dropped_by_reason[reason])
+    # A record that loses every edge is still written, and this is what says so: the chunk
+    # named relationships, the checks removed all of them, and the entities are still worth
+    # keeping. Counted apart from a chunk that simply stated no relationship.
+    all_edges_dropped = bool(proposed) and not final_relationships and not problems
     return {"accepted": not problems, "empty": empty and not problems, "problems": problems,
             "reasons": reasons, "fixes": fixes, "malformed": False,
             "catch_all_dropped": relationships.get("catch_all_dropped", 0),
@@ -801,6 +1011,9 @@ def judge_answer(raw_text: Any, chunk: dict, vocabulary: Dict[str, Any],
             "self_reference": self_reference,
             "entities": final_entities, "relationships": final_relationships,
             "evidence_rejected": relationships["evidence_rejected"],
+            "relationships_dropped": relationships_dropped,
+            "dropped_by_reason": dropped_by_reason,
+            "all_edges_dropped": all_edges_dropped,
             "relationships_proposed": proposed, "entity_only": entity_only}
 
 
@@ -1026,6 +1239,8 @@ def new_run(spec: Dict[str, Any]) -> Dict[str, Any]:
                 "generation_seconds": 0.0, "probe_requests": 0, "examples": {},
                 "minute_limits": 0, "minute_streak": 0, "daily_limits": 0,
                 "throttle_skips": 0, "evidence_rejected": 0, "entity_only": 0,
+                "relationships_dropped": 0, "all_edges_dropped": 0,
+                "dropped_by_reason": {},
                 "catch_all_dropped": 0,
                 "heading_entities_dropped": 0, "heading_relationships_dropped": 0,
                 "cache_ignored": 0, "truncated_retried": 0, "truncated_failed": 0,

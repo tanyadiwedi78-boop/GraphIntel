@@ -69,8 +69,10 @@ def test_an_unknown_relationship_type_is_rejected_and_a_mentions_edge_is_dropped
                                               "fiscal_year": 2026, "source_chunk_id": "c1"}]})
 
     refused = answers.judge_answer(payload("PARTNERS_WITH"), chunk, VOCABULARY)
-    assert refused["accepted"] is False
-    assert any("is not in the vocabulary" in problem for problem in refused["problems"])
+    # v19: an edge with a type outside the vocabulary is dropped and counted, not fatal.
+    assert refused["accepted"] is True
+    assert refused["relationships"] == []
+    assert refused["dropped_by_reason"]["type is not in the vocabulary"] == 1
     # v17: a MENTIONS edge is dropped and counted, and the record keeps its entities and its
     # real edges. It is not rejected, because that would throw away the whole record.
     dropped = answers.judge_answer(payload("MENTIONS"), chunk, VOCABULARY)
@@ -106,7 +108,7 @@ def test_a_catch_all_edge_is_dropped_while_the_real_edges_beside_it_stay():
 
 def test_the_prompt_asks_for_a_specific_type_or_no_edge():
     system = prompts.system_prompt(VOCABULARY)
-    assert prompts.PROMPT_VERSION == "canonical-id-v18"
+    assert prompts.PROMPT_VERSION == "canonical-id-v19"
     assert "Every relationship must use a specific type from the list above" in system
     assert "emit no relationship for that sentence" in system
     assert ("A relationship is only emitted when its evidence sentence names both endpoints "

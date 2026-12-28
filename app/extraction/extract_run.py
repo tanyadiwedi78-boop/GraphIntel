@@ -213,6 +213,27 @@ def count_call_accepted(run: Dict[str, Any]) -> None:
     run["counters"]["server_streak"] = 0
 
 
+def count_dropped_edges(run: Dict[str, Any], judged: Dict[str, Any]) -> None:
+    """The edges this answer lost, by the reason each was dropped, and the records left bare.
+
+    A dropped edge is not a failed call and not a rejected record: the chunk was answered,
+    the entities are kept, and only the edges that broke a rule are gone. Counting them
+    here is what keeps that visible instead of silent.
+    """
+    counters = run["counters"]
+    counters["relationships_dropped"] = (counters["relationships_dropped"]
+                                         + int(judged.get("relationships_dropped") or 0))
+    for reason in (judged.get("dropped_by_reason") or {}):
+        count = int((judged.get("dropped_by_reason") or {})[reason])
+        counters["dropped_by_reason"][reason] = (counters["dropped_by_reason"].get(reason, 0)
+                                                 + count)
+    if judged.get("all_edges_dropped"):
+        counters["all_edges_dropped"] = counters["all_edges_dropped"] + 1
+    if int(judged.get("evidence_rejected") or 0):
+        run["edge"]["evidence_not_located"] = (run["edge"]["evidence_not_located"]
+                                               + int(judged.get("evidence_rejected") or 0))
+
+
 def server_breaker_message(run: Dict[str, Any]) -> str:
     """Why the run stopped when the provider answered 5xx to everything."""
     return ("the provider refused every call: " + str(MAX_SERVER_STREAK)
@@ -618,11 +639,16 @@ async def run_chunk(run: Dict[str, Any], client: Client, prepared: Dict[str, Any
                   "reasons": list(cached.get("reasons") or []),
                   "entities": list(cached.get("entities") or []),
                   "relationships": list(cached.get("relationships") or []),
-                  "evidence_rejected": 0, "heading_entities_dropped": 0,
+                  "evidence_rejected": int(cached.get("evidence_rejected") or 0),
+                  "heading_entities_dropped": 0,
                   "heading_relationships_dropped": 0,
+                  "relationships_dropped": int(cached.get("relationships_dropped") or 0),
+                  "dropped_by_reason": dict(cached.get("dropped_by_reason") or {}),
+                  "all_edges_dropped": bool(cached.get("all_edges_dropped")),
                   "entity_only": bool(cached.get("entities")) and not cached.get("relationships")}
         if judged.get("entity_only"):
             counters["entity_only"] = counters["entity_only"] + 1
+        count_dropped_edges(run, judged)
         if judged["accepted"]:
             counters["reused_accepted"] = counters["reused_accepted"] + 1
             counters["entities_total"] = counters["entities_total"] + len(judged["entities"])
@@ -697,6 +723,7 @@ async def run_chunk(run: Dict[str, Any], client: Client, prepared: Dict[str, Any
                           company=company_names.name_for(prepared["chunk"]))
     counters["evidence_rejected"] = (counters["evidence_rejected"]
                                      + int(judged.get("evidence_rejected") or 0))
+    count_dropped_edges(run, judged)
     counters["catch_all_dropped"] = (counters["catch_all_dropped"]
                                      + int(judged.get("catch_all_dropped") or 0))
     counters["heading_entities_dropped"] = (counters["heading_entities_dropped"]
@@ -735,7 +762,18 @@ async def run_chunk(run: Dict[str, Any], client: Client, prepared: Dict[str, Any
                                                          "empty": judged["empty"],
                                                          "reasons": [],
                                                          "entities": judged["entities"],
-                                                         "relationships": judged["relationships"]}))
+                                                         "relationships": judged["relationships"],
+                                                         "evidence_rejected":
+                                                             judged.get("evidence_rejected", 0),
+                                                         "relationships_dropped":
+                                                             judged.get("relationships_dropped",
+                                                                       0),
+                                                         "dropped_by_reason":
+                                                             judged.get("dropped_by_reason",
+                                                                       {}),
+                                                         "all_edges_dropped":
+                                                             judged.get("all_edges_dropped",
+                                                                       False)}))
         settings["accepted"].add(prepared["chunk_id"])
     else:
         counters["schema_errors"] = counters["schema_errors"] + 1
@@ -746,9 +784,6 @@ async def run_chunk(run: Dict[str, Any], client: Client, prepared: Dict[str, Any
         if dump and not settings.get("dumped"):
             settings["dumped"].append(prepared["chunk_id"])
             write_dump(dump, run, prepared, result, judged)
-        for problem in judged["problems"]:
-            if "evidence is not in the chunk" in problem:
-                run["edge"]["evidence_not_verbatim"] = run["edge"]["evidence_not_verbatim"] + 1
         for position, reason in enumerate(judged["reasons"]):
             count_reason(run, reason)
             remember_example(run, reason, judged["problems"][position])
@@ -838,6 +873,9 @@ def provider_row(run: Dict[str, Any]) -> Dict[str, Any]:
             "skipped_checkpoint": counters["skipped_checkpoint"],
             "minute_limits": counters["minute_limits"],
             "evidence_rejected": counters["evidence_rejected"],
+            "relationships_dropped": counters["relationships_dropped"],
+            "all_edges_dropped": counters["all_edges_dropped"],
+            "dropped_by_reason": dict(counters["dropped_by_reason"]),
             "catch_all_dropped": counters["catch_all_dropped"],
             "heading_entities_dropped": counters["heading_entities_dropped"],
             "heading_relationships_dropped": counters["heading_relationships_dropped"],

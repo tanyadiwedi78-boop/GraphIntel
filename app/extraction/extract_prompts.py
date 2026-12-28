@@ -21,7 +21,7 @@ VOCABULARY_PATH = Path(__file__).resolve().parent / "vocabulary.json"
 
 # Bumped whenever the prompt text changes. It is part of the cache key, so an
 # answer produced by an older prompt can never be read back as if it were current.
-PROMPT_VERSION = "canonical-id-v18"
+PROMPT_VERSION = "canonical-id-v19"
 
 MAX_ENTITIES = 12
 MAX_RELATIONSHIPS = 12
@@ -42,8 +42,16 @@ MAX_ATTEMPTS = 2
 MAX_BACKOFF_SECONDS = 30.0
 
 ENTITY_FIELDS = ("canonical_name", "aliases", "type", "description")
-RELATIONSHIP_FIELDS = ("source", "target", "type", "evidence", "fiscal_year",
+# The relationship carries a locator, not a quote. The model names the sentence it used by
+# its first few words, and step 02 copies that sentence out of the chunk, so the stored
+# evidence is a slice of the chunk and cannot differ from it in a single character.
+RELATIONSHIP_FIELDS = ("source", "target", "type", "evidence_start", "fiscal_year",
                        "source_chunk_id")
+EVIDENCE_START_DESCRIPTION = ("The first five to ten words of the sentence from the chunk "
+                              "that states this relationship, copied exactly as the chunk "
+                              "writes them. Do not paraphrase and do not write the whole "
+                              "sentence: the code copies the full sentence out of the chunk "
+                              "itself.")
 
 
 def load_vocabulary(path: Path = None) -> Dict[str, Any]:
@@ -177,7 +185,8 @@ def relationship_schema(vocabulary: Dict[str, Any]) -> Dict[str, Any]:
     return {"type": "object",
             "properties": {"source": {"type": "string"}, "target": {"type": "string"},
                            "type": {"type": "string", "enum": relationship_types(vocabulary)},
-                           "evidence": {"type": "string"},
+                           "evidence_start": {"type": "string",
+                                              "description": EVIDENCE_START_DESCRIPTION},
                            "fiscal_year": {"type": "integer"},
                            "source_chunk_id": {"type": "string"}},
             "required": list(RELATIONSHIP_FIELDS), "additionalProperties": False}

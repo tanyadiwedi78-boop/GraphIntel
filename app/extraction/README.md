@@ -125,6 +125,8 @@ Stage 12 prints one line per path saying how many chunks it searched. A chunk wi
 
 Metadata is filled from the chunk, never by the model. There is no confidence field. The per-call facts, provider, tokens, latency, cache key, go to `trace.jsonl`, joined by chunk id.
 
+The model does not write the `evidence` string. It sends `evidence_start`, the first few words of the sentence it used, and step 02 copies that sentence out of the chunk. So the stored quote is a slice of the chunk and cannot differ from it in a character; `evidence_start` is a locator, and it never reaches a record.
+
 ## Rules a reader must know
 
 - No PERSON type. The vocabulary has eight types, and a person named in a filing lands in the nearest one, usually ORGANIZATION. Deliberate, with a known cost.
@@ -132,15 +134,16 @@ Metadata is filled from the chunk, never by the model. There is no confidence fi
 - An entity whose name is only a heading is dropped, and the edges that used it are dropped with it.
 - The registrant's id is the slug of the ticker, always. `apple_inc` becomes `aapl`. The legal name stays the display name and goes in the aliases.
 - The registrant is found by the filing company's name from `configs/companies.json`, so a model writing "Apple Inc." or "AAPL" gives the same id.
-- The prompt version is in the cache key: `PROMPT_VERSION` is `canonical-id-v17`. A change to how an answer is judged needs a bump, or a cached chunk replays the old defect.
+- The prompt version is in the cache key: `PROMPT_VERSION` is `canonical-id-v19`. A change to how an answer is judged needs a bump, or a cached chunk replays the old defect.
 - v17 asks for a specific relationship type or no edge at all, and no longer offers `MENTIONS` as the fallback: "no other type fits" was a licence to label every sentence that named two things. An answer that carries one anyway loses that edge and keeps everything else: `extract_answers.py` drops it and counts it as `catch_all_dropped`, printed as "catch-all edges dropped" by 02 and 03.
 - v17 also stops asking for the first-person phrases as aliases ("The Company", "we", "our", "us", "the Registrant", "the issuer"), and the validator strips them if a model offers them anyway, so they never reach a record or a node. They still resolve to the registrant: `is_the_registrant` recognises a self-reference name, which is what that rule relies on.
 - v17 also asks a risk-factors chunk (the user message now carries a `section:` line) for the specific risks it names, one `RISK` entity per risk, and never invents one. `03_report.py` counts the records that named no `RISK` entity, and the Item 1A share apart, so a risk chunk that came back with only the registrant is visible instead of silent.
 - `04_resolve.py` never matches on a first-person phrase. `we`, `our`, `us`, `the company`, `the registrant` and `the issuer` are dropped from the aliases before anything is compared, a mention named that way blocks on nothing but its own ticker, and two companies' "The Company" mentions can therefore never be compared, whatever the vectors say.
 - The cache stores the judged record, not the raw answer.
-- An evidence quote must appear in its chunk character for character, after whitespace and quote marks are normalised.
-- One rejected relationship rejects the whole record.
-- A record with no relationships is valid. `entity_only` and `evidence_rejected` say whether the model proposed none or all of them were rejected.
+- v19 stops asking for the quote. The model names the sentence (`evidence_start`: its first five to ten words) and `extract_answers.py` copies the sentence out of the chunk, so the stored quote is verbatim by construction. Finding the sentence folds typography only (curly and straight quotes, registered and trademark signs, every Unicode space, the hyphen and dash variants, spaced digits, case); the copy is the chunk's own text, so the fold cannot change a word of what is stored.
+- A locator that matches nowhere is a real failure and says so: the edge is dropped with the reason "the sentence was not found in the chunk". A locator that matches only its first few words still finds the sentence, because the copy is the chunk's text either way.
+- One rejected relationship drops that relationship and keeps the record. The record is written with its entities and its remaining edges, and the drop is counted by reason: `relationships_dropped`, `dropped_by_reason`, `evidence_rejected` (the sentence could not be found) and `all_edges_dropped` (a record that lost every edge and was written anyway). 02 and 03 print them.
+- A record with no relationships is valid. `entity_only` and `all_edges_dropped` say whether the model proposed none or the checks removed all of them.
 - The extraction phase never writes to a database. 05 is the only stage that can, and only with `--write`.
 - A model call is retried three times on a rate limit, a server error or a transport failure, waiting the retry-after the provider names, capped at 30 seconds. A key, a payment wall, a quota wall or a bad request is not retried.
 - In the answers file, `path_unavailable` means a path never built, and `path_error` means a call failed. The reason is in the row's `error` field, and a failed row is asked again on the next pass.

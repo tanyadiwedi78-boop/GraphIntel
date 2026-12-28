@@ -185,8 +185,11 @@ def test_the_gemini_request_carries_no_key_gemini_rejects():
     assert set(entities["required"]) == {"canonical_name", "aliases", "type", "description"}
     assert "ORGANIZATION" in entities["properties"]["type"]["enum"]
     relationships = sent["properties"]["relationships"]["items"]
-    assert set(relationships["required"]) == {"source", "target", "type", "evidence",
+    assert set(relationships["required"]) == {"source", "target", "type", "evidence_start",
                                               "fiscal_year", "source_chunk_id"}
+    # The locator, not the quote: the code copies the sentence out of the chunk itself.
+    assert "evidence" not in relationships["properties"]
+    assert "evidence_start" in relationships["properties"]
     # The other providers are untouched: they still get the closed schema.
     other = client_step.Client("openrouter", "meta/muse-ember-1.1:free", 2000).body(
         "system", "chunk", schema)["response_format"]["json_schema"]["schema"]
@@ -209,8 +212,11 @@ def test_a_valid_reply_still_validates_and_an_invalid_one_is_still_rejected():
 
     not_in_chunk = json.loads(answer("c-1"))
     not_in_chunk["relationships"][0]["evidence"] = "A sentence that is nowhere in this chunk."
-    refused = answers.judge_answer(json.dumps(not_in_chunk), prepared[0]["chunk"], vocabulary)
-    assert refused["accepted"] is False
+    dropped = answers.judge_answer(json.dumps(not_in_chunk), prepared[0]["chunk"], vocabulary)
+    # The record survives with its entities; the edge whose sentence cannot be found is gone.
+    assert dropped["accepted"] is True
+    assert dropped["relationships"] == []
+    assert dropped["evidence_rejected"] == 1
 
 
 # ---------------------------------------------------------------- the sample

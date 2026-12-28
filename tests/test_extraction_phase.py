@@ -526,20 +526,26 @@ def test_a_type_outside_the_vocabulary_fails():
     assert any("vocabulary" in problem for problem in judged["problems"])
 
 
-def test_a_relationship_to_an_entity_that_is_not_in_the_record_fails():
+def test_a_relationship_to_an_entity_that_is_not_in_the_record_drops_that_edge():
+    # One bad edge costs one edge: the record keeps its entities and its real relationships.
     payload = json.loads(answer("chunk-1"))
     payload["relationships"][0]["target"] = "someone_else"
     judged = answers.judge_answer(json.dumps(payload), chunk("chunk-1"), VOCABULARY)
-    assert judged["accepted"] is False
-    assert any("target is not an entity" in problem for problem in judged["problems"])
+    assert judged["accepted"] is True
+    assert judged["relationships"] == []
+    assert judged["relationships_dropped"] == 1
+    assert judged["dropped_by_reason"]["target is not an entity in this record"] == 1
+    assert judged["all_edges_dropped"] is True
 
 
-def test_evidence_that_is_not_verbatim_fails():
+def test_an_evidence_locator_that_is_nowhere_in_the_chunk_drops_that_edge():
     payload = json.loads(answer("chunk-1"))
-    payload["relationships"][0]["evidence"] = "Acme Corp depends on Widget Labs."
+    payload["relationships"][0]["evidence"] = "Nothing here names these two companies."
     judged = answers.judge_answer(json.dumps(payload), chunk("chunk-1"), VOCABULARY)
-    assert judged["accepted"] is False
-    assert any("evidence is not in the chunk" in problem for problem in judged["problems"])
+    assert judged["accepted"] is True
+    assert judged["relationships"] == []
+    assert judged["evidence_rejected"] == 1
+    assert judged["dropped_by_reason"]["the sentence was not found in the chunk"] == 1
 
 
 def test_more_than_twelve_entities_fails():
@@ -2106,12 +2112,12 @@ def test_a_cache_entry_from_the_old_prompt_version_is_not_reused(tmp_path):
 def test_the_prompt_version_is_v17_and_in_the_cache_key(tmp_path):
     # v17 because the relationship rules changed what the model is asked for, and a stored
     # record written before it must not be read back as if it were current.
-    assert prompts.PROMPT_VERSION == "canonical-id-v18"
+    assert prompts.PROMPT_VERSION == "canonical-id-v19"
     assert run_step.PROMPT_VERSION == prompts.PROMPT_VERSION
     chunk_list = prepared_chunks(1)
     key = run_step.result_key(chunk_list[0], "gemini-model")
     expected = "extractionphase:result:" + result_cache.cache_key(
-        chunk_list[0]["text"], "canonical-id-v18", ["gemini-model"])
+        chunk_list[0]["text"], "canonical-id-v19", ["gemini-model"])
     assert key == expected
 
 
@@ -2208,7 +2214,7 @@ def test_the_pilot_yield_counts_the_probe_apart_from_the_extraction_calls():
     by_form = {"10-K": {"records": 2, "relationships": 3, "zero": 0},
                "8-K": {"records": 2, "relationships": 0, "zero": 2}}
     block = extract_step.pilot_yield_block(by_form, [provider_row()])
-    assert block["prompt_version"] == "canonical-id-v18"
+    assert block["prompt_version"] == "canonical-id-v19"
     assert block["records"] == 4
     assert block["relationships"] == 3
     assert block["per_record"] == 0.75
@@ -3399,11 +3405,14 @@ def test_a_quote_the_model_tidied_still_matches_its_chunk():
 
 
 def test_the_evidence_check_is_still_verbatim_in_substance():
+    # A different date and a different word are still not the chunk's sentence.
     assert answers.evidence_in_text("Apple filed the report on April 29, 2022 and depends "
                                     "on TSMC", BROKEN_SPACING) is False
     assert answers.evidence_in_text("Apple depends on Intel for supply", BROKEN_SPACING) is False
+    # Case is folded now, and only for finding the sentence: the quote that is stored is
+    # copied out of the chunk, so the fold cannot change a word of it.
     assert answers.evidence_in_text("apple filed the report on April 28, 2022",
-                                    BROKEN_SPACING) is False
+                                    BROKEN_SPACING) is True
 
 
 def test_a_tidied_quote_now_keeps_the_record_and_the_count_says_so(tmp_path):
@@ -3416,8 +3425,9 @@ def test_a_tidied_quote_now_keeps_the_record_and_the_count_says_so(tmp_path):
     assert len(judged["relationships"]) == 1
     wrong = answers.judge_answer(answer("c1", "Apple depends on Intel for supply."),
                                  record, VOCABULARY)
-    assert wrong["accepted"] is False
+    assert wrong["accepted"] is True
     assert wrong["evidence_rejected"] == 1
+    assert wrong["relationships"] == []
 
 
 def test_an_answer_with_entities_and_no_relationships_is_counted_apart(tmp_path):
@@ -3523,7 +3533,7 @@ def test_the_summary_prints_the_probe_and_the_two_zero_relationship_counts(capsy
     printed = capsys.readouterr().out
     assert "answers with entities but no relationships" in printed
     assert "3   (the model returned no relationship" in printed
-    assert "relationships rejected for evidence not in the chunk" in printed
+    assert "relationships dropped, the record kept" in printed
     assert "failed calls, with the body that came back" in printed
     assert "unusable_response" in printed
     assert "format probes, one decision per provider" in printed
@@ -3730,7 +3740,7 @@ def test_a_failed_probe_records_the_status_finish_reason_and_body(tmp_path, caps
 
 def test_the_prompt_asks_for_the_relationships_the_chunk_states():
     system = prompts.system_prompt(VOCABULARY)
-    assert prompts.PROMPT_VERSION == "canonical-id-v18"
+    assert prompts.PROMPT_VERSION == "canonical-id-v19"
     assert "extract the relationships the chunk actually states between them" in system
     assert "Return an empty relationships list only when the chunk states none" in system
     # It asks for what the text states, and never trades a reward for a longer list.
@@ -4289,3 +4299,58 @@ def test_a_missing_embedding_model_stops_the_run_before_the_loop():
     assert "vector_search cannot run: no model here" in problems[0]
     assert agent_step.index_problems({"c1": {}}, [{"canonical_id": "acme_corp"}],
                                      {"encoder": lambda texts: [], "reason": ""}) == []
+
+
+# ------------------------------------------------ a dropped edge, at run level
+
+def two_edge_answer(chunk_id: str, bad_locator: str) -> str:
+    """One good edge and one whose locator is nowhere in the chunk."""
+    return json.dumps({
+        "entities": [
+            {"canonical_id": "acme_corp", "canonical_name": "Acme Corp", "aliases": [],
+             "type": "ORGANIZATION", "description": "A company in the chunk."},
+            {"canonical_id": "widget_labs", "canonical_name": "Widget Labs", "aliases": [],
+             "type": "ORGANIZATION", "description": "A supplier."},
+            {"canonical_id": "msft", "canonical_name": "MSFT", "aliases": [],
+             "type": "ORGANIZATION", "description": "The registrant."}],
+        "relationships": [
+            {"source": "acme_corp", "target": "widget_labs", "type": "DEPENDS_ON",
+             "evidence_start": QUOTE, "fiscal_year": 2026, "source_chunk_id": chunk_id},
+            {"source": "acme_corp", "target": "widget_labs", "type": "OWNS",
+             "evidence_start": bad_locator, "fiscal_year": 2026,
+             "source_chunk_id": chunk_id}]})
+
+
+def test_a_run_writes_the_record_and_counts_the_one_edge_it_dropped(tmp_path):
+    FakeClient.reset({"gemini": [result(two_edge_answer("chunk-1",
+                                                        "A sentence that is not in this chunk"))]})
+    runs, trace = run_once(tmp_path, prepared_chunks(1), [spec(concurrency=1)])
+    run = runs[0]
+    assert run["counters"]["valid"] == 1
+    assert run["counters"]["relationships_total"] == 1
+    assert run["counters"]["relationships_dropped"] == 1
+    assert run["counters"]["all_edges_dropped"] == 0
+    assert run["counters"]["dropped_by_reason"]["the sentence was not found in the chunk"] == 1
+    assert run["edge"]["evidence_not_located"] == 1
+    records = [json.loads(line) for line
+               in (tmp_path / "chain-gemini.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert len(records) == 1
+    assert len(records[0]["relationships"]) == 1
+    assert records[0]["relationships"][0]["evidence"] == QUOTE
+
+
+def test_a_run_writes_a_record_that_lost_every_edge_and_counts_it(tmp_path):
+    payload = json.loads(two_edge_answer("chunk-1", "A sentence that is not in this chunk"))
+    payload["relationships"] = payload["relationships"][1:]
+    FakeClient.reset({"gemini": [result(json.dumps(payload))]})
+    runs, _ = run_once(tmp_path, prepared_chunks(1), [spec(concurrency=1)])
+    run = runs[0]
+    assert run["counters"]["valid"] == 1
+    assert run["counters"]["relationships_total"] == 0
+    assert run["counters"]["all_edges_dropped"] == 1
+    assert run["counters"]["schema_errors"] == 0
+    records = [json.loads(line) for line
+               in (tmp_path / "chain-gemini.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert len(records) == 1
+    assert records[0]["relationships"] == []
+    assert len(records[0]["entities"]) == 3

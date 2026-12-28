@@ -94,7 +94,8 @@ EDGE_OUTCOMES = {
     "schema_failure": "counted as a schema error with its reason; no record written",
     "malformed_json": "the answer was not JSON even after fence stripping; counted",
     "empty_but_valid": "a valid answer with no entity and no relationship; recorded as empty",
-    "evidence_not_verbatim": "a relationship quote was not in the chunk, so the answer failed",
+    "evidence_not_located": "a relationship's locator matched no sentence in the chunk, so "
+                            "that edge was dropped and the record kept",
     "chunk_id_fixed": "the answer named another chunk id, replaced with the true one",
     "fiscal_year_fixed": "the answer gave another fiscal year, replaced with the chunk's",
     "extra_field_stripped": "a field outside her structure was removed before writing",
@@ -444,6 +445,9 @@ def zero_relationship_rows(providers: List[Dict[str, Any]]) -> Dict[str, int]:
     heading_entities = 0
     heading_relationships = 0
     catch_all = 0
+    dropped = 0
+    all_dropped = 0
+    by_reason: Dict[str, int] = {}
     for provider in providers:
         entity_only = entity_only + int(provider.get("entity_only") or 0)
         evidence = evidence + int(provider.get("evidence_rejected") or 0)
@@ -452,6 +456,11 @@ def zero_relationship_rows(providers: List[Dict[str, Any]]) -> Dict[str, int]:
         heading_relationships = (heading_relationships
                                  + int(provider.get("heading_relationships_dropped") or 0))
         catch_all = catch_all + int(provider.get("catch_all_dropped") or 0)
+        dropped = dropped + int(provider.get("relationships_dropped") or 0)
+        all_dropped = all_dropped + int(provider.get("all_edges_dropped") or 0)
+        for reason in (provider.get("dropped_by_reason") or {}):
+            count = int((provider.get("dropped_by_reason") or {})[reason])
+            by_reason[reason] = by_reason.get(reason, 0) + count
     retried = 0
     failed = 0
     for provider in providers:
@@ -461,6 +470,9 @@ def zero_relationship_rows(providers: List[Dict[str, Any]]) -> Dict[str, int]:
             "heading_entities_dropped": heading_entities,
             "heading_relationships_dropped": heading_relationships,
             "catch_all_dropped": catch_all,
+            "relationships_dropped": dropped,
+            "all_edges_dropped": all_dropped,
+            "dropped_by_reason": by_reason,
             "truncated_retried": retried, "truncated_failed": failed}
 
 
@@ -863,8 +875,13 @@ def markdown_report(report: Dict[str, Any]) -> str:
         lines.append("| --- | --- |")
         lines.append("| answers with entities but no relationships | "
                      + str(zeroes["entity_only"]) + " |")
-        lines.append("| relationships rejected for evidence not in the chunk | "
-                     + str(zeroes["evidence_rejected"]) + " |")
+        lines.append("| relationships dropped, the record kept | "
+                     + str(zeroes.get("relationships_dropped", 0)) + " |")
+        for reason in sorted(zeroes.get("dropped_by_reason") or {}):
+            lines.append("| of those: " + reason + " | "
+                         + str((zeroes["dropped_by_reason"])[reason]) + " |")
+        lines.append("| records written with every relationship dropped | "
+                     + str(zeroes.get("all_edges_dropped", 0)) + " |")
         lines.append("| entities dropped because the name is only a heading | "
                      + str(zeroes["heading_entities_dropped"]) + " |")
         lines.append("| relationships dropped with those entities | "
@@ -1142,8 +1159,13 @@ def print_report(report: Dict[str, Any], show: int) -> None:
     zeroes = report.get("zero_relationship") or {}
     if zeroes:
         print("  " + "entities but no relationships".ljust(40) + str(zeroes["entity_only"]))
-        print("  " + "relationships rejected for evidence".ljust(40)
-              + str(zeroes["evidence_rejected"]))
+        print("  " + "relationships dropped, record kept".ljust(40)
+              + str(zeroes.get("relationships_dropped", 0)))
+        for reason in sorted(zeroes.get("dropped_by_reason") or {}):
+            print("    " + reason.ljust(38)
+                  + str((zeroes["dropped_by_reason"])[reason]))
+        print("  " + "records left with no relationship".ljust(40)
+              + str(zeroes.get("all_edges_dropped", 0)))
         print("  " + "entities dropped as a heading".ljust(40)
               + str(zeroes["heading_entities_dropped"]))
         print("  " + "relationships dropped with them".ljust(40)

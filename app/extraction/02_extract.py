@@ -762,10 +762,20 @@ def print_summary(state: Dict[str, Any]) -> None:
     print("  answers with entities but no relationships")
     print("    " + str(sum(int(row.get("entity_only") or 0) for row in state["providers"]))
           + "   (the model returned no relationship for a chunk that named entities)")
-    print("  relationships rejected for evidence not in the chunk")
-    print("    " + str(sum(int(row.get("evidence_rejected") or 0)
-                          for row in state["providers"]))
-          + "   (one rejected relationship rejects its whole record)")
+    print("  relationships dropped, the record kept")
+    dropped = sum(int(row.get("relationships_dropped") or 0) for row in state["providers"])
+    print("    " + str(dropped) + "   (one bad edge costs one edge, never the chunk)")
+    by_reason: Dict[str, int] = {}
+    for row in state["providers"]:
+        for reason in (row.get("dropped_by_reason") or {}):
+            by_reason[reason] = (by_reason.get(reason, 0)
+                                 + int((row.get("dropped_by_reason") or {})[reason]))
+    for reason in sorted(by_reason):
+        print("      " + reason.ljust(44) + str(by_reason[reason]))
+    print("  records written with every relationship dropped")
+    print("    " + str(sum(int(row.get("all_edges_dropped") or 0)
+                      for row in state["providers"]))
+          + "   (the entities are kept and the record is written)")
     print("  catch-all edges dropped")
     print("    " + str(sum(int(row.get("catch_all_dropped") or 0) for row in state["providers"]))
           + "   (a MENTIONS edge: the record keeps its entities and its real edges)")
