@@ -1162,7 +1162,7 @@ def print_report(report: Dict[str, Any], show: int) -> None:
         print("  " + "relationships dropped, record kept".ljust(40)
               + str(zeroes.get("relationships_dropped", 0)))
         for reason in sorted(zeroes.get("dropped_by_reason") or {}):
-            print("    " + reason.ljust(38)
+            print("    " + reason.ljust(42)
                   + str((zeroes["dropped_by_reason"])[reason]))
         print("  " + "records left with no relationship".ljust(40)
               + str(zeroes.get("all_edges_dropped", 0)))
