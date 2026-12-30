@@ -65,7 +65,7 @@ pinned: false
 
 # GraphIntel
 
-Ask a question over Apple, Microsoft and NVIDIA 10-K filings. Every answer shows which
+Ask a question over {companies} {forms} filings. Every answer shows which
 path answered it (passages, graph or both) and the chunks behind it.
 
 Built from the GraphIntel repository by `serve/build_space.py`. The bundle this page
@@ -75,6 +75,11 @@ a graph of {nodes} nodes and {edges} edges.
 Secrets: set `GEMINI_API_KEY` (and optionally `OPENROUTER_API_KEY`, `GROQ_API_KEY`) in
 this Space's settings. With no key the page still answers, quoting the filing sentence it
 found and saying it was quoted rather than written.
+
+When the answering model is unavailable - the provider returns 503, the key is missing or
+a rate limit is hit - the page quotes the nearest passage with its chunk id and says on the
+page that it quoted rather than answered. A quoted sentence cannot be wrong about a fact
+it does not state.
 """
 
 
@@ -101,6 +106,16 @@ def chain_document() -> Dict[str, Any]:
         providers.append({"provider": provider, "model": model,
                           "max_output_tokens": spec.get("max_output_tokens")})
     return {"source": "configs/backend.yaml", "providers": providers}
+
+
+def companies_phrase(document: Dict[str, Any]) -> str:
+    """The companies the bundle holds, as a sentence reads them: A, B and C."""
+    names = [str(name) for name in (document.get("companies") or []) if str(name).strip()]
+    if not names:
+        return "public company"
+    if len(names) == 1:
+        return names[0]
+    return ", ".join(names[:-1]) + " and " + names[-1]
 
 
 def build_folder(bundle_path: Path, out: Path) -> Dict[str, Any]:
@@ -131,7 +146,9 @@ def build_folder(bundle_path: Path, out: Path) -> Dict[str, Any]:
         SPACE_README.format(built_at=str(document.get("built_at") or "")[:16].replace("T", " "),
                             chunks=counts.get("chunks", 0),
                             vectors=counts.get("chunks_with_vector", 0),
-                            nodes=counts.get("nodes", 0), edges=counts.get("edges", 0)),
+                            nodes=counts.get("nodes", 0), edges=counts.get("edges", 0),
+                            companies=companies_phrase(document),
+                            forms="/".join(document.get("forms") or []) or "10-K"),
         encoding="utf-8")
     (out / ".gitignore").write_text("__pycache__/\n*.pyc\n", encoding="utf-8")
     size = sum(path.stat().st_size for path in out.rglob("*") if path.is_file())
