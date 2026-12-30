@@ -6,3 +6,7 @@ __pycache__/
 data/
 
 reports/*/
+
+# the live link: the built bundle and the Space folder it produces
+serve/artifacts/
+dist/
