@@ -299,7 +299,10 @@ def collect(bundle: Bundle, decision: Dict[str, Any], question: str,
     search = "none"
     if path in (router.VECTOR, router.BOTH):
         if embed is not None and bundle.vectors:
-            passages = bundle.vector_search(embed(question), top_k, only=only)
+            # `embed` is the question's vector as app.py passes it; a callable is still
+            # accepted so a caller can hand over the embedding function itself.
+            question_vector = embed(question) if callable(embed) else embed
+            passages = bundle.vector_search(question_vector, top_k, only=only)
             search = "embeddings"
         else:
             passages = bundle.lexical_search(question, top_k, only=only,
