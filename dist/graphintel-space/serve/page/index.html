@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GraphIntel - ask the filings</title>
+<style>
+  :root {
+    --ink: #16181d;
+    --muted: #5d6472;
+    --line: #e2e5ea;
+    --paper: #fbfbfc;
+    --card: #ffffff;
+    --vector: #1f5fa8;
+    --graph: #6b3fa0;
+    --both: #1c7a52;
+    --warn: #8a4b00;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 32px 20px 64px;
+    background: var(--paper);
+    color: var(--ink);
+    font: 16px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  main { max-width: 760px; margin: 0 auto; }
+  h1 { font-size: 26px; line-height: 1.25; margin: 0 0 6px; letter-spacing: -0.01em; }
+  .sub { color: var(--muted); margin: 0 0 26px; font-size: 15px; }
+  form { display: flex; gap: 10px; }
+  input[type=text] {
+    flex: 1; padding: 13px 14px; font-size: 16px; color: var(--ink);
+    border: 1px solid var(--line); border-radius: 10px; background: var(--card);
+  }
+  input[type=text]:focus { outline: 2px solid #c9d6e8; border-color: #b8c6db; }
+  button {
+    padding: 13px 20px; font-size: 15px; font-weight: 600; color: #fff;
+    background: var(--ink); border: 0; border-radius: 10px; cursor: pointer;
+  }
+  button:disabled { opacity: 0.5; cursor: default; }
+  .examples { margin: 14px 0 0; font-size: 14px; color: var(--muted); }
+  .examples button {
+    background: none; color: var(--muted); font-weight: 400; font-size: 14px;
+    padding: 2px 0; border: 0; text-align: left; cursor: pointer; text-decoration: underline;
+  }
+  .examples div { margin-top: 4px; }
+  .card {
+    margin-top: 26px; background: var(--card); border: 1px solid var(--line);
+    border-radius: 14px; padding: 22px 22px 18px;
+  }
+  .head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
+  .badge {
+    font-size: 12px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase;
+    color: #fff; padding: 4px 9px; border-radius: 999px;
+  }
+  .badge.vector { background: var(--vector); }
+  .badge.graph { background: var(--graph); }
+  .badge.both { background: var(--both); }
+  .meta { font-size: 13px; color: var(--muted); }
+  .answer { font-size: 17px; margin: 0 0 14px; }
+  .note {
+    font-size: 14px; color: var(--muted); border-left: 3px solid var(--line);
+    padding: 2px 0 2px 12px; margin: 0 0 16px;
+  }
+  .note.warn { color: var(--warn); border-color: #f0d3ae; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.07em;
+       color: var(--muted); margin: 20px 0 8px; font-weight: 600; }
+  details {
+    border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; margin-bottom: 8px;
+    background: #fdfdfe;
+  }
+  details summary { cursor: pointer; font-size: 14px; }
+  details summary::marker { color: var(--muted); }
+  .chunk { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+           font-size: 12.5px; color: var(--muted); }
+  .filing { font-size: 13px; color: var(--muted); margin-top: 2px; }
+  .opening { font-size: 14px; margin: 8px 0 0; color: #2a2d34; }
+  .detail { font-size: 13px; margin: 8px 0 0; color: var(--muted); }
+  footer { margin-top: 30px; font-size: 13px; color: var(--muted); }
+  .error { color: #a3241c; }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<main>
+  <h1 id="title">Ask the filings</h1>
+  <p class="sub" id="sub">Every answer names the path that answered it and the chunks it
+    came from.</p>
+
+  <form id="ask">
+    <input id="question" type="text" autocomplete="off" maxlength="400"
+           placeholder="Which companies does NVIDIA name as competitors?">
+    <button id="go" type="submit">Ask</button>
+  </form>
+
+  <div class="examples" id="examples">
+    <div><button type="button">Which companies does NVIDIA name as competitors?</button></div>
+    <div><button type="button">What does Apple say about supply chain risk?</button></div>
+    <div><button type="button">Which companies do Apple and Microsoft both name as customers?</button></div>
+  </div>
+
+  <section id="result" class="card hidden"></section>
+
+  <footer id="footer">Loading what this build holds...</footer>
+</main>
+
+<script>
+const result = document.getElementById("result");
+const footer = document.getElementById("footer");
+const go = document.getElementById("go");
+const input = document.getElementById("question");
+
+function escapeText(value) {
+  const node = document.createElement("span");
+  node.textContent = value == null ? "" : String(value);
+  return node.innerHTML;
+}
+
+function showError(message) {
+  result.classList.remove("hidden");
+  result.innerHTML = '<div class="head"><span class="badge vector">error</span></div>'
+    + '<p class="answer error">' + escapeText(message) + "</p>";
+}
+
+const STATUS_LABELS = {
+  refused: "Refused:",
+  nothing_found: "No answer in this evidence."
+};
+
+function citationRow(row, open) {
+  const filing = [row.company, row.form, row.period, row.section ? "Item " + row.section : ""]
+    .filter(Boolean).join(" &middot; ");
+  const detail = row.source === "graph" && row.detail
+    ? '<p class="detail">' + escapeText(row.detail) + "</p>" : "";
+  return "<details" + (open ? " open" : "") + ">"
+    + "<summary>" + escapeText(row.source === "graph" ? "Graph edge" : "Passage")
+    + ' &middot; <span class="chunk">' + escapeText(row.chunk_id) + "</span></summary>"
+    + '<div class="filing">' + filing + "</div>"
+    + detail
+    + '<p class="opening">' + escapeText(row.opening) + "&hellip;</p>"
+    + "</details>";
+}
+
+function render(body) {
+  const counts = body.counts || {};
+  const searched = body.search === "embeddings"
+    ? "compared " + counts.chunks_searched + " embedded chunks"
+    : (body.search === "words"
+      ? "matched words in " + counts.chunks_searched + " chunks (no embedding this run)"
+      : "");
+  const walked = counts.edges
+    ? "walked " + counts.edges + " edge" + (counts.edges === 1 ? "" : "s")
+      + " from " + counts.entities + " entit" + (counts.entities === 1 ? "y" : "ies")
+    : "";
+  const label = STATUS_LABELS[body.status];
+  const status = body.status === "accepted" ? ""
+    : '<p class="note ' + (label ? "warn" : "") + '">'
+      + (label ? "<strong>" + escapeText(label) + "</strong> " : "")
+      + escapeText(body.reason) + "</p>";
+  const rows = (body.citations || []).map(function (row, index) {
+    return citationRow(row, index === 0);
+  }).join("");
+  const citedLabel = body.citations_cited ? "Citations behind this answer"
+    : "What was retrieved (the answer cited nothing)";
+  result.classList.remove("hidden");
+  result.innerHTML =
+    '<div class="head">'
+      + '<span class="badge ' + escapeText(body.path) + '">' + escapeText(body.path) + " path</span>"
+      + '<span class="meta">' + escapeText(body.route_reason) + "</span>"
+    + "</div>"
+    + '<p class="answer">' + escapeText(body.answer || "No answer.") + "</p>"
+    + status
+    + '<p class="meta">' + escapeText([searched, walked].filter(Boolean).join(", "))
+      + " &middot; " + escapeText(body.latency_ms + " ms")
+      + (body.model ? " &middot; " + escapeText(body.model) : " &middot; no model call")
+      + "</p>"
+    + (rows ? "<h2>" + citedLabel + "</h2>" + rows : "");
+}
+
+async function askQuestion(question) {
+  if (!question || question.trim().length < 3) { showError("Type a question first."); return; }
+  go.disabled = true;
+  result.classList.remove("hidden");
+  result.innerHTML = '<p class="meta">Retrieving and answering...</p>';
+  try {
+    const response = await fetch("/ask", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ question: question })
+    });
+    const body = await response.json();
+    if (!response.ok) { showError(body.detail || "The server refused the question."); return; }
+    render(body);
+  } catch (error) {
+    showError("Could not reach the server: " + error.message);
+  } finally {
+    go.disabled = false;
+  }
+}
+
+document.getElementById("ask").addEventListener("submit", function (event) {
+  event.preventDefault();
+  askQuestion(input.value);
+});
+
+document.querySelectorAll("#examples button").forEach(function (button) {
+  button.addEventListener("click", function () {
+    input.value = button.textContent;
+    askQuestion(button.textContent);
+  });
+});
+
+fetch("/healthz").then(function (response) { return response.json(); }).then(function (body) {
+  if (!body.ok) {
+    footer.innerHTML = '<span class="error">' + escapeText(body.problem || "No bundle loaded.") + "</span>";
+    return;
+  }
+  const bundle = body.bundle;
+  // What the page says it holds is read from the bundle, never typed here: the corpus
+  // grows and the copy has to grow with it.
+  const companies = bundle.companies || [];
+  const forms = bundle.forms || [];
+  if (companies.length) {
+    const list = companies.length > 1
+      ? companies.slice(0, -1).join(", ") + " and " + companies[companies.length - 1]
+      : companies[0];
+    document.getElementById("title").textContent =
+      "Ask " + companies.length + " companies' filings";
+    document.getElementById("sub").textContent =
+      list + " " + (forms.length ? forms.join("/") + " filings" : "filings")
+      + ". Every answer names the path that answered it and the chunks it came from.";
+  }
+  footer.textContent = bundle.chunks + " chunks, " + bundle.chunks_with_vector
+    + " with vectors, " + bundle.nodes + " nodes, " + bundle.edges + " edges. "
+    + (bundle.companies.length ? bundle.companies.join(", ") + ". " : "")
+    + "Built " + bundle.built_at.slice(0, 16).replace("T", " ") + " UTC.";
+}).catch(function () {
+  footer.textContent = "";
+});
+
+// A link that carries the question, so an answer can be shared or bookmarked.
+const asked = new URLSearchParams(location.search).get("q");
+if (asked) {
+  input.value = asked;
+  askQuestion(asked);
+}
+</script>
+</body>
+</html>

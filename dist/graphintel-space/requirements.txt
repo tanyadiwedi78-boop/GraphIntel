@@ -1,0 +1,4 @@
+# The page needs a web framework and nothing else: no sentence-transformers,
+# no numpy, no Neo4j driver. The vectors are already in the bundle.
+fastapi>=0.110
+uvicorn>=0.29
