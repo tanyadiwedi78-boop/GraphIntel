@@ -518,6 +518,40 @@ def test_a_canonical_id_from_the_model_is_replaced_by_the_slug_of_its_name():
     assert judged["entities"][0]["canonical_id"] == "acme_corp"
 
 
+def test_two_names_that_slug_to_one_id_merge_instead_of_failing():
+    # 31 Dec: a repeated canonical_id is a spelling variant, not a broken record. The
+    # second name becomes an alias of the first entity, the first one keeps its type and
+    # position, and the record is accepted with the merge counted.
+    payload = json.loads(answer("chunk-1"))
+    payload["entities"].append({"canonical_name": "ACME Corp", "aliases": ["ACME"],
+                                "type": "ORGANIZATION", "description": "The same company."})
+    judged = answers.judge_answer(json.dumps(payload), chunk("chunk-1"), VOCABULARY)
+    assert judged["accepted"] is True
+    ids = [entity["canonical_id"] for entity in judged["entities"]]
+    assert ids.count("acme_corp") == 1
+    merged = [entity for entity in judged["entities"]
+              if entity["canonical_id"] == "acme_corp"][0]
+    assert merged["canonical_name"] == "Acme Corp"
+    assert merged["type"] == "ORGANIZATION"
+    assert "ACME Corp" in merged["aliases"]
+    assert "ACME" in merged["aliases"]
+    assert judged["merged_duplicate_ids"] == 1
+    assert judged["duplicate_type_conflicts"] == 0
+
+
+def test_a_duplicate_id_with_a_different_type_merges_and_counts_the_conflict():
+    payload = json.loads(answer("chunk-1"))
+    payload["entities"].append({"canonical_name": "ACME Corp", "aliases": [],
+                                "type": "PRODUCT", "description": "A product, mistyped."})
+    judged = answers.judge_answer(json.dumps(payload), chunk("chunk-1"), VOCABULARY)
+    assert judged["accepted"] is True
+    merged = [entity for entity in judged["entities"]
+              if entity["canonical_id"] == "acme_corp"][0]
+    assert merged["type"] == "ORGANIZATION"
+    assert judged["merged_duplicate_ids"] == 1
+    assert judged["duplicate_type_conflicts"] == 1
+
+
 def test_a_type_outside_the_vocabulary_fails():
     payload = json.loads(answer("chunk-1"))
     payload["entities"][0]["type"] = "COMPANY"
