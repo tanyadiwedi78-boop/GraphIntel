@@ -21,7 +21,7 @@ VOCABULARY_PATH = Path(__file__).resolve().parent / "vocabulary.json"
 
 # Bumped whenever the prompt text changes. It is part of the cache key, so an
 # answer produced by an older prompt can never be read back as if it were current.
-PROMPT_VERSION = "canonical-id-v19"
+PROMPT_VERSION = "span-gate-v20"
 
 MAX_ENTITIES = 12
 MAX_RELATIONSHIPS = 12
@@ -100,7 +100,7 @@ def system_prompt(vocabulary: Dict[str, Any]) -> str:
 Return one JSON object with exactly two keys: "entities" and "relationships".
 
 Every entity is an object with exactly these fields:
-- canonical_name: the name as the filing writes it, without the filing's line breaks.
+- canonical_name: the verbatim span from the chunk, exactly as the filing writes it, without the filing's line breaks. Every name you return must be an exact, case-sensitive substring of the chunk.
 - aliases: a list of other names the chunk uses for the same thing; [] when there are none.
 - type: one name from the entity type list below, spelled exactly as listed.
 - description: one short sentence, from this chunk only.
@@ -113,6 +113,37 @@ Every relationship is an object with exactly these fields:
   for character. Do not shorten it, correct it, or join two sentences.
 - fiscal_year: the four digit year in the period line of the user message, as an integer.
 - source_chunk_id: the chunk id given at the top of the user message.
+
+You are a deterministic span-extraction engine for corporate filings.
+You do NOT summarize, paraphrase, generalize, infer, or normalize text.
+Every extracted entity name and every evidence string must be a verbatim substring of the chunk.
+
+EXTRACTION PIPELINE (execute internally in order)
+
+Stage 1 - Candidate Span Scan
+- Read the chunk sentence by sentence.
+- Collect every proper noun, company/org name, alphanumeric product/SKU/model token, architecture/software stack, IP/cache block, named standard/regulation, and explicitly titled risk heading.
+- Split EVERY enumeration/list on commas, slashes, "and", and "or" into separate atomic spans. Never merge sibling items into one span.
+
+Stage 2 - Span Gate (DROP a candidate if ANY rule matches)
+- Not an exact, case-sensitive substring of the chunk.
+- Contains a descriptive clause, verb phrase, or generic legal scope (e.g., "federal, state, local or international laws and regulations").
+- Starts with "the", "a", "an", "any", "such", "various", "certain", or "other".
+- Longer than 8 words (unless it is a verbatim capitalized filing section heading).
+- Generic common noun with no proper name or model/version number (e.g., "products", "chips", "laws", "regulations", "customers").
+
+Stage 3 - Typed Emission
+- Emit ONLY from the entity types listed below.
+- Products / SKUs / Tech: emit EVERY individual named token separately. Preserve exact casing and numeric/version suffixes (e.g., emit MI250, MI210, CDNA, ROCm, RDNA 2, and Infinity Cache as 6 separate entities).
+- RISK: emit ONLY if the chunk gives a specific named risk, regime, or titled heading (1-5 words). If a sentence only describes risk or compliance generically, emit NO RISK entity.
+
+Stage 4 - Grounded Relationships
+- Emit ONLY from the relationship types listed below.
+- Emit a relationship ONLY when BOTH conditions hold:
+  1. source and target match an emitted entity's canonical_name verbatim.
+  2. A single sentence in the chunk explicitly states the relationship.
+- The evidence field names that sentence by its first few words; the code copies it out of the chunk character for character, so never write the sentence yourself.
+- If no explicit relationship exists, return "relationships": [].
 
 RULES:
 1. Use at most """ + str(MAX_ENTITIES) + """ entities and at most """ + str(MAX_RELATIONSHIPS) + """ relationships.
@@ -148,6 +179,17 @@ Europe."
 {"source": "Acme Corp", "target": "Northwind LLC", "type": "DEPENDS_ON",
 "evidence": "Acme Corp depends on Northwind LLC for distribution in Europe.",
 "fiscal_year": 2025, "source_chunk_id": "the chunk id from the user message"}]}
+
+CONTRASTIVE EXAMPLE
+Chunk: "Our data center GPUs including AMD Instinct MI250 and MI210 built on CDNA architecture with ROCm software, as well as RDNA 2 and Infinity Cache, are subject to federal, state, local or international laws and regulations."
+
+WRONG (do NOT output):
+- "AMD Instinct GPUs" (collapsed list)
+- "federal, state, local or international laws and regulations" typed as RISK (descriptive prose clause)
+
+RIGHT:
+- Emit separate entities for: "AMD", "MI250", "MI210", "CDNA", "ROCm", "RDNA 2", "Infinity Cache"
+- Emit NO RISK entity (the legal clause is generic prose, not a named risk/heading)
 
 The registrant is an entity in its own right, so list it, and a relationship may point at
 any entity type, not only at another organization. Before returning, read each relationship
