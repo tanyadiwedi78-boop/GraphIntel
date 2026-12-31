@@ -598,6 +598,15 @@ async def write_empty(run: Dict[str, Any], prepared: Dict[str, Any], run_id: str
                                                    judged, None, None, reason))
 
 
+def count_merged_duplicates(run: Dict[str, Any], judged: Dict[str, Any]) -> None:
+    """One count per merged duplicate id, and per merge that joined two different types."""
+    counters = run["counters"]
+    counters["merged_duplicate_ids"] = (counters["merged_duplicate_ids"]
+                                        + int(judged.get("merged_duplicate_ids") or 0))
+    counters["duplicate_type_conflicts"] = (counters["duplicate_type_conflicts"]
+                                            + int(judged.get("duplicate_type_conflicts") or 0))
+
+
 def result_key(prepared: Dict[str, Any], model: str, schema_version: str = "") -> str:
     """The cache key: chunk text, prompt version, model id and schema, under a known prefix."""
     return "extractionphase:result:" + result_cache.cache_key(
@@ -645,9 +654,12 @@ async def run_chunk(run: Dict[str, Any], client: Client, prepared: Dict[str, Any
                   "relationships_dropped": int(cached.get("relationships_dropped") or 0),
                   "dropped_by_reason": dict(cached.get("dropped_by_reason") or {}),
                   "all_edges_dropped": bool(cached.get("all_edges_dropped")),
-                  "entity_only": bool(cached.get("entities")) and not cached.get("relationships")}
+                  "entity_only": bool(cached.get("entities")) and not cached.get("relationships"),
+                  "merged_duplicate_ids": int(cached.get("merged_duplicate_ids") or 0),
+                  "duplicate_type_conflicts": int(cached.get("duplicate_type_conflicts") or 0)}
         if judged.get("entity_only"):
             counters["entity_only"] = counters["entity_only"] + 1
+        count_merged_duplicates(run, judged)
         count_dropped_edges(run, judged)
         if judged["accepted"]:
             counters["reused_accepted"] = counters["reused_accepted"] + 1
@@ -733,6 +745,7 @@ async def run_chunk(run: Dict[str, Any], client: Client, prepared: Dict[str, Any
         + int(judged.get("heading_relationships_dropped") or 0))
     if judged.get("entity_only"):
         counters["entity_only"] = counters["entity_only"] + 1
+    count_merged_duplicates(run, judged)
     if judged["malformed"]:
         run["edge"]["malformed_json"] = run["edge"]["malformed_json"] + 1
     else:
@@ -773,7 +786,13 @@ async def run_chunk(run: Dict[str, Any], client: Client, prepared: Dict[str, Any
                                                                        {}),
                                                          "all_edges_dropped":
                                                              judged.get("all_edges_dropped",
-                                                                       False)}))
+                                                                       False),
+                                                         "merged_duplicate_ids":
+                                                             judged.get("merged_duplicate_ids",
+                                                                       0),
+                                                         "duplicate_type_conflicts":
+                                                             judged.get("duplicate_type_conflicts",
+                                                                        0)}))
         settings["accepted"].add(prepared["chunk_id"])
     else:
         counters["schema_errors"] = counters["schema_errors"] + 1
@@ -879,6 +898,8 @@ def provider_row(run: Dict[str, Any]) -> Dict[str, Any]:
             "catch_all_dropped": counters["catch_all_dropped"],
             "heading_entities_dropped": counters["heading_entities_dropped"],
             "heading_relationships_dropped": counters["heading_relationships_dropped"],
+            "merged_duplicate_ids": counters["merged_duplicate_ids"],
+            "duplicate_type_conflicts": counters["duplicate_type_conflicts"],
             "entity_only": counters["entity_only"],
             "failed_examples": dict(counters["failed_examples"]),
             "daily_limits": counters["daily_limits"],

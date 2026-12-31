@@ -805,15 +805,24 @@ def check_registrant(entities: List[Dict[str, Any]], chunk: dict,
 
 
 def check_entities(entities: Any, vocabulary: Dict[str, Any]) -> Dict[str, Any]:
-    """Validate the entity list, returning the cleaned list and every problem found."""
+    """Validate the entity list, returning the cleaned list and every problem found.
+
+    A repeated canonical_id is not a broken record: two names that slug to one id are a
+    spelling variant of one entity, so the second is merged into the first and counted,
+    rather than costing the chunk every entity and every relationship it holds.
+    """
     problems: List[str] = []
     cleaned: List[Dict[str, Any]] = []
     if not isinstance(entities, list):
-        return {"entities": [], "problems": ["entities is not a list"], "stripped": 0}
+        return {"entities": [], "problems": ["entities is not a list"], "stripped": 0,
+                "merged_duplicates": 0, "type_conflicts": 0}
     if len(entities) > MAX_ENTITIES:
         problems.append("more than " + str(MAX_ENTITIES) + " entities")
     allowed = entity_types(vocabulary)
     seen: List[str] = []
+    by_id: Dict[str, Dict[str, Any]] = {}
+    merged_duplicates = 0
+    type_conflicts = 0
     stripped = 0
     for position, entity in enumerate(entities, start=1):
         if not isinstance(entity, dict):
@@ -828,7 +837,19 @@ def check_entities(entities: Any, vocabulary: Dict[str, Any]) -> Dict[str, Any]:
             problems.append("entity " + str(position) + " canonical_id is not the slug of its name")
             continue
         if canonical_id in seen:
-            problems.append("entity " + str(position) + " repeats canonical_id " + canonical_id)
+            # The same id twice is one entity under two spellings. Keep the first one's
+            # type, description and position, fold the second name and its aliases into
+            # its aliases, and count the merge so it is never silent.
+            first = by_id[canonical_id]
+            if str(first.get("type") or "") != str(entity.get("type") or "").strip():
+                type_conflicts = type_conflicts + 1
+            merged_duplicates = merged_duplicates + 1
+            if str(name) != str(first.get("canonical_name") or ""):
+                add_alias(first["aliases"], name)
+            duplicates_aliases = entity.get("aliases")
+            if isinstance(duplicates_aliases, list):
+                for alias in duplicates_aliases:
+                    add_alias(first["aliases"], str(alias))
             continue
         kind = str(entity.get("type") or "").strip()
         if kind not in allowed:
@@ -847,10 +868,13 @@ def check_entities(entities: Any, vocabulary: Dict[str, Any]) -> Dict[str, Any]:
             if field not in ("canonical_id", "canonical_name", "aliases", "type", "description"):
                 stripped = stripped + 1
         seen.append(canonical_id)
-        cleaned.append({"canonical_id": canonical_id, "canonical_name": name,
-                        "aliases": clean_aliases, "type": kind,
-                        "description": str(entity.get("description") or "").strip()})
-    return {"entities": cleaned, "problems": problems, "stripped": stripped}
+        entry = {"canonical_id": canonical_id, "canonical_name": name,
+                 "aliases": clean_aliases, "type": kind,
+                 "description": str(entity.get("description") or "").strip()}
+        by_id[canonical_id] = entry
+        cleaned.append(entry)
+    return {"entities": cleaned, "problems": problems, "stripped": stripped,
+            "merged_duplicates": merged_duplicates, "type_conflicts": type_conflicts}
 
 
 def check_relationships(relationships: Any, entities: List[Dict[str, Any]], chunk: dict,
@@ -960,7 +984,8 @@ def judge_answer(raw_text: Any, chunk: dict, vocabulary: Dict[str, Any],
                 "entities": [], "relationships": [], "evidence_rejected": 0,
                 "catch_all_dropped": 0, "relationships_dropped": 0,
                 "dropped_by_reason": {}, "all_edges_dropped": False,
-                "relationships_proposed": 0, "entity_only": False}
+                "relationships_proposed": 0, "entity_only": False,
+                "merged_duplicate_ids": 0, "duplicate_type_conflicts": 0}
     model_entities = check_entities(assign_canonical_ids(payload.get("entities")), vocabulary)
     headed = drop_heading_only_entities(model_entities["entities"], chunk)
     final_entities = settle_registrant(headed["entities"], chunk, company)
@@ -1014,7 +1039,9 @@ def judge_answer(raw_text: Any, chunk: dict, vocabulary: Dict[str, Any],
             "relationships_dropped": relationships_dropped,
             "dropped_by_reason": dropped_by_reason,
             "all_edges_dropped": all_edges_dropped,
-            "relationships_proposed": proposed, "entity_only": entity_only}
+            "relationships_proposed": proposed, "entity_only": entity_only,
+            "merged_duplicate_ids": int(model_entities.get("merged_duplicates") or 0),
+            "duplicate_type_conflicts": int(model_entities.get("type_conflicts") or 0)}
 
 
 def reason_of(problem: str) -> str:
@@ -1243,6 +1270,7 @@ def new_run(spec: Dict[str, Any]) -> Dict[str, Any]:
                 "dropped_by_reason": {},
                 "catch_all_dropped": 0,
                 "heading_entities_dropped": 0, "heading_relationships_dropped": 0,
+                "merged_duplicate_ids": 0, "duplicate_type_conflicts": 0,
                 "cache_ignored": 0, "truncated_retried": 0, "truncated_failed": 0,
                 "server_errors": 0, "server_retries": 0, "probe_failures": 0,
                 "server_streak": 0, "calls_accepted": 0, "calls_503": 0, "calls_429": 0,
