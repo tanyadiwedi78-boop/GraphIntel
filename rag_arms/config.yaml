@@ -1,0 +1,79 @@
+# Every tunable value lives here. Nothing in the Python hardcodes a path or a model name.
+
+paths:
+  # Read-only inputs. Both are resolved from the repository root.
+  corpus: data/chunks/chunks.jsonl
+  questions: rag_arms/data/qa/questions.jsonl
+  # Optional data: the arms that use these degrade to no rows or no neighbours when absent.
+  graph_edges: rag_arms/data/qa/graph_edges.jsonl
+  table_rows: rag_arms/data/qa/table_rows.jsonl
+  # Generated. Git ignores everything under data/.
+  index_dir: rag_arms/data/index
+  run_dir: rag_arms/data/runs
+
+embedding:
+  model: sentence-transformers/all-MiniLM-L6-v2
+  # The embedding model reads about 256 tokens. A chunk can run to 800, so a chunk
+  # is cut into overlapping windows before embedding. Words stand in for tokens here.
+  window_tokens: 250
+  overlap_tokens: 40
+  batch_size: 32
+
+answering:
+  model: google/gemini-2.0-flash-001
+  endpoint: https://openrouter.ai/api/v1/chat/completions
+  api_key_env: OPENROUTER_API_KEY
+  timeout_seconds: 60
+  retries: 2
+  retry_wait_seconds: 5.0
+  max_output_tokens: 700
+
+retrieval:
+  top_k: 5
+  vector_wide_top_k: 10
+  rerank_depth: 50
+  rerank_keep: 5
+  rerank_model: cross-encoder/ms-marco-MiniLM-L-6-v2
+  hybrid_weight: 0.5
+  rrf_rank_constant: 60
+  graph_neighbour_keep: 5
+
+prices:
+  # US dollars per one million tokens. A model that is not listed here reports cost as unknown.
+  google/gemini-2.0-flash-001:
+    input_per_million: 0.10
+    output_per_million: 0.40
+
+arms:
+  - closed_book
+  - vector_top5
+  - vector_top10
+  - word_only
+  - hybrid
+  - reranked
+  - rewritten
+  - table_lookup
+  - graph
+
+prompts:
+  answer: |
+    You answer a question about company filings using only the passages below.
+    Each passage starts with its chunk id.
+
+    Rules:
+    1. Use only the passages. Do not use outside knowledge.
+    2. Every claim in your answer must be supported by a quote you copy exactly, word for word, from a passage.
+    3. Reply with one JSON object and nothing else, in this shape:
+       {"answer": "the answer in one or two sentences", "citations": [{"chunk_id": "the id", "quote": "the exact words"}], "refused": false, "reason": ""}
+    4. If the passages do not contain the answer, set "refused" to true, put an empty list in "citations", and say in "reason" what is missing.
+
+    Question: {question}
+
+    Passages:
+    {evidence}
+  rewrite: |
+    Rewrite the question below so a search engine can match it better. Keep every name,
+    number, year and company ticker. Do not answer the question. Reply with one JSON object
+    and nothing else, in this shape: {"question": "the rewritten question"}
+
+    Question: {question}
