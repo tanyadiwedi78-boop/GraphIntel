@@ -169,6 +169,18 @@ def test_the_config_lists_the_nine_arms() -> None:
     assert len(ARM_NAMES) == 9
 
 
+def test_the_answer_model_is_gemini_direct() -> None:
+    """One client, pointed at Gemini's OpenAI-compatible endpoint, with a price on file."""
+    settings = load_config()
+    assert settings.answer_model == "gemini-3.1-flash-lite"
+    assert settings.api_key_env == "GEMINI_API_KEY"
+    assert settings.answer_endpoint == "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+    assert settings.answer_model in settings.prices
+    price = settings.prices[settings.answer_model]
+    assert price["input_per_million"] > 0.0
+    assert price["output_per_million"] > 0.0
+
+
 def test_every_arm_builds_and_holds_the_contract(tmp_path: Path) -> None:
     settings = load_config()
     resources = small_resources(tmp_path)

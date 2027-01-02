@@ -64,6 +64,12 @@ neighbours, so neither can break a run.
 - **tokens and cost**: from `config.yaml` prices, or `unknown` when the model has no price
   there. A model with no price never reports zero.
 
+The answer model is `gemini-3.1-flash-lite`, called directly on Gemini's OpenAI-compatible
+endpoint with `GEMINI_API_KEY`, so the answer step is one code path whatever the provider.
+The price in `config.yaml` is the published paid-tier rate read on 2 January 2027: $0.25 per
+million input tokens and $1.50 per million output tokens. A free-tier key costs nothing, so
+read the cost column as what those tokens would cost at paid rates, not as a bill.
+
 `closed_book` cites nothing, so its grounded and accepted columns are 0 by construction.
 That is the point of the control: it proves the gate is doing something.
 
@@ -97,7 +103,7 @@ From the repository root, in this order:
 ```
 python -m pip install -r rag_arms/requirements.txt
 
-export OPENROUTER_API_KEY=your-key          # PowerShell: $env:OPENROUTER_API_KEY="your-key"
+export GEMINI_API_KEY=your-key             # PowerShell: $env:GEMINI_API_KEY="your-key"
 
 python rag_arms/scripts/01_check_inputs.py
 python rag_arms/scripts/02_build_index.py

@@ -20,9 +20,11 @@ embedding:
   batch_size: 32
 
 answering:
-  model: google/gemini-2.0-flash-001
-  endpoint: https://openrouter.ai/api/v1/chat/completions
-  api_key_env: OPENROUTER_API_KEY
+  # Gemini direct, through its OpenAI-compatible endpoint, so the client in
+  # answering/answer.py stays one code path. The key is her own Google key.
+  model: gemini-3.1-flash-lite
+  endpoint: https://generativelanguage.googleapis.com/v1beta/openai/chat/completions
+  api_key_env: GEMINI_API_KEY
   timeout_seconds: 60
   retries: 2
   retry_wait_seconds: 5.0
@@ -40,9 +42,11 @@ retrieval:
 
 prices:
   # US dollars per one million tokens. A model that is not listed here reports cost as unknown.
-  google/gemini-2.0-flash-001:
-    input_per_million: 0.10
-    output_per_million: 0.40
+  # gemini-3.1-flash-lite paid tier, read from ai.google.dev/gemini-api/docs/pricing on 2027-01-02:
+  # input $0.25 per 1M text tokens, output $1.50 per 1M tokens including thinking tokens.
+  gemini-3.1-flash-lite:
+    input_per_million: 0.25
+    output_per_million: 1.50
 
 arms:
   - closed_book
