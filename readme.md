@@ -3,6 +3,9 @@
 Hybrid knowledge-graph + vector RAG over real SEC EDGAR filings (10-K, 10-Q, 8-K).
 The design and phase plan live in [architecture.md](architecture.md).
 
+The graph covers companies, subsidiaries, industries, technologies, risks and
+financial metrics.
+
 **Start here: [app/extraction/README.md](app/extraction/README.md).** It lists every stage that exists, in run order, what each one reads and writes, what is built against `architecture.md` and what is not, and the numbers that are real. Everything below this point is the dated build log, kept as it was written.
 
 ## Current state
@@ -183,13 +186,9 @@ No live extraction, factual-quality result or actual cache saving is claimed.
 Offline checks:
 ```
 python -m pytest -q
-python scripts/benchmark_batch_memory.py --chunk-chars 2000 --answer-padding-chars 1000 --memory-limit-mib 512
-python scripts/benchmark_batch_memory.py --chunk-chars 9000 --answer-padding-chars 100000 --memory-limit-mib 512
 ```
-The benchmark needs Linux/macOS resource support; the optional memory limit is
-Linux-only. It uses temporary synthetic files and blocks external networking.
-It is not a Windows laptop or real-provider benchmark. The runtime code uses
-only standard-library additions and retains the existing project dependencies.
+The runtime code uses only standard-library additions and retains the existing
+project dependencies.
 
 ### One original request with accepted actual charge - 13 November 2026
 
